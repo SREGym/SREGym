@@ -5,6 +5,7 @@ from pathlib import Path
 import yaml
 
 from sregym.conductor.problems.ad_service_failure import AdServiceFailure
+from sregym.conductor.problems.agent_retry_metastable_overload import AgentRetryMetastableOverload
 from sregym.conductor.problems.ad_service_high_cpu import AdServiceHighCpu
 from sregym.conductor.problems.ad_service_manual_gc import AdServiceManualGc
 from sregym.conductor.problems.admission_webhook_tls_mismatch import AdmissionWebhookTLSMismatch
@@ -154,6 +155,7 @@ class ProblemRegistry:
             "secret_rotation_stale_env_credentials_astronomy_shop": SecretRotationStaleEnvCredentialsAstronomyShop,
             # # ==================== VIRTUALIZATION FAULT INJECTOR ====================
             # --- METASTABLE FAILURES ---
+            "agent_retry_metastable_overload": AgentRetryMetastableOverload,
             # "cache_flush_capacity_degradation": CacheFlushCapacityDegradation,  # module not yet implemented
             "capacity_decrease_rpc_retry_storm": CapacityDecreaseRPCRetryStorm,
             "gc_capacity_degradation": GCCapacityDegradation,
