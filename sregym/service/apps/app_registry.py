@@ -8,7 +8,6 @@ from enum import Enum
 from pathlib import Path
 
 from sregym.paths import (
-    AGENTIC_RAG_PLATFORM_METADATA,
     AGENTIC_RETRY_PLATFORM_METADATA,
     ASTRONOMY_SHOP_METADATA,
     BLUEPRINT_HOTEL_RES_METADATA,
@@ -18,7 +17,6 @@ from sregym.paths import (
     SOCIAL_NETWORK_METADATA,
     TRAIN_TICKET_METADATA,
 )
-from sregym.service.apps.agentic_rag_platform import AgenticRAGPlatform
 from sregym.service.apps.agentic_retry_platform import AgenticRetryPlatform
 from sregym.service.apps.astronomy_shop import AstronomyShop
 from sregym.service.apps.base import Application
@@ -139,12 +137,6 @@ APPLICATIONS = (
     AppDefinition("frappe", Frappe, Frappe.metadata_file, service_port=8000),
     AppDefinition("saleor", Saleor, Saleor.metadata_file, service_port=8000),
     AppDefinition("slack-spine", SlackSpine, SlackSpine.metadata_file, ("slack_spine",), service_port=8000),
-    AppDefinition(
-        "agentic-rag-platform",
-        AgenticRAGPlatform,
-        AGENTIC_RAG_PLATFORM_METADATA,
-        ("agentic_rag_platform", "Agentic RAG Platform"),
-    ),
     AppDefinition(
         "agentic-retry-platform",
         AgenticRetryPlatform,
