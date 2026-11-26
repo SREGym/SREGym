@@ -4,17 +4,25 @@ import os
 import shlex
 import time
 
+import yaml
+
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
 from sregym.conductor.oracles.llm_context_window_mitigation import LlmContextWindowMitigationOracle
 from sregym.conductor.problems.base import Problem
 from sregym.service.apps.astronomy_shop import AstronomyShop
 from sregym.service.apps.base import Application
+from sregym.service.apps.helpers import image_reference
 from sregym.service.kubectl import KubeCtl
 from sregym.utils.decorators import mark_fault_injected
 
 logger = logging.getLogger(__name__)
 
 MANIFEST_DIR = os.path.join(os.path.dirname(__file__), "manifests")
+
+
+def model_image() -> str:
+    """The image holding the model. SREGYM_LLM_MODEL_IMAGE overrides it while developing."""
+    return os.environ.get("SREGYM_LLM_MODEL_IMAGE") or image_reference("llm-model")
 
 
 class LlmContextWindowAstronomyShop(Problem):
@@ -78,8 +86,8 @@ class LlmContextWindowAstronomyShop(Problem):
 
     def deploy_app(self):
         self._deploy_shop()
-        self.kubectl.apply_configs(self.namespace, self.manifest_path)
-        # First start downloads the model (~470MB), so give it time.
+        self._apply_llm_server()
+        # First start pulls the model image (~470MB), so give it time.
         self._wait_for_llm(timeout=900)
         self._wait_for_assistant(answering=True, timeout=300)
 
@@ -104,12 +112,25 @@ class LlmContextWindowAstronomyShop(Problem):
         logger.info("Recovering from llm context window fault...")
 
         # Re-applying the manifest sets LLAMA_ARG_N_PARALLEL back to 2.
-        self.kubectl.apply_configs(self.namespace, self.manifest_path)
+        self._apply_llm_server()
         self._restart_llm()
         self._wait_for_assistant(answering=True, timeout=300)
 
         logger.info("llm context window fault recovered.")
         return True
+
+    def _apply_llm_server(self):
+        # The model comes from an image, not a download: filtered runs keep pods off the internet.
+        with open(self.manifest_path) as f:
+            docs = [doc for doc in yaml.safe_load_all(f) if doc]
+        for doc in docs:
+            if doc["kind"] == "Deployment" and doc["metadata"]["name"] == self.LLM:
+                for container in doc["spec"]["template"]["spec"]["initContainers"]:
+                    if container["name"] == "copy-model":
+                        container["image"] = model_image()
+        self.kubectl.exec_command_checked(
+            f"kubectl apply -n {shlex.quote(self.namespace)} -f -", input_data=yaml.safe_dump_all(docs)
+        )
 
     def _restart_llm(self):
         # llama.cpp only reads its env at startup, so config changes need a restart.

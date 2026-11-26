@@ -75,3 +75,27 @@ def test_manifest_runs_llama_cpp_with_two_slots():
     container = docs["Deployment"]["spec"]["template"]["spec"]["containers"][0]
     assert container["envFrom"] == [{"configMapRef": {"name": LlmContextWindowAstronomyShop.CONFIGMAP}}]
     assert docs["Service"]["metadata"]["name"] == "llm"
+
+
+def test_model_comes_from_an_image_not_the_internet(monkeypatch):
+    # Filtered runs keep pods off the internet, so nothing in the manifest may download at deploy time.
+    with open(f"{MANIFEST_DIR}/llm_server.yaml") as f:
+        text = f.read()
+    assert "curl" not in text and "huggingface" not in text
+
+    monkeypatch.setenv("SREGYM_LLM_MODEL_IMAGE", "sregym-local/llm-model:dev")
+    applied = []
+    problem = LlmContextWindowAstronomyShop.__new__(LlmContextWindowAstronomyShop)
+    problem.namespace = "astronomy-shop"
+    problem.manifest_path = f"{MANIFEST_DIR}/llm_server.yaml"
+    problem.kubectl = SimpleNamespace(
+        exec_command_checked=lambda cmd, input_data=None: applied.append((cmd, input_data))
+    )
+    problem._apply_llm_server()
+
+    ((command, body),) = applied
+    assert command == "kubectl apply -n astronomy-shop -f -"
+    docs = {d["kind"]: d for d in yaml.safe_load_all(body)}
+    (init,) = docs["Deployment"]["spec"]["template"]["spec"]["initContainers"]
+    assert init["image"] == "sregym-local/llm-model:dev"
+    assert MODEL in init["args"][0]

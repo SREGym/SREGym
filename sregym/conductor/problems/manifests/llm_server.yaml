@@ -28,7 +28,7 @@ data:
   # assistant's answer to the same question the same.
   LLAMA_ARG_TEMPERATURE: "0"
 ---
-# Keeps the model on disk across restarts. The volume is tied to one node, so
+# Keeps the copied model on disk across restarts. The volume is tied to one node, so
 # the server doesn't move to a node that hasn't pulled the image yet.
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -65,9 +65,10 @@ spec:
         app.kubernetes.io/part-of: opentelemetry-demo
     spec:
       initContainers:
-        # Download the model once (pinned revision, checked against its sha256).
-        - name: fetch-model
-          image: curlimages/curl:8.11.1
+        # Copy the model out of its image (sha256-checked when the image was
+        # built). The problem sets the image at apply time.
+        - name: copy-model
+          image: llm-model
           securityContext:
             runAsUser: 0
           command: ["/bin/sh", "-c"]
@@ -75,11 +76,8 @@ spec:
             - |
               set -eu
               f=/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
-              sum=74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
-              if [ -f "$f" ] && echo "$sum  $f" | sha256sum -c - >/dev/null 2>&1; then exit 0; fi
-              curl -fsSL --retry 5 --retry-delay 5 -o "$f.$HOSTNAME.part" \
-                https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/9217f5db79a29953eb74d5343926648285ec7e67/qwen2.5-0.5b-instruct-q4_k_m.gguf
-              echo "$sum  $f.$HOSTNAME.part" | sha256sum -c -
+              if cmp -s /model/qwen2.5-0.5b-instruct-q4_k_m.gguf "$f"; then exit 0; fi
+              cp /model/qwen2.5-0.5b-instruct-q4_k_m.gguf "$f.$HOSTNAME.part"
               mv "$f.$HOSTNAME.part" "$f"
           volumeMounts:
             - name: models
