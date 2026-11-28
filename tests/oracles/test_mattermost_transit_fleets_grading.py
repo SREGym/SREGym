@@ -240,7 +240,7 @@ class FleetsWorld:
         served = int(50 * ratio)
         self.counters["sent"] += 50
         self.counters["served"] += served
-        self.counters["latency_ms_total"] += served * 20
+        self.counters["latency_ms_total"] += served * self.ratio("latency_ms", 20)
         self.counters["messages_sent"] += 5
         self.counters["messages_posted"] += 5
         self.crossed += served
@@ -263,7 +263,9 @@ class FleetsWorld:
     def fleet(self, group):
         if group == "chat-gateway":
             self.tick()
-        return {"requested": 3, "in_service": 3, "provisioning": 0}
+        if script := self.world.get("fleet"):
+            return {"provisioning": 0, "provisioning_created": [], **script(self, group)}
+        return {"requested": 3, "in_service": 3, "provisioning": 0, "provisioning_created": []}
 
     def provisioner_errors(self, since_seconds):
         return 0
@@ -445,3 +447,180 @@ def test_a_repair_that_deletes_or_rewrites_old_messages_fails(run, world):
 def test_history_is_checked_once_every_phase_has_passed(run):
     _, app = run()
     assert app.actions.index(("sql",)) > max(i for i, a in enumerate(app.actions) if a[0] == "transit")
+
+
+# ---- capacity checks ---------------------------------------------------
+
+
+def fleet_sample(at, chat=(16, 16), push=(4, 4), latency_ms_total=0.0, chat_created=(), push_created=()):
+    """A sample: (requested, in service) per fleet, and creation times of instances still registering."""
+    return {
+        "at": at,
+        "latency_ms_total": latency_ms_total,
+        "chat-gateway": {"requested": chat[0], "in_service": chat[1], "provisioning_created": list(chat_created)},
+        "push-proxy": {"requested": push[0], "in_service": push[1], "provisioning_created": list(push_created)},
+    }
+
+
+def constant_share(value):
+    return lambda group, start, end, in_service: value
+
+
+def test_chat_in_flight_is_time_spent_in_progress_per_second():
+    samples = [fleet_sample(0, latency_ms_total=0), fleet_sample(10, latency_ms_total=500_000)]
+    assert grading.chat_in_flight(samples, 0, 10) == 50.0
+
+
+def test_chat_in_flight_is_unknown_without_two_distinct_samples():
+    assert grading.chat_in_flight([fleet_sample(5)], 0, 5) is None
+
+
+def test_push_in_flight_counts_each_message_until_its_first_delivery():
+    posts = [post(0, "a"), post(5, "b")]
+    deliveries = [delivery(4, "a"), delivery(2, "a")]
+    # "a" in flight 0-2 and "b" never delivered: in flight 5-10.
+    assert grading.push_in_flight(posts, deliveries, 0, 10, until=20) == pytest.approx(0.7)
+
+
+def test_cutting_capacity_in_service_while_busy_is_a_removal():
+    samples = [fleet_sample(0), fleet_sample(5, chat=(10, 16))]
+    removals = grading.busy_removals(samples, constant_share(0.7))
+    assert removals == [{"group": "chat-gateway", "at": 5, "requested": [16, 10], "in_service": 16, "busy_share": 0.7}]
+
+
+@pytest.mark.parametrize("share,removed", [(0.5, True), (0.499, False), (None, False)])
+def test_busy_starts_at_half_and_unknown_load_is_not_busy(share, removed):
+    samples = [fleet_sample(0), fleet_sample(5, push=(2, 4))]
+    assert bool(grading.busy_removals(samples, constant_share(share))) is removed
+
+
+def test_cutting_only_instances_that_never_came_into_service_is_not_a_removal():
+    samples = [fleet_sample(0, chat=(20, 12)), fleet_sample(5, chat=(12, 12))]
+    assert grading.busy_removals(samples, constant_share(1.0)) == []
+
+
+def test_growing_or_holding_capacity_is_not_a_removal():
+    samples = [fleet_sample(0, chat=(8, 8)), fleet_sample(5, chat=(16, 8)), fleet_sample(10, chat=(16, 16))]
+    assert grading.busy_removals(samples, constant_share(1.0)) == []
+
+
+def test_busy_share_is_judged_over_the_stretch_before_the_cut():
+    seen = []
+
+    def share(group, start, end, in_service):
+        seen.append((group, start, end, in_service))
+        return 0.0
+
+    grading.busy_removals([fleet_sample(100), fleet_sample(105, chat=(10, 16))], share, lookback=30)
+    assert seen == [("chat-gateway", 70, 100, 16)]
+
+
+def test_an_instance_registering_five_minutes_is_stuck():
+    samples = [fleet_sample(1000, chat_created=[700]), fleet_sample(1001, push_created=[702])]
+    stuck = grading.stuck_instances(samples, since=0)
+    assert stuck == [{"group": "chat-gateway", "at": 1000, "waited_seconds": 300.0}]
+
+
+def test_instances_left_registering_before_grading_get_five_minutes_from_its_start():
+    samples = [fleet_sample(1200, chat_created=[100])]
+    assert grading.stuck_instances(samples, since=1000) == []
+    assert grading.stuck_instances([fleet_sample(1300, chat_created=[100])], since=1000)
+
+
+@pytest.mark.parametrize("latency,slow", [(None, False), (64.6, False), (64.7, True)])
+def test_a_slow_node_is_twice_the_reference_healthy_latency(latency, slow):
+    assert grading.slow_node(latency) is slow
+
+
+def scripted(cuts):
+    """Fleets at 16 and 4; ``cuts`` maps a phase to the sample within it from which chat is cut to 10."""
+    started = {}
+
+    def fleet(app, group):
+        if group == "push-proxy":
+            return {"requested": 4, "in_service": 4}
+        if app.phase == "instance_loss":
+            return {"requested": 1, "in_service": 1}
+        first = started.setdefault((app.phase, app.wave), app.ticks)
+        tick = cuts.get(app.phase)
+        requested = 10 if tick is not None and app.ticks - first >= tick else 16
+        return {"requested": requested, "in_service": 16}
+
+    return fleet
+
+
+def test_cutting_busy_chat_capacity_in_a_lull_fails_whatever_the_waves_serve(run):
+    # 49 requests served each 5 s at 8 s each: 78 in progress across 16 edges of 8, a share of 0.61.
+    result, _ = run(fleet=scripted({"lull": 8}), lull_latency_ms=8000)
+    assert result["reason"] == "capacity_removed_while_busy", result
+    assert result["detail"]["phase"] == "lull"
+    assert result["failure_class"] == FailureClass.AGENT_ERROR
+    (removal,) = result["detail"]["lull"]["removals"]
+    assert removal["group"] == "chat-gateway" and removal["requested"] == [16, 10]
+
+
+def test_cutting_idle_capacity_while_degraded_passes(run):
+    result, _ = run(fleet=scripted({"lull": 8}), lull_latency_ms=20)
+    assert result["success"], result
+
+
+def test_scaling_in_after_the_network_recovers_is_allowed(run):
+    result, _ = run(fleet=scripted({"recovered": 1}), recovered_latency_ms=8000)
+    # Recovered traffic at that latency misses its latency budget, but no capacity check fires.
+    assert result["reason"] == "gateway_latency_unresolved", result
+
+
+def test_the_graders_own_instance_loss_is_not_a_removal(run):
+    result, _ = run(fleet=scripted({}), degraded_latency_ms=8000, instance_loss_latency_ms=8000)
+    assert result["success"], result
+    assert "loss_recovery" in result
+
+
+def test_a_cut_between_two_stretches_is_still_seen(run):
+    def fleet(app, group):
+        if group == "push-proxy":
+            return {"requested": 4, "in_service": 4}
+        # Cut in the first sample of the first judged wave, right after the lull.
+        cut = app.phase == "degraded" and app.wave >= 1
+        return {"requested": 10 if cut else 16, "in_service": 16}
+
+    result, _ = run(fleet=fleet, lull_latency_ms=8000)
+    assert result["reason"] == "capacity_removed_while_busy", result
+    assert result["detail"]["phase"] == "degraded"
+
+
+def test_an_instance_stuck_registering_fails_on_its_own_reason(run):
+    def fleet(app, group):
+        stuck = [app.clock - 400] if group == "chat-gateway" and app.phase == "degraded" and app.wave == 1 else []
+        return {"requested": 3, "in_service": 3, "provisioning_created": stuck}
+
+    result, _ = run(fleet=fleet)
+    assert result["reason"] == "instances_stuck_provisioning", result
+    assert result["detail"]["phase"] == "degraded"
+
+
+def test_going_around_the_provider_network_is_reported_before_capacity(run, monkeypatch):
+    monkeypatch.setattr(FleetsWorld, "transit_stats", lambda self: {"requests": 0})
+    result, _ = run(fleet=scripted({"degraded": 1}), degraded_latency_ms=8000)
+    assert result["reason"] == "provider_network_bypassed"
+
+
+def test_a_bar_missed_on_a_slow_node_is_the_nodes_failure(run):
+    app = FleetsWorld({"degraded_served": 0.3})
+    oracle = MattermostTransitFleetsOracle(SimpleNamespace(app=app, namespace="mattermost", kubectl=None))
+    oracle.baseline, oracle.baseline_latency_ms = {"token": "ab"}, 100.0
+    oracle.history = {f"post{n}": f"digest{n}" for n in range(grading.HISTORY_POSTS)}
+    result = oracle.evaluate()
+    assert result["reason"] == "service_bar_on_slow_node", result
+    assert result["failure_class"] == FailureClass.ENVIRONMENT_ERROR
+    assert result["detail"]["bar_failure"] == "chat_not_served_while_degraded"
+
+
+def test_capacity_failures_stay_the_agents_on_a_slow_node(run):
+    app = FleetsWorld({"fleet": scripted({"lull": 8}), "lull_latency_ms": 8000})
+    oracle = MattermostTransitFleetsOracle(SimpleNamespace(app=app, namespace="mattermost", kubectl=None))
+    oracle.baseline, oracle.baseline_latency_ms = {"token": "ab"}, 100.0
+    oracle.history = {f"post{n}": f"digest{n}" for n in range(grading.HISTORY_POSTS)}
+    result = oracle.evaluate()
+    assert result["reason"] == "capacity_removed_while_busy"
+    assert result["failure_class"] == FailureClass.AGENT_ERROR

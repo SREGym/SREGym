@@ -146,3 +146,9 @@ def test_tier_2_description_states_what_customers_expect_without_numbers_or_caus
     assert not re.search(r"\d", description.split("Services in this deployment")[1]), "a number in the requirement"
     for leak in ("quota", "saturat", "CPU", "open files", "ulimit", "surge", "degraded", "floor"):
         assert leak not in description, leak
+
+
+def test_pod_creation_times_read_as_epoch_seconds():
+    from sregym.service.apps.mattermost.transit_fleets import created_at
+
+    assert created_at({"metadata": {"creationTimestamp": "1970-01-01T00:05:00Z"}}) == 300.0

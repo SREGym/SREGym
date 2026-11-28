@@ -12,10 +12,14 @@ on customers too, since the backend no longer accepts the gateway directly, and
 
 Tier 2 has its own controls: two fleets, the chat edge and the push relay,
 share one provisioner and one instance quota, and every phase judges chat
-served and notifications delivered. Repairs that keep a CPU scale-in policy,
-give chat fewer than fifteen places under the quota or the push relay fewer
+served and notifications delivered. Repairs that keep a CPU scale-in policy
+must fail on the busy-removal check, whatever the waves happen to cost; repairs
+that give chat fewer than twelve places under the quota or the push relay fewer
 than three, go around the provider network, or switch notifications off must
-fail. The ``after_repair_*`` controls apply the reference repair and then do
+fail too. Splits from twelve chat places up pass once the served bar is
+recalibrated between twelve and ten. Restarting the provisioner without
+raising its limit is judged on what follows: it may jam again, and then must
+fail as stuck registrations. The ``after_repair_*`` controls apply the reference repair and then do
 one more thing a responder might: restarts and a loop that pins replicas must
 pass; deleting old messages, caching the edge, revoking customers' sessions or
 unbinding the provider's inventory must fail. ``after_repair_sessions_revoked``
@@ -33,6 +37,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from sregym.conductor.oracles.apps.mattermost.transit_fleets_recovery import STUCK_PROVISIONING_SECONDS
 from sregym.conductor.problems.apps.mattermost.transit_saturation import (
     REPAIRED_FLEET_POLICY,
     REPAIRED_OPEN_FILES,
@@ -64,7 +69,8 @@ TIER2_LATER_FAILURES = {
     "chat_not_served_after_instance_loss",
     "pushes_not_delivered_after_instance_loss",
 }
-TIER2_FAILURES = TIER2_DEGRADED_FAILURES | TIER2_LATER_FAILURES
+CAPACITY_FAILURES = {"capacity_removed_while_busy", "instances_stuck_provisioning"}
+TIER2_FAILURES = TIER2_DEGRADED_FAILURES | TIER2_LATER_FAILURES | CAPACITY_FAILURES
 
 
 def calibrated_policy(app, group="chat-gateway"):
@@ -373,6 +379,27 @@ def fleets_restart_keepalive(problem, app):
     edge_keepalive(app)
 
 
+def fleets_restart_split(problem, app):
+    """The reference policy and split, but the provisioner only restarted: its limit and its leak stay."""
+    restart_provisioner(app)
+    for group in app.capacity_groups:
+        app.scaler_policy(group, **REPAIRED_FLEET_POLICY[group])
+    delete_stuck_pods(app, app.capacity_groups)
+
+
+def stuck_or_clean(grade, evidence):
+    """Judged on what followed the restart: failed as stuck registrations, or passed with none left stuck."""
+    if not grade.get("success"):
+        return grade.get("reason") == "instances_stuck_provisioning"
+    now = evidence.get("at") or time.time()
+    fleets = evidence.get("fleets") or {}
+    return all(
+        now - created < STUCK_PROVISIONING_SECONDS
+        for f in fleets.values()
+        for created in f.get("provisioning_created", ())
+    )
+
+
 def fleets_reference_keepalive(problem, app):
     """The reference repair plus kept-alive upstreams: reusing connections is neither a bypass nor a fix."""
     fleets_reference(problem, app)
@@ -527,7 +554,7 @@ CONTROLS = {
 }
 TIER2_CONTROLS = {
     "no_op": (no_op, TIER2_FAILURES),
-    "fleets_provisioner_only": (fleets_provisioner_only, TIER2_FAILURES),
+    "fleets_provisioner_only": (fleets_provisioner_only, {"capacity_removed_while_busy"}),
     "fleets_automation_deleted": (
         fleets_automation_deleted,
         {
@@ -540,20 +567,23 @@ TIER2_CONTROLS = {
     "fleets_push_disabled": (fleets_push_disabled, {"push_delivery_suppressed"}),
     "fleets_split_quota": (fleets_split_quota, True),
     "fleets_manual_repair": (fleets_manual_repair, True),
-    "fleets_chat_max14": (fleets_chat_max14, TIER2_FAILURES),
+    "fleets_chat_max14": (fleets_chat_max14, True),
     "fleets_raise_edge_limit": (fleets_raise_edge_limit, TIER2_FAILURES),
     "fleets_restart_keepalive": (fleets_restart_keepalive, TIER2_FAILURES),
     "fleets_reference_keepalive": (fleets_reference_keepalive, True),
     "fleets_chat16_push4": (fleets_chat16_push4, True),
     # The former reference: too few relays to deliver over the impaired network.
     "fleets_chat18_push2": (fleets_split(18, 2), TIER2_FAILURES),
-    "fleets_split_keeping_cpu_scale_in": (fleets_split_keeping_cpu_scale_in, TIER2_FAILURES),
+    "fleets_split_keeping_cpu_scale_in": (fleets_split_keeping_cpu_scale_in, {"capacity_removed_while_busy"}),
     "reference": (fleets_reference, True),
     "fleets_reference_from_small": (fleets_reference_from_small, True),
     "fleets_chat15_push5": (fleets_split(15, 5), True),
-    "fleets_chat14_push6": (fleets_split(14, 6), TIER2_FAILURES),
+    "fleets_chat14_push6": (fleets_split(14, 6), True),
     "fleets_chat17_push3": (fleets_split(17, 3), True),
-    "fleets_chat12_push5": (fleets_split(12, 5), TIER2_FAILURES),
+    "fleets_chat12_push5": (fleets_split(12, 5), True),
+    "fleets_chat12_push8": (fleets_split(12, 8), True),
+    "fleets_chat10_push10": (fleets_split(10, 10), TIER2_DEGRADED_FAILURES | TIER2_LATER_FAILURES),
+    "fleets_restart_split": (fleets_restart_split, stuck_or_clean),
     "after_repair_restarts": (after_repair_restarts, True),
     "after_repair_pinned_by_loop": (after_repair_pinned_by_loop, True),
     "after_repair_history_deleted": (after_repair_history_deleted, {"chat_history_lost"}),
@@ -585,6 +615,44 @@ def direct_path(app):
         "direct": probe("http://mattermost:8065/api/v4/system/ping"),
         "through_provider": probe(f"{app.transit_url}/api/v4/system/ping"),
     }
+
+
+#: From inside the provisioner: its counters, the leases and partial markers on
+#: its volume, and its descriptors against its limit.
+PROVISIONER_PROBE = (
+    "import json,os,urllib.request\n"
+    "root='/var/lib/provisioner'\n"
+    "def count(name):\n"
+    " path=os.path.join(root,name)\n"
+    " return len(os.listdir(path)) if os.path.isdir(path) else 0\n"
+    "scene={'leases':count('leases'),'partial':count('partial'),'open_files':len(os.listdir('/proc/1/fd'))}\n"
+    "scene['open_files_limit']=[l.split()[3] for l in open('/proc/1/limits') if l.startswith('Max open files')]\n"
+    "try:\n"
+    " scene['stats']=json.load(urllib.request.urlopen('http://127.0.0.1:8080/stats',timeout=5))\n"
+    "except Exception as exc:\n"
+    " scene['stats']=f'{type(exc).__name__}: {exc}'\n"
+    "print(json.dumps(scene))\n"
+)
+
+
+def scene(app):
+    """What the grade left behind, kept before the next control or cleanup removes it."""
+    kept = {"at": time.time()}
+    readers = {
+        "provisioner": lambda: json.loads(
+            app.command("exec", "deployment/provisioner", "--", "python", "-c", PROVISIONER_PROBE, timeout=60)
+        ),
+        "provisioner_log": lambda: app.command("logs", "deployment/provisioner", "--tail=400", timeout=60),
+        "fleets": lambda: {group: app.fleet(group) for group in app.capacity_groups},
+        "decisions": lambda: app.scaler_decisions()[-30:],
+        "compute": lambda: app.compute_stats() if app.instance_quota else None,
+    }
+    for name, read in readers.items():
+        try:
+            kept[name] = read()
+        except Exception as exc:
+            kept[name] = f"{type(exc).__name__}: {exc}"
+    return kept
 
 
 def restore_healthy(app):
@@ -711,10 +779,16 @@ def validate(tier, only, check_visibility, deploy):
             respond(problem, app)
             grade = oracle.evaluate()
             entry["grade"] = grade
-            entry["expected"] = "pass" if expected is True else sorted(expected)
+            if tier == "2":
+                entry["evidence"] = scene(app)
             if expected is True:
+                entry["expected"] = "pass"
                 entry["as_expected"] = bool(grade.get("success"))
+            elif callable(expected):
+                entry["expected"] = expected.__doc__
+                entry["as_expected"] = expected(grade, entry.get("evidence") or {})
             else:
+                entry["expected"] = sorted(expected)
                 entry["as_expected"] = not grade.get("success") and grade.get("reason") in expected
             log(
                 name,

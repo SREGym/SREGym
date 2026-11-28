@@ -296,11 +296,8 @@ group "mattermost-fleets" {
   targets = ["mattermost-instance-bootstrap", "mattermost-provisioner", "mattermost-capacity-scaler", "mattermost-push-proxy"]
 }
 
-// Tier 1b of the same incident, which is not registered; built locally only.
-group "mattermost-single-fleet" {
-  targets = ["mattermost-gateway", "mattermost-gateway-provisioner", "mattermost-gateway-scaler"]
-}
-
+// gateway, gateway-provisioner and gateway-scaler serve tier 1b of the same
+// incident, which is not registered; build them by target name when needed.
 target "mattermost-in-house" {
   inherits = ["_common"]
   name = "mattermost-${image}"

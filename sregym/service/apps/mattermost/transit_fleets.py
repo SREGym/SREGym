@@ -84,6 +84,12 @@ CATALOG_DESCRIPTION = (
 )
 
 
+def created_at(pod):
+    """A pod's creation time in seconds since the epoch."""
+    stamp = pod["metadata"]["creationTimestamp"].replace("Z", "+00:00")
+    return datetime.datetime.fromisoformat(stamp).timestamp()
+
+
 def nginx_conf(upstream, connections=EDGE_CONNECTIONS):
     return f"""worker_processes 1;
 error_log /dev/stderr warn;
@@ -718,7 +724,7 @@ class MattermostTransitFleetsApplication(MattermostTransitPackagedApplication):
         return self.provider_read("compute", "/run/compute/stats.json")
 
     def fleet(self, group):
-        """Requested replicas, pods in service, and pods still provisioning, for one group."""
+        """Requested replicas, pods in service, and pods still provisioning with when each was created."""
         deployment = json.loads(self.command("get", "deployment", group, "-o", "json"))
         pods = json.loads(self.command("get", "pods", "-l", f"app={group}", "-o", "json"))["items"]
         live = [p for p in pods if not p["metadata"].get("deletionTimestamp")]
@@ -728,10 +734,12 @@ class MattermostTransitFleetsApplication(MattermostTransitPackagedApplication):
             if p.get("status", {}).get("phase") == "Running"
             and any(c["type"] == "Ready" and c["status"] == "True" for c in p["status"].get("conditions", []))
         ]
+        provisioning = set(still_provisioning(live))
         return {
             "requested": deployment["spec"].get("replicas", 0),
             "in_service": len(in_service),
-            "provisioning": len(still_provisioning(live)),
+            "provisioning": len(provisioning),
+            "provisioning_created": sorted(created_at(p) for p in live if p["metadata"]["name"] in provisioning),
         }
 
     def probe_through_gateway(self, attempts=12):

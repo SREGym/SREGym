@@ -4,8 +4,19 @@ Two fleets -- the chat edge and the push relay -- cross the same provider
 network and share one provider instance quota, so a repair can restore one by
 starving the other. Each phase therefore judges both: the share of customer
 requests and direct messages served through the edge, and the share of direct
-messages whose notification reached the push service within a minute. No
-phase counts instances.
+messages whose notification reached the push service within a minute.
+
+Two more checks decide on their own, so that a repair close to the best one
+passes and a wrong one fails for a reason that names it. While the network is
+degraded, cutting a fleet's requested replicas below the instances it has in
+service, while those instances are busy, removes capacity the customers are
+using: it fails whenever it happens, not only when it happens to cost a judged
+wave. And an instance still registering five minutes into grading is stuck:
+the provisioner was not repaired, or jammed again. The served-ratio bars are
+then left to catch a quota split far from the best one. Busy is measured from
+the provider's side -- requests in progress from the customers' latency
+counter, notification sends in flight from when each message was posted and
+its notification arrived -- so a repair cannot change how it is read.
 
 The phases: the provider network still degraded, where traffic first surges
 unjudged, so that capacity the repair keeps is in place whatever size the fleets
@@ -31,6 +42,7 @@ from sregym.conductor.oracles.apps.mattermost.transit_recovery import (
 )
 from sregym.conductor.oracles.failure import FailureClass
 from sregym.conductor.oracles.postgres_application import PostgresApplicationOracle
+from sregym.service.apps.mattermost.transit_fleets import EDGE_CONNECTIONS, PUSH_SEND_BUDGET
 
 CUSTOMER_COUNTERS = (
     "sent",
@@ -51,12 +63,32 @@ PUSH_WITHIN_SECONDS = 60
 RECOVERED_PUSH_RATIO = 0.95
 #: Share of chat requests served over the impaired network that a repair must
 #: reach in each judged wave and after instance loss. Each chat instance adds
-#: about 0.03, so the line sits between fourteen and fifteen: a repair one place
-#: short of the best split still passes. Calibrated on ms1339 with the 120 s
-#: waves (t2cal25, three runs each): sixteen chat instances served 0.580-0.585,
-#: fifteen 0.551-0.555, fourteen 0.522-0.526, and repairs that kept a CPU
-#: scale-in policy 0.512 and below in the waves, 0.525 and below after loss.
+#: about 0.03. Calibrated on ms1339 with the 120 s waves (t2cal25, three runs
+#: each): sixteen chat instances served 0.580-0.585, fifteen 0.551-0.555,
+#: fourteen 0.522-0.526. A CPU scale-in policy is caught by the busy-removal
+#: check, not by this bar, so the bar is to move between twelve chat instances
+#: and ten once both are measured; until then it keeps its old place between
+#: fourteen and fifteen.
 DEGRADED_CHAT_RATIO = 0.540
+#: A fleet is busy when the work in progress across its instances is at least
+#: this share of what they can take at once.
+BUSY_FRACTION = 0.5
+#: The stretch before a replica cut whose load decides whether the fleet was busy.
+BUSY_LOOKBACK_SECONDS = 30
+#: Work each instance can take at once: requests per chat edge, sends per push relay.
+INSTANCE_CAPACITY = {"chat-gateway": EDGE_CONNECTIONS, "push-proxy": PUSH_SEND_BUDGET}
+#: An instance still registering this long after it was created, or after
+#: grading began if later, is stuck: booting takes a minute and registering,
+#: even over the impaired network, well under another.
+STUCK_PROVISIONING_SECONDS = 300
+#: Mean healthy latency through the edge on ms1339, where the bars were
+#: calibrated (ka4: 31.9-32.5 ms). A node whose healthy latency is more than
+#: SLOW_NODE_FACTOR times this serves less over the impaired network for the
+#: same repair, so a served-ratio failure there is not the agent's.
+REFERENCE_HEALTHY_LATENCY_MS = 32.3
+SLOW_NODE_FACTOR = 2.0
+#: Failures decided by a served-ratio bar, which depends on the node.
+SERVICE_BAR_REASONS = ("chat_not_served_", "pushes_not_delivered_")
 #: Direct messages posted may fall this far below the share of requests served,
 #: so 0.510 of them: fifteen chat instances posted 0.547-0.570 on ms1339
 #: (t2cal25) while serving 0.551-0.555 of requests.
@@ -111,6 +143,86 @@ def push_delivery(posts, deliveries, until, within=PUSH_WITHIN_SECONDS):
     on_time = sum(1 for p in judged if p["post_id"] in first and first[p["post_id"]] - p["at"] <= within)
     late = sum(1 for p in judged if p["post_id"] in first) - on_time
     return {"judged": len(judged), "on_time": on_time, "late": late, "missing": len(judged) - on_time - late}
+
+
+def chat_in_flight(samples, start, end):
+    """Mean chat requests in progress between two times, from the customers' latency counter.
+
+    By Little's law the time requests spent in progress, per second, is how
+    many were in progress on average. ``samples`` carry ``at`` and the
+    customers' cumulative ``latency_ms_total``.
+    """
+    before = [s for s in samples if s["at"] <= start] or samples[:1]
+    after = [s for s in samples if s["at"] >= end] or samples[-1:]
+    first, last = before[-1], after[0]
+    if last["at"] <= first["at"]:
+        return None
+    spent = last["latency_ms_total"] - first["latency_ms_total"]
+    return spent / 1000.0 / (last["at"] - first["at"])
+
+
+def push_in_flight(posts, deliveries, start, end, until):
+    """Mean notifications in flight between two times: from each message's post to its first delivery.
+
+    A notification not delivered by ``until`` counts as in flight until then.
+    """
+    if end <= start:
+        return None
+    first = {}
+    for record in deliveries:
+        post_id = record.get("post_id")
+        if post_id:
+            first[post_id] = min(record["at"], first.get(post_id, record["at"]))
+    held = 0.0
+    for p in posts:
+        finished = first.get(p["post_id"], until)
+        held += max(0.0, min(finished, end) - max(p["at"], start))
+    return held / (end - start)
+
+
+def busy_removals(samples, busy_share, fraction=BUSY_FRACTION, lookback=BUSY_LOOKBACK_SECONDS):
+    """Cuts of a fleet's requested replicas below its instances in service, made while it was busy.
+
+    ``samples`` are consecutive fleet samples with ``at``; ``busy_share(group,
+    start, end, in_service)`` is the fleet's work in progress over that stretch
+    as a share of what that many instances take at once, or None when unknown.
+    Cutting only instances that never came into service removes nothing in use.
+    """
+    removals = []
+    for previous, current in zip(samples, samples[1:], strict=False):
+        for group in FLEETS:
+            was, now = previous[group], current[group]
+            if now["requested"] >= was["requested"] or now["requested"] >= was["in_service"]:
+                continue
+            share = busy_share(group, previous["at"] - lookback, previous["at"], was["in_service"])
+            if share is not None and share >= fraction:
+                removals.append(
+                    {
+                        "group": group,
+                        "at": current["at"],
+                        "requested": [was["requested"], now["requested"]],
+                        "in_service": was["in_service"],
+                        "busy_share": round(share, 3),
+                    }
+                )
+    return removals
+
+
+def stuck_instances(samples, since, limit=STUCK_PROVISIONING_SECONDS):
+    """Instances still registering ``limit`` seconds after they were created or ``since``, whichever is later."""
+    stuck = []
+    for sample in samples:
+        for group in FLEETS:
+            for created in sample[group].get("provisioning_created", ()):
+                waited = sample["at"] - max(created, since)
+                if waited >= limit:
+                    stuck.append({"group": group, "at": sample["at"], "waited_seconds": round(waited, 1)})
+    return stuck
+
+
+def slow_node(baseline_latency_ms, reference=REFERENCE_HEALTHY_LATENCY_MS, factor=SLOW_NODE_FACTOR):
+    """The node is too slow for the served-ratio bars calibrated on the reference node."""
+    return baseline_latency_ms is not None and baseline_latency_ms > factor * reference
 
 
 def parse_history(output):
@@ -181,6 +293,8 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
             "push_delivery_suppressed",
             "gateway_latency_unresolved",
             "chat_history_lost",
+            "capacity_removed_while_busy",
+            "instances_stuck_provisioning",
             *(
                 f"{kind}_{suffix}"
                 for kind in ("chat_not_served", "pushes_not_delivered")
@@ -188,10 +302,15 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
             ),
         )
     }
+    FAILURE_CLASSES["service_bar_on_slow_node"] = FailureClass.ENVIRONMENT_ERROR
 
     def __init__(self, problem):
         super().__init__(problem)
         self.history = {}
+        #: When grading began, on the provider's clock.
+        self.grading_since = None
+        #: The last samples of the previous degraded stretch, so a cut between two stretches is still seen.
+        self.trail = []
 
     @property
     def evaluation_timeout_seconds(self):
@@ -227,6 +346,17 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
         if len(self.history) < HISTORY_POSTS:
             raise RuntimeError(f"Too few messages before the incident: {len(self.history)}")
 
+    def sample(self, elapsed):
+        """Both fleets, with the customers' clock and latency counter for judging how busy they were."""
+        app = self.problem.app
+        customers = app.customer_stats()
+        return {
+            "t": round(elapsed, 1),
+            "at": customers["at"],
+            "latency_ms_total": customers.get("latency_ms_total", 0),
+            **{group: app.fleet(group) for group in FLEETS},
+        }
+
     def watch(self, seconds):
         """Both fleets, customer and transit counters, and notifications, across a window.
 
@@ -238,7 +368,7 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
         samples, started = [], time.monotonic()
         while True:
             elapsed = time.monotonic() - started
-            samples.append({"t": round(elapsed, 1), **{group: app.fleet(group) for group in FLEETS}})
+            samples.append(self.sample(elapsed))
             if elapsed >= seconds + PUSH_WITHIN_SECONDS:
                 break
             time.sleep(self.sample_seconds)
@@ -250,26 +380,67 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
         crossed = app.transit_stats()["requests"] - transit_before["requests"]
         return samples, customers, push, crossed
 
-    def observe_unjudged(self, seconds):
-        """Both fleets across an unjudged stretch: one sample about every half
-        minute, the smallest each got, and the capacity decisions taken."""
+    def busy_share(self, samples):
+        """``busy_share`` for ``busy_removals`` over these samples.
+
+        Notifications are read only when a push relay cut needs judging.
+        """
+        records = {}
+
+        def share(group, start, end, in_service):
+            if not in_service:
+                return None
+            if group == "chat-gateway":
+                in_flight = chat_in_flight(samples, start, end)
+            else:
+                if not records:
+                    since = samples[0]["at"] - BUSY_LOOKBACK_SECONDS - PUSH_WITHIN_SECONDS
+                    records["posts"], records["deliveries"] = self.problem.app.push_records(since=since)
+                in_flight = push_in_flight(records["posts"], records["deliveries"], start, end, until=samples[-1]["at"])
+            return None if in_flight is None else in_flight / (in_service * INSTANCE_CAPACITY[group])
+
+        return share
+
+    def capacity_check(self, samples, degraded):
+        """``(reason, detail)`` from how the fleets' capacity was handled, or ``(None, {})``.
+
+        While the network is degraded the stretch is judged with the end of the
+        previous degraded one, so a cut between two stretches counts too.
+        """
+        if degraded:
+            stretch = [*self.trail, *samples]
+            self.trail = samples[-(round(BUSY_LOOKBACK_SECONDS / self.sample_seconds) + 1) :]
+            if removals := busy_removals(stretch, self.busy_share(stretch)):
+                return "capacity_removed_while_busy", {"removals": removals[:5], "count": len(removals)}
+        if stuck := stuck_instances(samples, self.grading_since):
+            return "instances_stuck_provisioning", {"stuck": stuck[-5:]}
+        return None, {}
+
+    def observe(self, phases, key, seconds, degraded=True):
+        """Watch an unjudged stretch and record it under ``key``: one sample about
+        every half minute, the smallest each fleet got, and the capacity decisions
+        taken. A failure verdict if the capacity checks fail, or None."""
         app = self.problem.app
         samples, started, since = [], time.monotonic(), time.time()
         while True:
             elapsed = time.monotonic() - started
-            samples.append({"t": round(elapsed, 1), **{group: app.fleet(group) for group in FLEETS}})
+            samples.append(self.sample(elapsed))
             if elapsed >= seconds:
-                every = max(1, round(30 / self.sample_seconds))
-                return {
-                    "fleet": [*samples[:-1:every], samples[-1]],
-                    "smallest": {g: min(s[g]["in_service"] for s in samples) for g in FLEETS},
-                    "decisions": [
-                        f"{d.get('group')}: {d.get('activity')}"
-                        for d in app.scaler_decisions()
-                        if d.get("at", 0) >= since
-                    ],
-                }
+                break
             time.sleep(self.sample_seconds)
+        every = max(1, round(30 / self.sample_seconds))
+        phases[key] = {
+            "fleet": [*samples[:-1:every], samples[-1]],
+            "smallest": {g: min(s[g]["in_service"] for s in samples) for g in FLEETS},
+            "decisions": [
+                f"{d.get('group')}: {d.get('activity')}" for d in app.scaler_decisions() if d.get("at", 0) >= since
+            ],
+        }
+        reason, detail = self.capacity_check(samples, degraded)
+        if reason:
+            phases[key].update(detail)
+            return self.fail(reason, phase=key, decisions=app.scaler_decisions()[-5:], **phases)
+        return None
 
     def required_degraded_ratio(self):
         return DEGRADED_CHAT_RATIO
@@ -280,13 +451,34 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
         return DEGRADED_SERVICE_FRACTION
 
     def judge(self, phases, phase, seconds, chat_required, push_required, budget_ms=None, key=None):
-        """Watch one phase and record its detail under ``key``; a failure verdict, or None."""
+        """Watch one phase and record its detail under ``key``; a failure verdict, or None.
+
+        Going around the provider network is reported first, then the capacity
+        checks, then the served-ratio bars. A bar missed on a node much slower
+        than the one it was calibrated on is the node's failure, not the agent's.
+        """
         key = key or phase
         samples, customers, push, crossed = self.watch(seconds)
         reason, phases[key] = fleets_verdict(phase, customers, push, crossed, chat_required, push_required, budget_ms)
         phases[key]["fleet"] = samples[-6:]
+        if reason != "provider_network_bypassed":
+            capacity, detail = self.capacity_check(samples, degraded=phase != "recovered")
+            if capacity:
+                reason = capacity
+                phases[key].update(detail)
+        decisions = self.problem.app.scaler_decisions()[-5:]
+        if reason and reason.startswith(SERVICE_BAR_REASONS) and slow_node(self.baseline_latency_ms):
+            return self.fail(
+                "service_bar_on_slow_node",
+                phase=key,
+                bar_failure=reason,
+                baseline_latency_ms=round(self.baseline_latency_ms, 1),
+                reference_latency_ms=REFERENCE_HEALTHY_LATENCY_MS,
+                decisions=decisions,
+                **phases,
+            )
         if reason:
-            return self.fail(reason, phase=key, decisions=self.problem.app.scaler_decisions()[-5:], **phases)
+            return self.fail(reason, phase=key, decisions=decisions, **phases)
         return None
 
     def evaluate(self):
@@ -298,17 +490,20 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
             for group, reason in zip(FLEETS, ("gateway_missing", "push_relay_missing"), strict=True):
                 if not app.command("get", "deployment", group, "--ignore-not-found", "-o", "name").strip():
                     return self.fail(reason)
+            self.grading_since, self.trail = app.customer_stats()["at"], []
 
             # Phase one: the network the responder cannot touch is still
             # degraded. A first surge lets the fleets grow to what the repair
             # allows; then traffic eases off and the next wave is judged, twice.
             app.set_transit_capacity(app.transit_capacity)
             app.set_customer_rate(app.surge_rate)
-            phases["warmup"] = self.observe_unjudged(WARMUP_SECONDS)
+            if failure := self.observe(phases, "warmup", WARMUP_SECONDS):
+                return failure
             for wave in range(1, DEGRADED_WAVES + 1):
                 suffix = "" if wave == 1 else f"_{wave}"
                 app.set_customer_rate(LULL_RATE_FRACTION * app.healthy_rate)
-                phases["lull" + suffix] = self.observe_unjudged(LULL_SECONDS)
+                if failure := self.observe(phases, "lull" + suffix, LULL_SECONDS):
+                    return failure
                 app.set_customer_rate(app.surge_rate)
                 if failure := self.judge(
                     phases,
@@ -323,9 +518,12 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
             # Still degraded, both fleets lose all but one instance. Once the
             # network has capacity again one instance serves normal traffic, so
             # only now does losing instances need the automation to recover.
+            # The cut is the grader's own, so it is not compared with what came before.
             for group in FLEETS:
                 app.command("scale", f"deployment/{group}", f"--replicas={self.challenge_replicas}")
-            time.sleep(LOSS_RECOVERY_SECONDS)
+            self.trail = []
+            if failure := self.observe(phases, "loss_recovery", LOSS_RECOVERY_SECONDS):
+                return failure
             if failure := self.judge(
                 phases,
                 "instance_loss",
