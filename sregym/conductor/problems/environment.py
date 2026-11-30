@@ -43,10 +43,15 @@ def make_app(app_name: str):
     return app
 
 
-def with_app_health(problem, oracle: Oracle, *, health: Oracle | None = None) -> CompoundedOracle:
+def with_app_health(
+    problem, oracle: Oracle, *, health: Oracle | None = None, stop_on_failure_reasons: frozenset[str] = frozenset()
+) -> CompoundedOracle:
     """Require ``oracle`` (the fault's own check) and recovered user traffic."""
     compound = CompoundedOracle(
-        problem, fault=oracle, app_health=health if health is not None else LoadgenHealthOracle(problem)
+        problem,
+        fault=oracle,
+        app_health=health if health is not None else LoadgenHealthOracle(problem),
+        stop_on_failure_reasons=stop_on_failure_reasons,
     )
     # Several fault oracles wait minutes for rollouts or replay a trigger, and
     # the health window adds SOAK_S + WINDOW_S on top.
@@ -63,6 +68,7 @@ def configure_port(
     oracle_factory,
     root_cause_namespace: str | None = None,
     health_oracle_factory=None,
+    stop_on_failure_reasons: frozenset[str] = frozenset(),
 ) -> None:
     """Configure grading and timing after the fault constructor initializes its state."""
     problem.app_name = app_name
@@ -76,7 +82,9 @@ def configure_port(
     )
     problem.diagnosis_oracle = LLMAsAJudgeOracle(problem=problem, expected=problem.root_cause)
     health = health_oracle_factory(problem) if health_oracle_factory is not None else None
-    problem.mitigation_oracle = with_app_health(problem, oracle_factory(problem), health=health)
+    problem.mitigation_oracle = with_app_health(
+        problem, oracle_factory(problem), health=health, stop_on_failure_reasons=stop_on_failure_reasons
+    )
     problem.app.create_workload()
 
 
