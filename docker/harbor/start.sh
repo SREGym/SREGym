@@ -17,11 +17,45 @@ exec >>"$out/logs/start.log" 2>&1
 stage="startup"
 fail() {
     local reason="${1:-SREGym setup failed during: $stage. Log: $out/logs/start.log}"
+    if [ "$stage" = "cluster" ]; then
+        cp -a /var/log/node-*.log "$out/logs/" 2>/dev/null || true
+        {
+            echo "=== kubeconfig state ==="
+            ls -la "$kubeconfig" /root/.kube/config 2>&1 || true
+            echo "=== kubectl get nodes -o wide ==="
+            KUBECONFIG="$kubeconfig" timeout 15 kubectl get nodes -o wide 2>&1 || true
+            echo "=== kubectl describe nodes ==="
+            KUBECONFIG="$kubeconfig" timeout 15 kubectl describe nodes 2>&1 || true
+            echo "=== dmesg tail ==="
+            dmesg 2>&1 | tail -n 100 || true
+        } > "$out/logs/cluster-diag.txt" 2>&1 || true
+    fi
     echo "$reason"
     printf '{"state": "failed", "error": "%s"}\n' "$reason" > "$shared/status.json"
     echo failed > "$shared/state"
 }
 trap fail ERR
+
+check_cluster_entrypoint() {
+    local pid=$1 context=$2
+    if ! kill -0 "$pid" 2>/dev/null || grep -q '^State:[[:space:]]*Z' "/proc/$pid/status" 2>/dev/null; then
+        echo "Cluster entrypoint (pid $pid) exited $context"
+        return 1
+    fi
+}
+
+wait_for_ready_nodes() {
+    local pid=$1 nodes
+    while :; do
+        check_cluster_entrypoint "$pid" "before all four nodes became Ready" || return 1
+        # A stalled API request must not hide a launcher exit between polls.
+        if nodes=$(kubectl --request-timeout=5s get nodes --no-headers 2>/dev/null) &&
+            [ "$(grep -cw Ready <<< "$nodes")" -ge 4 ]; then
+            return 0
+        fi
+        sleep 3
+    done
+}
 
 # The kernel charges inotify instances to a user namespace's owner, against the
 # host's per-user limit (fs.inotify.max_user_instances, 128 by default), which a
@@ -59,10 +93,22 @@ if [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ] && [ "$start_cgroup" != / ] &
     echo "cluster cgroup: /sregym-cluster (started in shared cgroup $start_cgroup)"
 fi
 EGRESS_PROXY=127.0.0.1:3128 /bin/sh /usr/local/lib/userns-k3s/entrypoint.sh >"$out/logs/cluster.log" 2>&1 &
-timeout 300 bash -c "until [ -s $kubeconfig ]; do sleep 2; done"
+cluster_pid=$!
+kubeconfig_deadline=$((SECONDS + 300))
+until [ -s "$kubeconfig" ]; do
+    check_cluster_entrypoint "$cluster_pid" "before kubeconfig appeared"
+    if [ "$SECONDS" -ge "$kubeconfig_deadline" ]; then
+        echo "Timed out after 300s waiting for kubeconfig at $kubeconfig"
+        false
+    fi
+    sleep 2
+done
 cp "$kubeconfig" /root/.kube/config
 export KUBECONFIG=/root/.kube/config
-timeout 300 bash -c 'until [ "$(kubectl get nodes --no-headers 2>/dev/null | grep -cw Ready)" -ge 4 ]; do sleep 3; done'
+(
+    export -f check_cluster_entrypoint wait_for_ready_nodes
+    exec timeout 300 bash -c 'wait_for_ready_nodes "$1"' _ "$cluster_pid"
+)
 # SREGym's charts select KIND's empty control-plane label, which node.sh sets.
 timeout 120 bash -c 'until [ -z "$(kubectl get node kind-control-plane -o jsonpath="{.metadata.labels.node-role\.kubernetes\.io/control-plane}")" ]; do sleep 2; done'
 kubectl get nodes
