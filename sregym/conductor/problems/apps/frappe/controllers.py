@@ -205,6 +205,7 @@ class RollingUpdateMisconfiguredIA(Problem):
                 deployment_name=problem.faulty_service,
                 rollout_timeout_seconds=240,
             ),
+            stop_on_failure_reasons=frozenset({RollingUpdateMitigationOracle.RESTORE_FAILURE}),
         )
 
     @property

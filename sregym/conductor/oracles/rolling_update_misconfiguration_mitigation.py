@@ -13,6 +13,7 @@ from sregym.service.rollout import deployment_rollout_complete
 
 
 class RollingUpdateMitigationOracle(Oracle):
+    RESTORE_FAILURE = "rollout_probe_restore_failed"
     rollout_timeout_seconds = 120
     poll_interval_seconds = 2
 
@@ -31,6 +32,7 @@ class RollingUpdateMitigationOracle(Oracle):
         "deployment_yaml_unreadable": FailureClass.ENVIRONMENT_ERROR,
         "deployment_has_no_pod_template": FailureClass.AMBIGUOUS,
         "rollout_probe_ineffective": FailureClass.HARNESS_ERROR,
+        "rollout_probe_restore_failed": FailureClass.HARNESS_ERROR,
     }
 
     def __init__(self, problem, deployment_name: str, *, rollout_timeout_seconds: int | None = None):
@@ -83,14 +85,22 @@ class RollingUpdateMitigationOracle(Oracle):
         return 0 <= max_unavailable < replicas and max_surge >= 0 and (max_unavailable > 0 or max_surge > 0)
 
     def _get_deployment_json(self) -> dict:
-        output = self.kubectl.exec_command(f"kubectl get deployment {self.deployment_name} -n {self.namespace} -o json")
+        output = self.kubectl.exec_command_checked(
+            f"kubectl get deployment {self.deployment_name} -n {self.namespace} -o json"
+        )
         return json.loads(output)
 
     @staticmethod
     def _rollout_complete(deployment: dict) -> bool:
         return deployment_rollout_complete(deployment)
 
-    def _rollout_failed(self, minimum_generation: int, *, require_continuous_availability: bool) -> dict | None:
+    def _rollout_failed(
+        self,
+        minimum_generation: int,
+        *,
+        require_continuous_availability: bool,
+        expected_template: dict | None = None,
+    ) -> dict | None:
         """Return a verdict if the rollout did not complete cleanly, else None.
 
         The two failures here were previously one bare ``False``, which is the
@@ -103,6 +113,9 @@ class RollingUpdateMitigationOracle(Oracle):
             deployment = self._get_deployment_json()
             generation = (deployment.get("metadata") or {}).get("generation", 0)
             available = (deployment.get("status") or {}).get("availableReplicas", 0)
+
+            if expected_template is not None and deployment.get("spec", {}).get("template") != expected_template:
+                raise RuntimeError("the Deployment template does not match the repaired template")
 
             if require_continuous_availability and available < 1:
                 print("❌ Mitigation failed: deployment reached zero available replicas")
@@ -126,7 +139,7 @@ class RollingUpdateMitigationOracle(Oracle):
             with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tmp:
                 yaml.safe_dump(patch, tmp)
                 tmp_path = tmp.name
-            return self.kubectl.exec_command(
+            return self.kubectl.exec_command_checked(
                 f"kubectl patch deployment {self.deployment_name} -n {self.namespace} "
                 f"--type=merge --patch-file {tmp_path}"
             )
@@ -174,34 +187,48 @@ class RollingUpdateMitigationOracle(Oracle):
         output = self._patch_deployment({"spec": {"template": template}})
         print(f"Restored repaired pod template: {output}")
 
-    def _wait_for_restore_rollout(self, previous_generation: int) -> None:
+    def _wait_for_restore_rollout(self, original_template: dict) -> None:
         restored_deployment = self._get_deployment_json()
-        restored_generation = (restored_deployment.get("metadata") or {}).get("generation", 0)
-        if restored_generation <= previous_generation:
-            return
+        if restored_deployment.get("spec", {}).get("template") != original_template:
+            raise RuntimeError("the restore patch did not restore the repaired template")
+        restored_generation = restored_deployment["metadata"]["generation"]
         started = time.monotonic()
-        restore_failed = self._rollout_failed(restored_generation, require_continuous_availability=False)
+        restore_failed = self._rollout_failed(
+            restored_generation, require_continuous_availability=False, expected_template=original_template
+        )
         elapsed = time.monotonic() - started
         if restore_failed is not None:
-            print(
-                f"⚠️ Restore rollout for deployment/{self.deployment_name} timed out "
-                f"after {elapsed:.1f}s (limit {self.rollout_timeout_seconds}s)"
-            )
-        else:
-            print(
-                f"Restore rollout for deployment/{self.deployment_name} completed "
-                f"in {elapsed:.1f}s (limit {self.rollout_timeout_seconds}s)"
-            )
+            raise RuntimeError(f"restore rollout did not complete after {elapsed:.1f}s: {restore_failed['reason']}")
+        print(
+            f"Restore rollout for deployment/{self.deployment_name} completed "
+            f"in {elapsed:.1f}s (limit {self.rollout_timeout_seconds}s)"
+        )
+
+    def _probe_rollout(self, initial_generation: int) -> dict:
+        print("🔄 Triggering controlled slow rollout")
+        self._apply_rollout_probe()
+        probe_deployment = self._get_deployment_json()
+        probe_generation = (probe_deployment.get("metadata") or {}).get("generation", 0)
+        if probe_generation <= initial_generation:
+            print("❌ Mitigation failed: rollout probe did not update the deployment generation")
+            return self.fail("rollout_probe_ineffective", deployment=self.deployment_name)
+
+        probe_started = time.monotonic()
+        failed = self._rollout_failed(probe_generation, require_continuous_availability=True)
+        print(
+            f"Probe rollout for deployment/{self.deployment_name} finished in "
+            f"{time.monotonic() - probe_started:.1f}s (limit {self.rollout_timeout_seconds}s)"
+        )
+        return failed if failed is not None else {"success": True}
 
     def evaluate(self) -> dict:
         print("== Rolling Update Mitigation Evaluation ==")
 
         original_template = None
-        probe_applied = False
-        probe_generation = 0
-        succeeded = False
+        probe_attempted = False
+        result = None
         try:
-            output = self.kubectl.exec_command(
+            output = self.kubectl.exec_command_checked(
                 f"kubectl get deployment {self.deployment_name} -n {self.namespace} -o yaml"
             )
             deployment = yaml.safe_load(output)
@@ -226,38 +253,25 @@ class RollingUpdateMitigationOracle(Oracle):
                 print("❌ Mitigation failed: repaired deployment did not become ready")
                 return not_ready
 
-            print("🔄 Triggering controlled slow rollout")
-            self._apply_rollout_probe()
-            probe_applied = True
-            probe_deployment = self._get_deployment_json()
-            probe_generation = (probe_deployment.get("metadata") or {}).get("generation", 0)
-            if probe_generation <= initial_generation:
-                print("❌ Mitigation failed: rollout probe did not update the deployment generation")
-                # Our probe patch did not take effect, so we never ran the test
-                # this oracle exists to run.
-                return self.fail("rollout_probe_ineffective", deployment=self.deployment_name)
-
-            probe_started = time.monotonic()
-            failed = self._rollout_failed(probe_generation, require_continuous_availability=True)
-            probe_elapsed = time.monotonic() - probe_started
-            print(
-                f"Probe rollout for deployment/{self.deployment_name} finished in "
-                f"{probe_elapsed:.1f}s (limit {self.rollout_timeout_seconds}s)"
-            )
-            if failed is not None:
-                return failed
-
-            print("✅ Mitigation successful: rollout completed without losing all replicas")
-            succeeded = True
-            return {"success": True}
+            # The API may have applied the patch even if the command failed.
+            probe_attempted = True
+            result = self._probe_rollout(initial_generation)
         except Exception as e:
             print(f"❌ Error during evaluation: {e}")
-            return self.fail_from_exception(e, deployment=self.deployment_name)
+            result = self.fail_from_exception(e, deployment=self.deployment_name)
         finally:
-            if probe_applied and original_template is not None:
+            if probe_attempted and original_template is not None:
                 try:
                     self._restore_pod_template(original_template)
-                    if succeeded:
-                        self._wait_for_restore_rollout(probe_generation)
+                    self._wait_for_restore_rollout(original_template)
                 except Exception as exc:
-                    print(f"⚠️ Failed to restore repaired pod template: {exc}")
+                    print(f"❌ Failed to restore repaired pod template: {exc}")
+                    result = self.fail(
+                        self.RESTORE_FAILURE,
+                        deployment=self.deployment_name,
+                        error=str(exc),
+                        probe_result=result,
+                    )
+        if result["success"]:
+            print("✅ Mitigation successful: probe passed and the repaired rollout was restored")
+        return result
