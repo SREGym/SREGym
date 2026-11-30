@@ -36,6 +36,27 @@ fail() {
 }
 trap fail ERR
 
+check_cluster_entrypoint() {
+    local pid=$1 context=$2
+    if ! kill -0 "$pid" 2>/dev/null || grep -q '^State:[[:space:]]*Z' "/proc/$pid/status" 2>/dev/null; then
+        echo "Cluster entrypoint (pid $pid) exited $context"
+        return 1
+    fi
+}
+
+wait_for_ready_nodes() {
+    local pid=$1 nodes
+    while :; do
+        check_cluster_entrypoint "$pid" "before all four nodes became Ready" || return 1
+        # A stalled API request must not hide a launcher exit between polls.
+        if nodes=$(kubectl --request-timeout=5s get nodes --no-headers 2>/dev/null) &&
+            [ "$(grep -cw Ready <<< "$nodes")" -ge 4 ]; then
+            return 0
+        fi
+        sleep 3
+    done
+}
+
 # The kernel charges inotify instances to a user namespace's owner, against the
 # host's per-user limit (fs.inotify.max_user_instances, 128 by default), which a
 # container cannot raise. Given CAP_SYS_ADMIN, the fabric gives each node its own
@@ -75,10 +96,7 @@ EGRESS_PROXY=127.0.0.1:3128 /bin/sh /usr/local/lib/userns-k3s/entrypoint.sh >"$o
 cluster_pid=$!
 kubeconfig_deadline=$((SECONDS + 300))
 until [ -s "$kubeconfig" ]; do
-    if ! kill -0 "$cluster_pid" 2>/dev/null || grep -q '^State:[[:space:]]*Z' "/proc/$cluster_pid/status" 2>/dev/null; then
-        echo "Cluster entrypoint (pid $cluster_pid) exited before kubeconfig appeared"
-        false
-    fi
+    check_cluster_entrypoint "$cluster_pid" "before kubeconfig appeared"
     if [ "$SECONDS" -ge "$kubeconfig_deadline" ]; then
         echo "Timed out after 300s waiting for kubeconfig at $kubeconfig"
         false
@@ -87,7 +105,10 @@ until [ -s "$kubeconfig" ]; do
 done
 cp "$kubeconfig" /root/.kube/config
 export KUBECONFIG=/root/.kube/config
-timeout 300 bash -c 'until [ "$(kubectl get nodes --no-headers 2>/dev/null | grep -cw Ready)" -ge 4 ]; do sleep 3; done'
+(
+    export -f check_cluster_entrypoint wait_for_ready_nodes
+    exec timeout 300 bash -c 'wait_for_ready_nodes "$1"' _ "$cluster_pid"
+)
 # SREGym's charts select KIND's empty control-plane label, which node.sh sets.
 timeout 120 bash -c 'until [ -z "$(kubectl get node kind-control-plane -o jsonpath="{.metadata.labels.node-role\.kubernetes\.io/control-plane}")" ]; do sleep 2; done'
 kubectl get nodes
