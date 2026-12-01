@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sregym.conductor.oracles.incident_arena import CheckResult
+from sregym.conductor.oracles.scenario import CheckResult
 from sregym.conductor.problems.apps.slack_spine.base import SlackSpineProblem
 from sregym.conductor.problems.apps.slack_spine.components import SlackLeg
 
@@ -121,7 +121,7 @@ class SequencerMode(SlackLeg):
 
 
 class SlackSplitSequencer(SlackSpineProblem):
-    """Incident Arena 007: non-atomic sequencer silently duplicates per-channel sequence numbers."""
+    """Adapted from Incident Arena task 007: non-atomic sequencer silently duplicates per-channel sequence numbers."""
 
     TASK = "007--slack-spine--06-F3-split-sequencer-eef5b438"
     PROBLEM_ID = "slack_split_sequencer"

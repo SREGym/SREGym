@@ -7,8 +7,8 @@ import shlex
 import time
 from collections.abc import Callable
 
-from sregym.conductor.oracles.incident_arena import CheckResult
-from sregym.conductor.problems.incident_arena import FaultLeg
+from sregym.conductor.oracles.scenario import CheckResult
+from sregym.conductor.problems.scenario import FaultLeg
 from sregym.service.apps.frappe.application import Frappe
 from sregym.service.apps.frappe.operations import (
     DEQUEUE_COMMANDS,
@@ -152,7 +152,7 @@ class RedisQueueFlags(FrappeLeg):
 
     The flags live in the Bitnami ``start-master.sh`` ConfigMap (the chart's
     ``redis-queue.master.extraFlags``), so they persist across broker restarts
-    exactly as the Incident Arena task committed them; ``frappe-admin`` (driven
+    exactly as the task contract commits them; ``frappe-admin`` (driven
     by the toolbox's ``reconfigure-infra.sh``) repairs the same script.
     """
 

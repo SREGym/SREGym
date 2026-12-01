@@ -10,7 +10,7 @@ from sregym.service.apps.helpers import image_reference
 
 
 class FrappeWritesAndQueueOOM(FrappeProblem):
-    """Incident Arena 005: read-only MariaDB masking revoked grants + 4mb queue that cannot dequeue."""
+    """Adapted from Incident Arena task 005: read-only MariaDB masking revoked grants + 4mb queue that cannot dequeue."""
 
     TASK = "005--frappe--07-writes-and-queue-oom-f1db8f42"
     PROBLEM_ID = "frappe_writes_and_queue_oom"

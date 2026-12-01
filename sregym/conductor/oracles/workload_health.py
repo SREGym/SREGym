@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 
 from sregym.conductor.oracles.base import Oracle
-from sregym.conductor.oracles.incident_arena import OutcomeSpec, evaluate_outcome
+from sregym.conductor.oracles.scenario import OutcomeSpec, evaluate_outcome
 
 
 class LoadgenHealthOracle(Oracle):

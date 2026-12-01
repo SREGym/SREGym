@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from sregym.conductor.oracles import workload_health as common
-from sregym.generators.workload.incident_arena_ledger import summarize
+from sregym.generators.workload.app_loadgen_ledger import summarize
 
 
 def summary(*, correct=True, dropped=0, latency=10, critical_broken=False):
