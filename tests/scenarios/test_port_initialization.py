@@ -5,6 +5,8 @@ import pytest
 from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.environment_ports import PORTED_PROBLEMS
 
+BASELINE_OVERRIDES = {"priority_preemption_cascade_saleor": 180}
+
 
 @pytest.mark.parametrize("problem_id,factory", sorted(PORTED_PROBLEMS.items()))
 def test_port_initializes_its_actual_parent_with_the_selected_app(offline_port_cluster, problem_id, factory):
@@ -24,7 +26,8 @@ def test_port_initializes_its_actual_parent_with_the_selected_app(offline_port_c
     assert problem.namespace in {"frappe", "saleor", "slack-spine"}
     assert problem.fault_injected is False
     assert problem.results == {}
-    assert problem.baseline_duration_s == 120
+    # #1247 gives the Saleor preemption port a longer healthy-baseline window.
+    assert problem.baseline_duration_s == BASELINE_OVERRIDES.get(problem_id, 120)
     assert problem.app.wrk is not None
 
     # Native fault parents keep ownership of their recovery state. Their

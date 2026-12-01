@@ -245,6 +245,7 @@ class _KubernetesGuard:
         self.original_environment = {name: os.environ.get(name) for name in _KUBERNETES_ENVIRONMENT}
         self.environment_dir = tempfile.TemporaryDirectory(prefix="sregym-pytest-")
         self.disabled_kubeconfig = str(Path(self.environment_dir.name) / "missing-kubeconfig")
+        self.stub_commands = False
         self.access_context = ContextVar("kubernetes_test_access", default=None)
         self.current_access = None
         self.attempts = []
@@ -297,7 +298,11 @@ class _KubernetesGuard:
         @functools.wraps(original)
         def spawn(path, argv, env, **kwargs):
             if not self.allowed:
-                if _cluster_command(argv, executable=path) and not _offline_helm_command([path, *argv[1:]]):
+                if (
+                    not self.stub_commands
+                    and _cluster_command(argv, executable=path)
+                    and not _offline_helm_command([path, *argv[1:]])
+                ):
                     self.block(f"os.{name}")
                 env = self.child_environment(env)
             return original(path, argv, env, **kwargs)
@@ -314,7 +319,11 @@ class _KubernetesGuard:
                 return original(*args, **kwargs)
             arguments = signature.bind(*args, **kwargs).arguments
             path, argv = arguments["file"], arguments["args"]
-            if _cluster_command(argv, executable=path) and not _offline_helm_command([path, *argv[1:]]):
+            if (
+                not self.stub_commands
+                and _cluster_command(argv, executable=path)
+                and not _offline_helm_command([path, *argv[1:]])
+            ):
                 self.block(f"os.{name}")
             return spawn_with_environment(arguments["mode"], path, argv, self.child_environment(arguments.get("env")))
 
@@ -388,6 +397,9 @@ class _KubernetesGuard:
                         and executable is None
                         and _offline_helm_command(value)
                     ):
+                        should_block = False
+                    if self.stub_commands:
+                        # The test put stub kubectl/helm scripts first on PATH.
                         should_block = False
                     if name == "__init__":
                         bound.arguments["env"] = self.child_environment(arguments.get("env"))
@@ -492,10 +504,12 @@ def pytest_collection_modifyitems(config, items):
 def pytest_runtest_protocol(item):
     guard = item.config.stash[_GUARD]
     guard.set_live_access(bool(item.config.getoption("--allow-kubernetes") and item.get_closest_marker("integration")))
+    guard.stub_commands = item.get_closest_marker("stub_cluster_commands") is not None
     guard.attempts.clear()
     try:
         yield
     finally:
+        guard.stub_commands = False
         guard.set_live_access(False)
 
 

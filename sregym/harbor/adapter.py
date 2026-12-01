@@ -273,11 +273,15 @@ def inspect_problems(problem_ids: list[str] | None = None) -> Inspection:
         kubeconfig = Path(tmp) / "kubeconfig"
         kubeconfig.write_text(_OFFLINE_KUBECONFIG)
         output = Path(tmp) / "inspection.json"
-        env = {**os.environ, "KUBECONFIG": str(kubeconfig)}
+        # The child adopts the offline kubeconfig itself, before importing
+        # SREGym. A dedicated variable survives wrappers that rewrite
+        # KUBECONFIG for child processes, such as the test suite's guard.
+        env = {**os.environ, "KUBECONFIG": str(kubeconfig), "SREGYM_INSPECTION_KUBECONFIG": str(kubeconfig)}
         command = [
             sys.executable,
             "-c",
-            "import sys; from sregym.harbor.adapter import _inspection_worker; "
+            "import os, sys; os.environ['KUBECONFIG'] = os.environ.pop('SREGYM_INSPECTION_KUBECONFIG'); "
+            "from sregym.harbor.adapter import _inspection_worker; "
             "_inspection_worker(sys.argv[1], sys.argv[2:])",
             str(output),
             *(problem_ids or ()),
@@ -421,7 +425,9 @@ class SREGymAdapter:
                 DATASET_README.read_text(),
                 {
                     "dataset_title": title,
-                    "dataset_summary": summary.format(count=len(configs), apps=f"{len(apps)} application" + ("s" if len(apps) != 1 else "")),
+                    "dataset_summary": summary.format(
+                        count=len(configs), apps=f"{len(apps)} application" + ("s" if len(apps) != 1 else "")
+                    ),
                     "dataset_name": self.dataset_name,
                     "cpus": str(self.cpus),
                     "memory_mb": str(self.memory_mb),

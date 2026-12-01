@@ -77,6 +77,7 @@ def test_task_image_keeps_the_problem_root_only(task_dir):
         assert "privileged" not in (task_dir / name).read_text().replace("unprivileged", ""), name
 
 
+@pytest.mark.stub_cluster_commands
 def test_setup_failures_use_the_backend_state_files(tmp_path):
     # start.sh fails before the backend exists, so it writes the backend's
     # state files itself; sregym-ready must read them the same way.

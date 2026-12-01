@@ -17,9 +17,14 @@ from sregym.harbor import adapter
 PORTS = ["priority_preemption_cascade_saleor", "calico_route_reflector_label_drift_slack_spine"]
 
 # Constructed in a child process: the kubernetes client reads KUBECONFIG at import.
+# The test guard rewrites KUBECONFIG for children, so the offline config travels
+# in its own variable and the child adopts it before importing SREGym.
 CHILD = textwrap.dedent(
     """
+    import os
     import sys
+
+    os.environ["KUBECONFIG"] = os.environ.pop("TEST_OFFLINE_KUBECONFIG")
     from sregym.conductor.problems.registry import ProblemRegistry
 
     problem = ProblemRegistry().get_problem(sys.argv[1])()
@@ -37,7 +42,7 @@ def test_port_wraps_app_cleanup_once(problem_id, tmp_path):
     kubeconfig.write_text(adapter._OFFLINE_KUBECONFIG)
     result = subprocess.run(
         [sys.executable, "-c", CHILD, problem_id],
-        env={**os.environ, "KUBECONFIG": str(kubeconfig)},
+        env={**os.environ, "TEST_OFFLINE_KUBECONFIG": str(kubeconfig)},
         capture_output=True,
         text=True,
         timeout=300,

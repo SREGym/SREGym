@@ -291,6 +291,7 @@ def test_http_routes(make_backend):
         backend.stop_servers()
 
 
+@pytest.mark.stub_cluster_commands
 def test_failed_setup_records_the_cluster_state(make_backend, tmp_path, monkeypatch):
     # A stand-in kubectl: one unready pod, and each call echoes its arguments.
     bin_dir = tmp_path / "bin"

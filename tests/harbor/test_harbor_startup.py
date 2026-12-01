@@ -7,6 +7,9 @@ from pathlib import Path
 
 import pytest
 
+# These tests run the startup script against stub kubectl scripts on PATH.
+pytestmark = pytest.mark.stub_cluster_commands
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
