@@ -298,6 +298,42 @@ def inspect_problems(problem_ids: list[str] | None = None) -> Inspection:
     )
 
 
+# Paths an overlay may carry: the package the backend imports. Everything else in
+# the image (charts, Docker files, dependencies) must match the base image.
+OVERLAY_PATHS = ("sregym",)
+OVERLAY_DIR = "overlay"
+OVERLAY_DELETIONS = ".overlay-deleted"
+_OVERLAY_DOCKERFILE = f"""
+# SREGym code this task needs that the base image lacks (a private dataset
+# ships it with each task). /opt/sregym stays root-only.
+COPY {OVERLAY_DIR}/ /opt/sregym/
+RUN if [ -f /opt/sregym/{OVERLAY_DELETIONS} ]; then \\
+        cd /opt/sregym && xargs -r -d '\\n' rm -f -- < {OVERLAY_DELETIONS} && rm -f {OVERLAY_DELETIONS}; \\
+    fi
+"""
+
+
+def overlay_changes(base_ref: str) -> tuple[list[str], list[str]]:
+    """Files under OVERLAY_PATHS that differ between base_ref and HEAD: (changed, deleted).
+
+    Reads committed content only, so an overlay reproduces a commit, not a
+    working tree. Dependency changes cannot be overlaid; they need a new base image.
+    """
+
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout
+
+    git("rev-parse", "--verify", f"{base_ref}^{{commit}}")
+    locked = git("diff", "--name-only", base_ref, "HEAD", "--", "pyproject.toml", "uv.lock").split()
+    if locked:
+        raise ValueError(f"Dependencies changed since {base_ref} ({', '.join(locked)}); build a new base image instead")
+    changed, deleted = [], []
+    for line in git("diff", "--name-status", "--no-renames", base_ref, "HEAD", "--", *OVERLAY_PATHS).splitlines():
+        status, path = line.split("\t", 1)
+        (deleted if status == "D" else changed).append(path)
+    return changed, deleted
+
+
 def _render(text: str, values: dict[str, str]) -> str:
     for key, value in values.items():
         text = text.replace("{{" + key + "}}", value)
@@ -326,6 +362,7 @@ class SREGymAdapter:
         storage_mb: int = DEFAULT_STORAGE_MB,
         dataset_name: str = DEFAULT_DATASET_NAME,
         task_image_repo: str | None = None,
+        overlay_base: str | None = None,
     ):
         self.output_dir = output_dir
         self.limit = limit
@@ -339,6 +376,10 @@ class SREGymAdapter:
         self.storage_mb = storage_mb
         self.dataset_name = dataset_name
         self.task_image_repo = task_image_repo
+        self.overlay_base = overlay_base
+        self._overlay: tuple[list[str], list[str]] | None = None
+        if overlay_base and task_image_repo:
+            raise ValueError("--overlay-base and --task-image-repo cannot be combined: overlays build on the provider")
 
     def task_image(self, info: ProblemInfo) -> str | None:
         """Prebuilt image for a task, tagged with its name and the backend image it builds on."""
@@ -412,7 +453,29 @@ class SREGymAdapter:
         # Harbor's docker environment merges a task's own compose file, so the
         # settings the cluster needs travel with the task: no flags for users.
         shutil.copyfile(DOCKER_SETTINGS, task_dir / "environment" / "docker-compose.yaml")
+        if self.overlay_base:
+            self._write_overlay(task_dir / "environment")
         return task_dir
+
+    def _write_overlay(self, environment: Path) -> None:
+        if self._overlay is None:
+            self._overlay = overlay_changes(self.overlay_base)
+        changed, deleted = self._overlay
+        if not changed and not deleted:
+            return
+        root = environment / OVERLAY_DIR
+        for path in changed:
+            content = subprocess.run(
+                ["git", "show", f"HEAD:{path}"], cwd=REPO_ROOT, capture_output=True, check=True
+            ).stdout
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        if deleted:
+            root.mkdir(parents=True, exist_ok=True)
+            (root / OVERLAY_DELETIONS).write_text("".join(f"{path}\n" for path in deleted))
+        with (environment / "Dockerfile").open("a") as dockerfile:
+            dockerfile.write(_OVERLAY_DOCKERFILE)
 
     def write_dataset_readme(self) -> Path:
         """Write the dataset README that Harbor Hub shows, listing every task in the directory."""
@@ -488,6 +551,12 @@ def main(argv=None) -> int:
         "Each task.toml then names docker_image, so providers pull instead of building; "
         "build and push them with python -m sregym.harbor.build_images",
     )
+    parser.add_argument(
+        "--overlay-base",
+        default=None,
+        help="Commit the --backend-image was built from. Each task then carries the files under sregym/ that "
+        "changed since, so tasks for problems not in the published image (e.g. a private dataset) build on it",
+    )
     args = parser.parse_args(argv)
 
     task_ids = list(PROBLEM_SETS[args.suite]) if args.suite else args.task_ids
@@ -512,6 +581,7 @@ def main(argv=None) -> int:
         storage_mb=args.storage_mb,
         dataset_name=dataset_name,
         task_image_repo=args.task_image_repo,
+        overlay_base=args.overlay_base,
     )
     try:
         written, skipped = adapter.run()
