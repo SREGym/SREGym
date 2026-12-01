@@ -40,6 +40,9 @@ group "default" {
     "blueprint-hotel",
     "stress",
     "openwhisk",
+    "workspace-edge",
+    "workspace-edge-releases",
+    "workspace-mail",
   ]
 }
 
@@ -75,6 +78,9 @@ group "publish" {
     "blueprint-hotel",
     "stress",
     "openwhisk",
+    "workspace-edge",
+    "workspace-edge-releases",
+    "workspace-mail",
   ]
 }
 
@@ -212,7 +218,6 @@ target "slack-spine-images" {
       { name = "builder", component = "builder", variant = "normal", repository = "slack-app-builder", digest = "5201d7a4c6e4313c2b9d01209ff6aed413af6f4cc2e11d667631f0ce4920fa07" },
       { name = "python", component = "python", variant = "normal", repository = "slack-py", digest = "c3a51b1ab5082f337ae5e8c1f2d60467273b1e73440580fc7e1132564b943c12" },
       { name = "toolbox", component = "toolbox", variant = "normal", repository = "slack-main", digest = "e3dec9737ddfb496b7c380ff529248bf4216514f0d0127f91e41973c05d940f9" },
-      { name = "loadgen", component = "loadgen", variant = "normal", repository = "slack-loadgen", digest = "5a8bfa7e291a3e9ddc32eca99d291531964f08e3b1e269bd59fc9236a1eebbd2" },
       { name = "pgbouncer", component = "pgbouncer", variant = "normal", repository = "slack-pgbouncer", digest = "70dc0e4aefb23ba0646a3410358732ba8358f3b8aa95b8595f2decbba56ceff0" },
     ]
   }
@@ -222,6 +227,12 @@ target "slack-spine-images" {
     VARIANT = image.variant
   }
   tags = ["${REGISTRY}/slack-spine:${IMAGE_TAG}-${image.name}"]
+}
+
+target "slack-spine-loadgen" {
+  inherits = ["_common"]
+  context = "docker/apps/slack_spine/loadgen"
+  tags = ["${REGISTRY}/slack-spine:${IMAGE_TAG}-loadgen"]
 }
 
 target "slack-spine-go" {
@@ -239,6 +250,36 @@ target "slack-spine-minio" {
     mc-source = "https://github.com/minio/mc.git#04c5116c9bdf8b762acc54b5500a9a276a5ec05a"
   }
   tags = ["${REGISTRY}/slack-spine:${IMAGE_TAG}-minio"]
+}
+
+# The gateway's release history: 2026.06.4 is the last release before the
+# shared admission table; the problem rolls the fleet through all four.
+target "workspace-edge" {
+  inherits = ["_common"]
+  context = "docker/apps/workspace/edge-gw"
+  args = { VERSION = "2026.11.1" }
+  tags = ["${REGISTRY}/workspace:${IMAGE_TAG}-edge-2026.11.1"]
+}
+
+target "workspace-edge-releases" {
+  inherits = ["_common"]
+  name = "workspace-edge-${replace(release.version, ".", "-")}"
+  matrix = {
+    release = [
+      { version = "2026.06.4", tags = "release2606" },
+      { version = "2026.07.2", tags = "" },
+      { version = "2026.09.1", tags = "" },
+    ]
+  }
+  context = "docker/apps/workspace/edge-gw"
+  args = { VERSION = release.version, TAGS = release.tags }
+  tags = ["${REGISTRY}/workspace:${IMAGE_TAG}-edge-${release.version}"]
+}
+
+target "workspace-mail" {
+  inherits = ["_common"]
+  context = "docker/apps/workspace/mail"
+  tags = ["${REGISTRY}/workspace:${IMAGE_TAG}-mail"]
 }
 
 target "mattermost-server" {
@@ -288,8 +329,8 @@ target "social-network" {
 
 target "openresty-thrift" {
   inherits = ["_common"]
-  context = "SREGym-applications/socialNetwork/docker/openresty-thrift"
-  dockerfile = "xenial/Dockerfile"
+  context = "SREGym-applications/socialNetwork"
+  dockerfile = "docker/openresty-thrift/xenial/Dockerfile"
   tags = ["${REGISTRY}/openresty-thrift:${IMAGE_TAG}"]
 }
 
@@ -310,7 +351,7 @@ target "agent-base" {
   inherits = ["_common"]
   context = "."
   dockerfile = "docker/agents/Dockerfile"
-  // Match the Kubernetes version used by the bundled KIND node image.
+  // Keep kubectl on the same Kubernetes minor version as the KIND node image.
   args = { KUBECTL_VERSION = "v1.32.1" }
   tags = ["${REGISTRY}/agent-base:${IMAGE_TAG}"]
 }

@@ -14,6 +14,7 @@ from pathlib import Path
 import requests
 
 from clients.claudecode.claudecode_agent import ClaudeCodeAgent
+from clients.harness.bedrock import is_bedrock_model
 from clients.harness.problem_id import resolve_problem_id
 from clients.harness.stages import mitigation_workflow
 from logger import init_logger
@@ -39,7 +40,11 @@ def run_preflight() -> None:
     # drop ANTHROPIC_API_KEY for this subprocess so the Claude CLI authenticates
     # via OAuth (and the preflight tests the same path the actual run uses).
     env = os.environ.copy()
-    if env.get("CLAUDE_CODE_OAUTH_TOKEN"):
+    if is_bedrock_model(os.environ["AGENT_MODEL_ID"]):
+        env["CLAUDE_CODE_USE_BEDROCK"] = "1"
+        env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    elif env.get("CLAUDE_CODE_OAUTH_TOKEN"):
         env.pop("ANTHROPIC_API_KEY", None)
 
     command = ["claude", "-p", "say ok", "--model", m]
@@ -202,6 +207,11 @@ Important:
 - You can query metrics and traces through the available observability tools
 - The conductor API is available at {get_api_base_url()}
 """
+    if os.environ.get("CHIRON_MCP_URL"):
+        instruction += (
+            "- A Chiron MCP server is available. Its incident_brief tool summarizes current symptoms "
+            "and the most likely recent cause for a namespace.\n"
+        )
 
     logger.info(f"Built instruction:\n{instruction}")
     return instruction

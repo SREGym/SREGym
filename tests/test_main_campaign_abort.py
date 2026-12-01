@@ -6,9 +6,11 @@ import time
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
+
+from sregym.agent_registry import AgentRegistration
 
 
 def _load_main_module():
@@ -44,7 +46,7 @@ def test_driver_wrapper_preserves_partial_results_and_failure(monkeypatch):
     monkeypatch.setattr(benchmark_main.LAUNCHER, "cleanup_all", lambda: None)
     monkeypatch.setattr(benchmark_main, "request_shutdown", lambda: shutdown_called.append(True))
 
-    benchmark_main._run_driver_and_shutdown(object())
+    benchmark_main._run_driver_and_shutdown(SimpleNamespace(mcp_server=Mock()))
 
     assert benchmark_main._driver_results == partial_results
     assert isinstance(benchmark_main._driver_error, benchmark_main.BenchmarkCampaignAborted)
@@ -145,6 +147,7 @@ def test_interrupt_stops_agent_before_driver_owned_teardown(monkeypatch):
     monkeypatch.setattr(benchmark_main, "Conductor", lambda **kwargs: conductor)
     monkeypatch.setattr(benchmark_main, "_configure_model_environment", lambda args: ("unused", "unused"))
     monkeypatch.setattr(benchmark_main, "set_profile", lambda profile: None)
+    monkeypatch.setattr(benchmark_main, "check_api_port_available", lambda: None)
     monkeypatch.setattr(benchmark_main, "driver_loop", driver)
     monkeypatch.setattr(benchmark_main, "run_api", interrupt)
     monkeypatch.setattr(benchmark_main, "request_shutdown", Mock())
@@ -222,6 +225,7 @@ def test_judge_preflight_is_deferred_until_effective_stages_are_known(monkeypatc
     monkeypatch.setattr(benchmark_main, "init_logger", lambda: None)
     monkeypatch.setattr(benchmark_main, "_configure_model_environment", lambda args: ("unused", "unused"))
     monkeypatch.setattr(benchmark_main, "set_profile", lambda profile: None)
+    monkeypatch.setattr(benchmark_main, "check_api_port_available", lambda: None)
     monkeypatch.setattr(benchmark_main, "run_judge_preflight_check", lambda: calls.append(True))
 
     class ReachedConductor(Exception):
@@ -245,6 +249,49 @@ def test_judge_preflight_is_deferred_until_effective_stages_are_known(monkeypatc
     with pytest.raises(ReachedConductor):
         benchmark_main._run_benchmark(args)
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("hook_spec", "error"),
+    [
+        ("missing_colon", ValueError),
+        ("missing_sregym_test_hook_module:hooks", ModuleNotFoundError),
+        ("json:missing_sregym_test_hooks", AttributeError),
+    ],
+)
+def test_invalid_hooks_fail_before_agent_preparation(monkeypatch, hook_spec, error):
+    benchmark_main = _load_main_module()
+    monkeypatch.setattr(benchmark_main.os, "environ", benchmark_main.os.environ.copy())
+    monkeypatch.setattr(benchmark_main, "_configure_model_environment", lambda args: ("unused", "unused"))
+    monkeypatch.setattr(benchmark_main, "set_profile", lambda profile: None)
+    monkeypatch.setattr(benchmark_main, "check_api_port_available", lambda: None)
+    monkeypatch.setattr(benchmark_main, "get_container_host_bind_address", lambda: "127.0.0.1")
+    registration = AgentRegistration(name="codex", install_script="install-codex.sh", hooks=hook_spec)
+    monkeypatch.setattr(benchmark_main, "get_agent", lambda *args, **kwargs: registration)
+    launcher = Mock()
+    monkeypatch.setattr(benchmark_main, "LAUNCHER", launcher)
+    preflight = Mock()
+    constructor = Mock()
+    monkeypatch.setattr(benchmark_main, "run_preflight_check", preflight)
+    monkeypatch.setattr(benchmark_main, "Conductor", constructor)
+    args = SimpleNamespace(
+        agent="codex",
+        internet_access="filtered",
+        container_hardening="on",
+        profile="full",
+        noise=False,
+        use_external_harness=False,
+        force_build=False,
+        stages=["mitigation"],
+    )
+
+    with pytest.raises(error):
+        benchmark_main._run_benchmark(args)
+
+    launcher.enable_container_isolation.assert_not_called()
+    launcher._container_runner.prepare_agent_tools.assert_not_called()
+    preflight.assert_not_called()
+    constructor.assert_not_called()
 
 
 def test_cleanup_deadline_covers_namespace_deletion_and_honors_override(monkeypatch):
@@ -293,5 +340,151 @@ def test_deployment_retries_only_transient_failures(
     )
     conductor.bind_phase_ledger.assert_called_once()
     assert results == [
-        {None: [{"problem_id": "problem", "attempt": 1, "deployment_profile": "full", "deploy_failed": True}]}
+        {
+            None: [
+                {
+                    "problem_id": "problem",
+                    "attempt": 1,
+                    "deployment_profile": "full",
+                    "deploy_failed": True,
+                    "deploy_attempts": expected_attempts,
+                }
+            ]
+        }
     ]
+
+
+def test_timed_out_agent_gets_the_normal_exit_reap_grace(monkeypatch, tmp_path):
+    benchmark_main = _load_main_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(benchmark_main.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(benchmark_main, "get_profile", lambda: "full")
+    monkeypatch.setattr(benchmark_main, "list_agents", lambda path: {"agent": object()})
+    monkeypatch.setattr(benchmark_main.trace_postprocess, "write_trajectory", lambda _run_dir: None)
+    run = Mock(finalize_and_publish=Mock(return_value=tmp_path / "run"))
+    run.save_judge_responses.side_effect = lambda snapshot: snapshot
+    monkeypatch.setattr(benchmark_main, "RunArtifacts", SimpleNamespace(create=Mock(return_value=run)))
+    cleanup_agent = Mock()
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "cleanup_agent", cleanup_agent)
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "set_agent_kubeconfig", Mock())
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "internet_policy_result", Mock(return_value={}))
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "_procs", {})
+    conductor = SimpleNamespace(
+        problems=Mock(get_problem_ids=Mock(return_value=["problem"])),
+        results={},
+        phases=None,
+        stage_sequence=[],
+        submission_stage="running",
+        register_agent=Mock(),
+        start_k8s_proxy=Mock(),
+        stop_k8s_proxy=Mock(),
+        get_agent_kubeconfig_path=Mock(return_value="kubeconfig"),
+        bind_phase_ledger=Mock(),
+        start_problem=AsyncMock(),
+        close_submissions=Mock(return_value=False),
+        missing_submission_stages=Mock(return_value=False),
+        finish_problem_in_background=Mock(),
+        wait_for_submission_work=AsyncMock(),
+        finalize_attempt_status=Mock(return_value="incomplete"),
+    )
+
+    # A negative budget puts the deadline in the past before the first poll.
+    benchmark_main.driver_loop(conductor, agent_to_run="agent", agent_timeout=-1)
+
+    assert conductor.results["timed_out"] is True
+    assert cleanup_agent.call_args_list == [
+        call("agent", timeout=benchmark_main.AGENT_REAP_GRACE_SECONDS),
+        call("agent"),
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "interrupt"])
+def test_campaign_stops_mcp_after_teardown_before_api_shutdown(monkeypatch, outcome):
+    benchmark_main = _load_main_module()
+    events = []
+    conductor = SimpleNamespace(mcp_server=Mock())
+    conductor.mcp_server.stop_port_forward.side_effect = lambda: events.append("stop_mcp")
+    stop_event = threading.Event()
+
+    def driver(*args, **kwargs):
+        events.append("driver")
+        if outcome == "failure":
+            raise RuntimeError("deployment failed")
+        if outcome == "interrupt":
+            stop_event.set()
+            raise benchmark_main.BenchmarkCampaignAborted("interrupted", [])
+        return []
+
+    monkeypatch.setattr(benchmark_main, "driver_loop", driver)
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "cleanup_all", lambda: events.append("agents"))
+    monkeypatch.setattr(benchmark_main, "cleanup_interrupted_problem", lambda c: events.append("teardown"))
+    monkeypatch.setattr(benchmark_main, "request_shutdown", lambda: events.append("shutdown"))
+    benchmark_main._run_driver_and_shutdown(conductor, stop_event=stop_event)
+    expected = ["driver", "agents"]
+    if outcome == "interrupt":
+        expected.append("teardown")
+    assert events == expected + ["stop_mcp", "shutdown"]
+
+
+def test_external_harness_does_not_stop_mcp(monkeypatch):
+    benchmark_main = _load_main_module()
+    conductor = SimpleNamespace(mcp_server=Mock())
+    monkeypatch.setattr(benchmark_main, "driver_loop", lambda *a, **k: [])
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "cleanup_all", lambda: None)
+    shutdown = Mock()
+    monkeypatch.setattr(benchmark_main, "request_shutdown", shutdown)
+    benchmark_main._run_driver_and_shutdown(conductor, use_external_harness=True)
+    conductor.mcp_server.stop_port_forward.assert_not_called()
+    shutdown.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["agents", "teardown", "mcp"])
+def test_cleanup_failure_still_shuts_down_api(monkeypatch, failure):
+    benchmark_main = _load_main_module()
+    conductor = SimpleNamespace(mcp_server=Mock())
+    stop_event = threading.Event()
+    stop_event.set()
+    monkeypatch.setattr(benchmark_main, "driver_loop", lambda *a, **k: [])
+    cleanup_agents = Mock(side_effect=RuntimeError("agents") if failure == "agents" else None)
+    teardown = Mock(side_effect=RuntimeError("teardown") if failure == "teardown" else None)
+    if failure == "mcp":
+        conductor.mcp_server.stop_port_forward.side_effect = RuntimeError("mcp")
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "cleanup_all", cleanup_agents)
+    monkeypatch.setattr(benchmark_main, "cleanup_interrupted_problem", teardown)
+    shutdown = Mock()
+    monkeypatch.setattr(benchmark_main, "request_shutdown", shutdown)
+    if failure == "mcp":
+        benchmark_main._run_driver_and_shutdown(conductor, stop_event=stop_event)
+    else:
+        with pytest.raises(RuntimeError, match=failure):
+            benchmark_main._run_driver_and_shutdown(conductor, stop_event=stop_event)
+    conductor.mcp_server.stop_port_forward.assert_called_once()
+    shutdown.assert_called_once()
+
+
+def test_campaign_reaps_its_forward_and_leaves_borrowed_process_alive(monkeypatch):
+    import subprocess
+
+    from sregym.service.mcp_server import MCPServer
+
+    benchmark_main = _load_main_module()
+    server = object.__new__(MCPServer)
+    owned = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    borrowed = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    server.port_forward_process = owned
+    conductor = SimpleNamespace(mcp_server=server)
+    monkeypatch.setattr(benchmark_main, "driver_loop", lambda *a, **k: [])
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "cleanup_all", lambda: None)
+    monkeypatch.setattr(benchmark_main, "request_shutdown", lambda: None)
+    try:
+        benchmark_main._run_driver_and_shutdown(conductor)
+        assert owned.poll() is not None
+        # Reusing somebody else's forward doesn't store their process handle.
+        server.port_forward_process = None
+        benchmark_main._run_driver_and_shutdown(conductor)
+        assert borrowed.poll() is None
+    finally:
+        for process in (owned, borrowed):
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=5)

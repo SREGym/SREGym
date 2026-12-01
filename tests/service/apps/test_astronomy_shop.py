@@ -1,3 +1,4 @@
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import yaml
@@ -5,6 +6,8 @@ import yaml
 from sregym.service.apps import astronomy_shop
 from sregym.service.apps.astronomy_shop import AstronomyShop
 from sregym.service.helm import Helm
+
+CHART = Path(__file__).resolve().parents[3] / "SREGym-applications/astronomy-shop/charts/opentelemetry-demo"
 
 
 def _app(architectures: set[str]) -> AstronomyShop:
@@ -76,6 +79,17 @@ def test_full_profile_caps_ui_descriptors_without_increasing_memory():
     ui = values["components"]["flagd"]["sidecarContainers"][0]
     assert ui["name"] == "flagd-ui"
     assert ui["resources"]["limits"]["memory"] == "250Mi"
+
+
+def test_flagd_service_exposes_ofrep_beside_grpc():
+    # The 2.2.0 load-generator evaluates flags over OFREP (port 8016 unless
+    # FLAGD_OFREP_PORT says otherwise). The chart keeps the gRPC port under
+    # service.port, so the fix adds OFREP through ports and both are rendered.
+    fixes = yaml.safe_load((AstronomyShop._VALUES_DIR / "astronomy-shop-fixes.yaml").read_text())
+    assert fixes["components"]["flagd"]["ports"] == [{"name": "ofrep", "value": 8016}]
+    upstream = yaml.safe_load((CHART / "values.yaml").read_text())
+    assert upstream["components"]["flagd"]["service"]["port"] == 8013
+    assert "ports" not in upstream["components"]["flagd"]
 
 
 def test_arm_go_services_have_memory_headroom():
@@ -155,3 +169,32 @@ def test_locust_exporter_sidecar_is_not_chronically_throttled():
     assert sidecar["name"] == "locust-exporter"
     cpu = sidecar["resources"]["limits"]["cpu"]
     assert cpu.endswith("m") and int(cpu[:-1]) >= 200
+
+
+def test_busybox_init_containers_reuse_the_node_image():
+    # busybox:latest implies imagePullPolicy Always, so every pod start pulled from Docker Hub
+    # and a failed pull left pods stuck in Init, hiding the injected fault. A list override
+    # replaces the chart's list, so each copied one must match the chart's apart from the
+    # pull policy, and a copy the chart has since dropped or changed would quietly revive it.
+    upstream = yaml.safe_load((CHART / "values.yaml").read_text())["components"]
+    fixes = yaml.safe_load((AstronomyShop._VALUES_DIR / "astronomy-shop-fixes.yaml").read_text())["components"]
+
+    def busybox(components):
+        return {
+            name
+            for name, component in components.items()
+            if any(c["image"].startswith("busybox") for c in component.get("initContainers") or [])
+        }
+
+    assert busybox(upstream), "the chart no longer has busybox init containers; drop this override"
+    assert busybox(upstream) <= busybox(fixes)
+    for name in busybox(fixes):
+        containers = fixes[name]["initContainers"]
+        for c in containers:
+            if c["image"].startswith("busybox"):
+                assert c["imagePullPolicy"] == "IfNotPresent", name
+        if name == "product-catalog":
+            continue
+        chart = upstream.get(name, {}).get("initContainers")
+        assert chart, f"{name}: the chart dropped this init container, drop the override"
+        assert containers == [{**c, "imagePullPolicy": "IfNotPresent"} for c in chart], name

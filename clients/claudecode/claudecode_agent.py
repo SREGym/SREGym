@@ -3,12 +3,14 @@ Claude Code agent implementation for SREGym.
 Based on Harbor's Claude Code agent implementation for parity experiments.
 """
 
+import json
 import logging
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
+from clients.harness.bedrock import is_bedrock_model
 from clients.harness.token_usage import aggregate_usage, read_jsonl, sum_counts, token_count, usage_metrics
 
 logger = logging.getLogger("all.claudecode.agent")
@@ -104,13 +106,43 @@ class ClaudeCodeAgent:
         "WebSearch",
     ]
 
+    CHIRON_MCP_TOOLS = [
+        "mcp__chiron__incident_brief",
+        "mcp__chiron__k8s_changes",
+        "mcp__chiron__active_alerts",
+    ]
+
     @classmethod
     def allowed_tools(cls) -> list[str]:
         tools = list(cls.ALLOWED_TOOLS)
         if os.environ.get("AGENT_INTERNET_ACCESS") == "filtered":
             tools.remove("WebFetch")
             tools.remove("WebSearch")
+        if os.environ.get("CHIRON_MCP_URL"):
+            tools += cls.CHIRON_MCP_TOOLS
         return tools
+
+    def _write_chiron_mcp_config(self) -> Path | None:
+        """Write the Chiron MCP server config when CHIRON_MCP_URL is set.
+
+        The token is referenced as ${CHIRON_MCP_TOKEN}, which Claude Code expands from its
+        environment, so it is never written to the logs dir.
+        """
+        url = os.environ.get("CHIRON_MCP_URL")
+        if not url:
+            return None
+        path = self.logs_dir / "chiron-mcp.json"
+        config = {
+            "mcpServers": {
+                "chiron": {
+                    "type": "http",
+                    "url": url,
+                    "headers": {"Authorization": "Bearer ${CHIRON_MCP_TOKEN}"},
+                }
+            }
+        }
+        path.write_text(json.dumps(config, indent=2))
+        return path
 
     def __init__(
         self,
@@ -248,7 +280,12 @@ class ClaudeCodeAgent:
         api_key = os.environ.get("ANTHROPIC_API_KEY", "")
         oauth_token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
 
-        if not api_key and not oauth_token:
+        # bedrock/<inference-profile> runs Claude Code on Bedrock with the forwarded AWS credentials.
+        if is_bedrock_model(self.model_name):
+            env["CLAUDE_CODE_USE_BEDROCK"] = "1"
+            env.pop("ANTHROPIC_API_KEY", None)
+            env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+        elif not api_key and not oauth_token:
             logger.error("=" * 80)
             logger.error("ERROR: No Anthropic API authentication found")
             logger.error("Please set one of the following environment variables:")
@@ -262,7 +299,9 @@ class ClaudeCodeAgent:
         # while the conductor / judge separately uses an API key from
         # ANTHROPIC_API_KEY). Drop ANTHROPIC_API_KEY from the agent's env so
         # the Claude Code CLI authenticates via the OAuth path.
-        if oauth_token:
+        if env.get("CLAUDE_CODE_USE_BEDROCK"):
+            pass
+        elif oauth_token:
             env["CLAUDE_CODE_OAUTH_TOKEN"] = oauth_token
             env.pop("ANTHROPIC_API_KEY", None)
         elif api_key:
@@ -289,6 +328,9 @@ class ClaudeCodeAgent:
         ]
         if reasoning_effort:
             command.extend(["--effort", reasoning_effort])
+        # Before --allowedTools: both options take several values.
+        if mcp_config := self._write_chiron_mcp_config():
+            command.extend(["--mcp-config", str(mcp_config)])
         command.extend(["--allowedTools", *self.allowed_tools()])
 
         logger.info(f"Executing command: {' '.join(command)}")

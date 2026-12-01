@@ -52,13 +52,13 @@ class IngressNginx:
                     [
                         "helm",
                         "list",
-                        # Every release state, as Helm 3's --all did; Helm 4 removed --all.
+                        # Explicit status filters work on both Helm 3 and 4.
                         "--deployed",
                         "--failed",
                         "--pending",
-                        "--superseded",
-                        "--uninstalling",
                         "--uninstalled",
+                        "--uninstalling",
+                        "--superseded",
                         "--namespace",
                         self.namespace,
                         "--filter",

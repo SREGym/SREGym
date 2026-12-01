@@ -117,6 +117,19 @@ if (( ${#registry_mirrors[@]} )); then
     done
     printf '%b' "$hosts" > /run/sregym-containerd-certs.d/docker.io/hosts.toml
 fi
+# Optional ghcr.io mirrors (comma-separated URLs), e.g. a host registry holding
+# images built locally before they are published: a digest-pinned reference
+# resolves identically from either. Only KIND's containerd uses them.
+IFS=, read -r -a ghcr_mirrors <<<"${SREGYM_GHCR_MIRRORS:-}"
+if (( ${#ghcr_mirrors[@]} )); then
+    mkdir -p /run/sregym-containerd-certs.d/ghcr.io
+    hosts='server = "https://ghcr.io"\n'
+    for mirror in "${ghcr_mirrors[@]}"; do
+        hosts+="\n[host.\"$mirror\"]\n  capabilities = [\"pull\", \"resolve\"]\n"
+        [[ $mirror == http://* ]] && hosts+='  skip_verify = true\n'
+    done
+    printf '%b' "$hosts" > /run/sregym-containerd-certs.d/ghcr.io/hosts.toml
+fi
 dockerd --host=unix:///var/run/docker.sock "${mirror_args[@]}" \
     --storage-driver="${SREGYM_DOCKER_STORAGE_DRIVER:-overlay2}" >"$daemon_log" 2>&1 &
 daemon_pid=$!
