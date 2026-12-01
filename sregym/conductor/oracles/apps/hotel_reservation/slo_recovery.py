@@ -11,6 +11,7 @@ class HotelReservationRecoveryCheck(ApplicationRecoveryCheck):
         "profiles": ("mongodb-profile", "profile-db", "hotels"),
         "reservations": ("mongodb-reservation", "reservation-db", "reservation"),
     }
+    verify_collections = ("profiles",)
 
     def verify_requests(self, url, records):
         profiles = {str(row["id"]): row for row in records["profiles"]}
