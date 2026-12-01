@@ -1,4 +1,4 @@
-"""Slack-like polyglot system from Incident Arena (slack-spine substrate)."""
+"""Slack-like polyglot system (slack-spine substrate)."""
 
 from __future__ import annotations
 
@@ -6,13 +6,13 @@ import json
 import shlex
 from pathlib import Path
 
-from sregym.service.apps.components.incident_arena import IncidentArenaApplication
+from sregym.service.apps.components.chart_app import ChartApplication
 from sregym.service.apps.helpers import image_reference
 
 APP_ROLES = ("auth", "workspace", "channel", "message", "thread", "file", "search", "notification", "platform")
 
 
-class SlackSpine(IncidentArenaApplication):
+class SlackSpine(ChartApplication):
     app_id = "slack-spine"
     metadata_file = Path(__file__).with_name("metadata.json")
     values_file = Path(__file__).with_name("values.yaml")

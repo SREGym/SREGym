@@ -8,7 +8,7 @@ from sregym.service.apps.frappe.operations import HEALTHY_QUEUE_FLAGS, unlimited
 
 
 class FrappeDeskAndQueueOutage(FrappeProblem):
-    """Incident Arena 002: per-account connection cap + min-replicas-to-write on a standalone broker."""
+    """Adapted from Incident Arena task 002: per-account connection cap + min-replicas-to-write on a standalone broker."""
 
     TASK = "002--frappe--07-desk-and-queue-outage-64526986"
     PROBLEM_ID = "frappe_desk_and_queue_outage"

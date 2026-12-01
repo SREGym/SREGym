@@ -181,7 +181,7 @@ class ImageSlowLoadSlack(Problem):
     ``STORE_HOLD_MS``. Here the dose is 10s (a latent deploy-time env) and the
     toggle is pushed only onto svc-notification, so users' unread badges
     (``GET /unread``) take 10s and time out while everything else is fast.
-    (Incident Arena tasks 009/010 push the same event onto auth, workspace and
+    (Other scenarios push the same event onto auth, workspace and
     notification together with a 100-250 ms dose.)
     """
 

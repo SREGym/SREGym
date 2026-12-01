@@ -121,7 +121,7 @@ class RBACMisconfigurationSaleor(RBACMisconfiguration):
         print("== Fault Injection: RBAC Init Container Misconfiguration ==")
         injector = VirtualizationFaultInjector(namespace=self.namespace)
         original = injector._get_deployment_yaml(self.faulty_service)
-        # Incident Arena charts may disable automountServiceAccountToken; the new ServiceAccount's token
+        # These charts may disable automountServiceAccountToken; the new ServiceAccount's token
         # must be mounted for the init container to reach the API server and be denied by RBAC.
         self.kubectl.patch_deployment(
             self.faulty_service,

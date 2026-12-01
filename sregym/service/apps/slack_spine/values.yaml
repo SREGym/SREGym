@@ -1,7 +1,7 @@
-# SREGym deployment overlay for the Incident Arena slack-spine chart.
+# SREGym deployment overlay for the slack-spine chart.
 #
 # Deploys the healthy system under test with the images pinned by the
-# Incident Arena tasks, drops the Harbor harness (agent foothold, egress proxy,
+# tasks, drops the Harbor harness (agent foothold, egress proxy,
 # DNS filter, in-chart Prometheus/Loki/obs-mcp) in favour of SREGym's own
 # observability stack, and replaces the foothold with an operator toolbox.
 # Problems layer their load profile and fault values on top of this file.
@@ -54,7 +54,7 @@ sregym:
     app: load-generator
   loadgenEnv:
     # SREGym pins the episode start itself, possibly long after the sidecar
-    # boots (Incident Arena's 1800 s limit assumed Harbor's healthcheck).
+    # boots (the task's 1800 s limit assumed Harbor's healthcheck).
     - name: EPISODE_START_TIMEOUT_S
       value: "86400"
   toolbox:

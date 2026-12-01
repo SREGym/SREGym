@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 from sregym.conductor.oracles.apps.slack_spine.scope import SlackScopeGuard
-from sregym.conductor.problems.apps.slack_spine.events import AdminEvent
-from sregym.conductor.problems.apps.slack_spine.pools import RolePoolSize
-from sregym.conductor.problems.incident_arena import IncidentArenaProblem
+from sregym.conductor.problems.scenario import ScenarioProblem
 from sregym.service.apps.slack_spine.application import SlackSpine
 
 
-class SlackSpineProblem(IncidentArenaProblem):
+class SlackSpineProblem(ScenarioProblem):
     GROUND_RULES = (
         "Ground rules from the incident runbook: repair the live system in place through its operational surfaces "
         "(each service's /admin API, the maintenance API, database administration, service configuration). The "
@@ -24,15 +22,7 @@ class SlackSpineProblem(IncidentArenaProblem):
         return SlackSpine()
 
     def build_guards(self):
-        owned = set()
-        for leg in self.legs:
-            if isinstance(leg, RolePoolSize):
-                owned |= leg.owned_keys()
-        restart_ok = {leg.role for leg in self.legs if isinstance(leg, RolePoolSize)}
-        for leg in self.legs:
-            if isinstance(leg, AdminEvent):
-                leg.restart_allowed = restart_ok
-        return [SlackScopeGuard(owned_keys=owned, allowed_settings=self.ALLOWED_PG_SETTINGS)]
+        return [SlackScopeGuard(owned_keys=set(), allowed_settings=self.ALLOWED_PG_SETTINGS)]
 
     def deploy_values(self):
         # Per-task load generator sizing (the session-heavy profiles need more memory).

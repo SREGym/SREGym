@@ -17,7 +17,7 @@ class FeatureFlagLatentBugSlack(Problem):
     non-atomic read-modify-write channel_seq allocator behind
     ``SEQUENCER_MODE``; with the flag on and concurrent sends arriving it
     hands out duplicate sequence numbers while every pod stays Running and
-    every send returns 201. (Incident Arena task 007 uses the same toggle.)
+    every send returns 201. (slack_split_sequencer uses the same toggle.)
     """
 
     def __init__(self, faulty_service: str = "svc-message"):
