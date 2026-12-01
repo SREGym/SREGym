@@ -298,9 +298,10 @@ def inspect_problems(problem_ids: list[str] | None = None) -> Inspection:
     )
 
 
-# Paths an overlay may carry: the package the backend imports. Everything else in
-# the image (charts, Docker files, dependencies) must match the base image.
-OVERLAY_PATHS = ("sregym",)
+# Paths an overlay may carry: the package the backend imports and the image pins
+# it resolves at import time. Everything else in the image (charts, Docker
+# build files, dependencies) must match the base image.
+OVERLAY_PATHS = ("sregym", "docker/images.lock.json")
 OVERLAY_DIR = "overlay"
 OVERLAY_DELETIONS = ".overlay-deleted"
 _OVERLAY_DOCKERFILE = f"""

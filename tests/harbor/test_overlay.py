@@ -19,6 +19,9 @@ def repo(tmp_path, monkeypatch):
     (root / "sregym" / "problems" / "old.py").write_text("OLD = 1\n")
     (root / "docs").mkdir()
     (root / "docs" / "notes.md").write_text("notes\n")
+    (root / "docker").mkdir()
+    (root / "docker" / "images.lock.json").write_text('{"a": "x@sha256:1"}\n')
+    (root / "docker" / "Dockerfile").write_text("FROM x\n")
     (root / "pyproject.toml").write_text("[project]\nname = 'x'\n")
     _git(root, "init", "-q")
     _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
@@ -28,6 +31,8 @@ def repo(tmp_path, monkeypatch):
     (root / "sregym" / "problems" / "public.py").write_text("PUBLIC = 2\n")
     (root / "sregym" / "problems" / "old.py").unlink()
     (root / "docs" / "notes.md").write_text("more notes\n")
+    (root / "docker" / "images.lock.json").write_text('{"a": "x@sha256:1", "b": "y@sha256:2"}\n')
+    (root / "docker" / "Dockerfile").write_text("FROM y\n")
     _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
     _git(root, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "private")
     monkeypatch.setattr(adapter, "REPO_ROOT", root)
@@ -37,7 +42,8 @@ def repo(tmp_path, monkeypatch):
 def test_overlay_lists_changed_and_deleted_package_files(repo):
     root, base = repo
     changed, deleted = adapter.overlay_changes(base)
-    assert sorted(changed) == ["sregym/problems/private.py", "sregym/problems/public.py"]
+    # Image pins are runtime data; other Docker files are not overlaid.
+    assert sorted(changed) == ["docker/images.lock.json", "sregym/problems/private.py", "sregym/problems/public.py"]
     assert deleted == ["sregym/problems/old.py"]
 
 
