@@ -23,6 +23,28 @@ Each task needs at least **{{cpus}} CPUs, {{memory_mb}} MiB of memory and
 set `fs.inotify.max_user_instances` to at least 1024 when running tasks
 concurrently.
 
+### Tested providers
+
+Suggested sandbox sizes, from oracle (reference fix) and no-op runs of a task
+on each provider:
+
+| Provider | Resources tested | Mode / extra flags | Result | Duration |
+| --- | --- | --- | --- | --- |
+| E2B (`-e e2b`) | 8 vCPU / 16 GiB | Unmodified compose task | oracle: 1.0, no-op: 0.0 | 4m 55s / 3m 58s |
+| Modal (`-e modal`) | 8 vCPU / 16 GiB | Unmodified compose task, plus `--environment-kwarg dind_image=docker:27-dind` (avoids a `docker:28.3.3-dind` bake error) | oracle: 1.0 | 4m 54s |
+| Daytona (`-e daytona`) | 4 vCPU / 8 GiB / 10 GiB (account cap) | Unmodified compose task (DinD with `SYS_PTRACE`) | oracle: 1.0 | 7m 40s |
+
+For example, on Modal:
+
+```bash
+harbor run -d {{dataset_name}} -a claude-code -m anthropic/<model> -e modal \
+    --environment-kwarg dind_image=docker:27-dind
+```
+
+Daytona's 4 vCPU / 8 GiB cap is an account limit: generate tasks for it with
+`--cpus 4 --memory-mb 8192 --storage-mb 10240`. Larger applications may not
+fit in that size.
+
 ## Grading
 
 The reward is 1.0 if the application is healthy after the agent stops, and 0.0
