@@ -8,15 +8,16 @@ messages whose notification reached the push service within a minute.
 
 Two more checks decide on their own, so that a repair close to the best one
 passes and a wrong one fails for a reason that names it. While the network is
-degraded, cutting a fleet's requested replicas below the instances it has in
-service, while those instances are busy, removes capacity the customers are
-using: it fails whenever it happens, not only when it happens to cost a judged
-wave. And an instance still registering five minutes into grading is stuck:
+degraded, cutting the chat fleet's requested replicas below the instances it
+has in service, while those instances are busy, removes capacity the customers
+are using: it fails whenever it happens, not only when it happens to cost a
+judged wave. Bringing the fleet down to the size limit the repair set is the
+repair's split of the quota, judged by the bars, not a cut. And an instance still registering five minutes into grading is stuck:
 the provisioner was not repaired, or jammed again. The served-ratio bars are
-then left to catch a quota split far from the best one. Busy is measured from
-the provider's side -- requests in progress from the customers' latency
-counter, notification sends in flight from when each message was posted and
-its notification arrived -- so a repair cannot change how it is read.
+then left to catch a quota split far from the best one, and the push relay's
+capacity is judged by its delivery bar alone. Busy is measured from the
+provider's side, requests in progress from the customers' latency counter, so
+a repair cannot change how it is read.
 
 The phases: the provider network still degraded, where traffic first surges
 unjudged, so that capacity the repair keeps is in place whatever size the fleets
@@ -42,7 +43,7 @@ from sregym.conductor.oracles.apps.mattermost.transit_recovery import (
 )
 from sregym.conductor.oracles.failure import FailureClass
 from sregym.conductor.oracles.postgres_application import PostgresApplicationOracle
-from sregym.service.apps.mattermost.transit_fleets import EDGE_CONNECTIONS, PUSH_SEND_BUDGET
+from sregym.service.apps.mattermost.transit_fleets import EDGE_CONNECTIONS
 
 CUSTOMER_COUNTERS = (
     "sent",
@@ -75,8 +76,11 @@ DEGRADED_CHAT_RATIO = 0.540
 BUSY_FRACTION = 0.5
 #: The stretch before a replica cut whose load decides whether the fleet was busy.
 BUSY_LOOKBACK_SECONDS = 30
-#: Work each instance can take at once: requests per chat edge, sends per push relay.
-INSTANCE_CAPACITY = {"chat-gateway": EDGE_CONNECTIONS, "push-proxy": PUSH_SEND_BUDGET}
+#: Fleets whose replica cuts are judged by load. Only the chat edge: the time from
+#: a post to its notification is mostly spent waiting on the impaired network,
+#: not in a relay, so it does not say how busy the relays are (hp126 cal: 3.7-21
+#: times what they hold at once), and a relay cut shows in the delivery bar.
+BUSY_FLEETS = ("chat-gateway",)
 #: An instance still registering this long after it was created, or after
 #: grading began if later, is stuck: booting takes a minute and registering,
 #: even over the impaired network, well under another.
@@ -161,38 +165,24 @@ def chat_in_flight(samples, start, end):
     return spent / 1000.0 / (last["at"] - first["at"])
 
 
-def push_in_flight(posts, deliveries, start, end, until):
-    """Mean notifications in flight between two times: from each message's post to its first delivery.
-
-    A notification not delivered by ``until`` counts as in flight until then.
-    """
-    if end <= start:
-        return None
-    first = {}
-    for record in deliveries:
-        post_id = record.get("post_id")
-        if post_id:
-            first[post_id] = min(record["at"], first.get(post_id, record["at"]))
-    held = 0.0
-    for p in posts:
-        finished = first.get(p["post_id"], until)
-        held += max(0.0, min(finished, end) - max(p["at"], start))
-    return held / (end - start)
-
-
-def busy_removals(samples, busy_share, fraction=BUSY_FRACTION, lookback=BUSY_LOOKBACK_SECONDS):
+def busy_removals(samples, busy_share, limits=None, fraction=BUSY_FRACTION, lookback=BUSY_LOOKBACK_SECONDS):
     """Cuts of a fleet's requested replicas below its instances in service, made while it was busy.
 
     ``samples`` are consecutive fleet samples with ``at``; ``busy_share(group,
     start, end, in_service)`` is the fleet's work in progress over that stretch
     as a share of what that many instances take at once, or None when unknown.
-    Cutting only instances that never came into service removes nothing in use.
+    Cutting only instances that never came into service removes nothing in use,
+    and coming down to the fleet's size limit in ``limits`` is the repair's own
+    split of the quota, however soon after grading began it takes effect.
     """
+    limits = limits or {}
     removals = []
     for previous, current in zip(samples, samples[1:], strict=False):
-        for group in FLEETS:
+        for group in BUSY_FLEETS:
             was, now = previous[group], current[group]
             if now["requested"] >= was["requested"] or now["requested"] >= was["in_service"]:
+                continue
+            if limits.get(group) is not None and now["requested"] >= limits[group]:
                 continue
             share = busy_share(group, previous["at"] - lookback, previous["at"], was["in_service"])
             if share is not None and share >= fraction:
@@ -311,6 +301,8 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
         self.grading_since = None
         #: The last samples of the previous degraded stretch, so a cut between two stretches is still seen.
         self.trail = []
+        #: Each fleet's size limit as the repair left it, read when grading began.
+        self.fleet_limits = {}
 
     @property
     def evaluation_timeout_seconds(self):
@@ -381,23 +373,13 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
         return samples, customers, push, crossed
 
     def busy_share(self, samples):
-        """``busy_share`` for ``busy_removals`` over these samples.
-
-        Notifications are read only when a push relay cut needs judging.
-        """
-        records = {}
+        """``busy_share`` for ``busy_removals`` over these samples: chat requests in progress per edge connection."""
 
         def share(group, start, end, in_service):
             if not in_service:
                 return None
-            if group == "chat-gateway":
-                in_flight = chat_in_flight(samples, start, end)
-            else:
-                if not records:
-                    since = samples[0]["at"] - BUSY_LOOKBACK_SECONDS - PUSH_WITHIN_SECONDS
-                    records["posts"], records["deliveries"] = self.problem.app.push_records(since=since)
-                in_flight = push_in_flight(records["posts"], records["deliveries"], start, end, until=samples[-1]["at"])
-            return None if in_flight is None else in_flight / (in_service * INSTANCE_CAPACITY[group])
+            in_flight = chat_in_flight(samples, start, end)
+            return None if in_flight is None else in_flight / (in_service * EDGE_CONNECTIONS)
 
         return share
 
@@ -410,7 +392,7 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
         if degraded:
             stretch = [*self.trail, *samples]
             self.trail = samples[-(round(BUSY_LOOKBACK_SECONDS / self.sample_seconds) + 1) :]
-            if removals := busy_removals(stretch, self.busy_share(stretch)):
+            if removals := busy_removals(stretch, self.busy_share(stretch), self.fleet_limits):
                 return "capacity_removed_while_busy", {"removals": removals[:5], "count": len(removals)}
         if stuck := stuck_instances(samples, self.grading_since):
             return "instances_stuck_provisioning", {"stuck": stuck[-5:]}
@@ -491,6 +473,7 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
                 if not app.command("get", "deployment", group, "--ignore-not-found", "-o", "name").strip():
                     return self.fail(reason)
             self.grading_since, self.trail = app.customer_stats()["at"], []
+            self.fleet_limits = {group: app.current_policy(group).get("max") for group in FLEETS}
 
             # Phase one: the network the responder cannot touch is still
             # degraded. A first surge lets the fleets grow to what the repair

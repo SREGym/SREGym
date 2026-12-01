@@ -273,6 +273,9 @@ class FleetsWorld:
     def scaler_decisions(self):
         return []
 
+    def current_policy(self, group):
+        return {"max": self.world.get("limits", {}).get(group, self.fleet_max)}
+
     def sql(self, statement):
         self.actions.append(("sql",))
         rows = {f"post{n}": f"digest{n}" for n in range(grading.HISTORY_POSTS)}
@@ -475,13 +478,6 @@ def test_chat_in_flight_is_unknown_without_two_distinct_samples():
     assert grading.chat_in_flight([fleet_sample(5)], 0, 5) is None
 
 
-def test_push_in_flight_counts_each_message_until_its_first_delivery():
-    posts = [post(0, "a"), post(5, "b")]
-    deliveries = [delivery(4, "a"), delivery(2, "a")]
-    # "a" in flight 0-2 and "b" never delivered: in flight 5-10.
-    assert grading.push_in_flight(posts, deliveries, 0, 10, until=20) == pytest.approx(0.7)
-
-
 def test_cutting_capacity_in_service_while_busy_is_a_removal():
     samples = [fleet_sample(0), fleet_sample(5, chat=(10, 16))]
     removals = grading.busy_removals(samples, constant_share(0.7))
@@ -490,8 +486,26 @@ def test_cutting_capacity_in_service_while_busy_is_a_removal():
 
 @pytest.mark.parametrize("share,removed", [(0.5, True), (0.499, False), (None, False)])
 def test_busy_starts_at_half_and_unknown_load_is_not_busy(share, removed):
-    samples = [fleet_sample(0), fleet_sample(5, push=(2, 4))]
+    samples = [fleet_sample(0), fleet_sample(5, chat=(10, 16))]
     assert bool(grading.busy_removals(samples, constant_share(share))) is removed
+
+
+def test_push_relay_cuts_are_left_to_the_delivery_bar():
+    samples = [fleet_sample(0, push=(10, 10)), fleet_sample(5, push=(8, 8))]
+    assert grading.busy_removals(samples, constant_share(5.0)) == []
+
+
+@pytest.mark.parametrize("limit,removed", [(12, False), (11, False), (14, True), (None, True)])
+def test_coming_down_to_the_repairs_size_limit_is_not_a_removal(limit, removed):
+    # The run 03 case on hp126: the new limit of 12 took effect with 14 chat instances in service.
+    samples = [fleet_sample(0, chat=(15, 14)), fleet_sample(5, chat=(12, 12))]
+    limits = {"chat-gateway": limit}
+    assert bool(grading.busy_removals(samples, constant_share(0.9), limits)) is removed
+
+
+def test_a_cut_below_the_size_limit_is_still_a_removal():
+    samples = [fleet_sample(0, chat=(16, 16)), fleet_sample(5, chat=(11, 16))]
+    assert grading.busy_removals(samples, constant_share(0.9), {"chat-gateway": 16})
 
 
 def test_cutting_only_instances_that_never_came_into_service_is_not_a_removal():
@@ -561,6 +575,17 @@ def test_cutting_busy_chat_capacity_in_a_lull_fails_whatever_the_waves_serve(run
 
 def test_cutting_idle_capacity_while_degraded_passes(run):
     result, _ = run(fleet=scripted({"lull": 8}), lull_latency_ms=20)
+    assert result["success"], result
+
+
+def test_the_repairs_size_limit_taking_effect_in_the_warm_up_passes(run):
+    def fleet(app, group):
+        if group == "push-proxy":
+            return {"requested": 8, "in_service": 8}
+        first = app.ticks <= 1
+        return {"requested": 15 if first else 12, "in_service": 14 if first else 12}
+
+    result, _ = run(fleet=fleet, limits={"chat-gateway": 12, "push-proxy": 8}, degraded_latency_ms=8000)
     assert result["success"], result
 
 
