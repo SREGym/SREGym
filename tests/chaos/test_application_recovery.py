@@ -1,10 +1,13 @@
 import contextlib
+import hashlib
 import json
 import subprocess
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
 
+from sregym.conductor.oracles import application_recovery
 from sregym.conductor.oracles.application_recovery import ApplicationRecoveryCheck
 from sregym.conductor.oracles.apps.hotel_reservation.slo_recovery import HotelReservationRecoveryCheck
 from sregym.conductor.oracles.apps.social_network.slo_recovery import SocialNetworkRecoveryCheck
@@ -18,12 +21,21 @@ class ExampleCheck(ApplicationRecoveryCheck):
             raise ValueError("Incorrect response")
 
 
+def shell_output(rows):
+    """What the fingerprint script prints: each record's hash with sorted keys, then the count."""
+    hashes = [
+        hashlib.md5(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+        for row in rows
+    ]
+    return "\n".join(hashes) + f"\n{len(hashes)}\n"
+
+
 @pytest.fixture
 def check(monkeypatch):
     check = ExampleCheck(SimpleNamespace(namespace="app", frontend_service="frontend", frontend_port=80))
     check.works = True
     check.rows = [{"id": 1, "value": "original"}]
-    monkeypatch.setattr(check, "read_collection", lambda _: check.rows)
+    monkeypatch.setattr(check, "_kubectl", lambda *args: shell_output(check.rows))
     monkeypatch.setattr(check, "frontend", lambda: contextlib.nullcontext("http://localhost"))
     monkeypatch.setattr("sregym.conductor.oracles.application_recovery.time.sleep", lambda _: None)
     check.capture_baseline()
@@ -46,6 +58,82 @@ def test_lost_or_changed_baseline_records_fail(check, rows):
 def test_record_counts_alone_cannot_hide_data_loss(check):
     check.rows = [{"id": 2, "value": "new"}] * 10
     assert not check.evaluate().success
+
+
+def test_records_are_hashed_in_the_database_shell(check, monkeypatch):
+    calls = []
+    monkeypatch.setattr(check, "_kubectl", lambda *args: calls.append(args) or shell_output(check.rows))
+    assert check.read_fingerprints("records") == check.baseline["records"]
+    (call,) = calls
+    assert call[:7] == ("exec", "service/database", "--", "mongo", "--quiet", "app", "--eval")
+    assert call[7].startswith('var COLLECTION = "records";')
+    assert "hex_md5" in call[7]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "a" * 32 + "\n",  # count line lost
+        "a" * 32 + "\n" + "b" * 32 + "\n3\n",
+        "a" * 32 + "\n" + "b" * 20 + "\n",  # cut inside a hash
+        "a" * 32 + "\n1",  # cut inside a hash that starts with the count's digits
+        "not a hash\n1\n",
+    ],
+)
+def test_incomplete_fingerprint_output_is_rejected(check, monkeypatch, output):
+    calls = []
+    monkeypatch.setattr(check, "_kubectl", lambda *args: calls.append(args) or output)
+    with pytest.raises(ValueError, match="Invalid application records in records"):
+        check.read_fingerprints("records")
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        application_recovery.KubectlError(1, ["kubectl", "exec"], b"", b"error: stream closed"),
+        subprocess.TimeoutExpired(["kubectl", "exec"], 60),
+        "a" * 32 + "\n",  # count line lost
+    ],
+)
+def test_failed_or_cut_off_read_is_retried(check, monkeypatch, first):
+    attempts = iter([first, shell_output(check.rows), first, '[{"id": 1}]'])
+
+    def kubectl(*args):
+        result = next(attempts)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(check, "_kubectl", kubectl)
+    assert check.read_fingerprints("records") == check.baseline["records"]
+    assert check.read_collection("records") == [{"id": 1}]
+
+
+def test_failed_kubectl_call_reports_its_stderr(monkeypatch):
+    check = ExampleCheck(SimpleNamespace(namespace="app", frontend_service="frontend", frontend_port=80))
+    failed = subprocess.CompletedProcess(["kubectl", "exec"], 1, b"partial", b"error: stream closed\n")
+    monkeypatch.setattr(application_recovery.subprocess, "run", lambda *args, **kw: failed)
+    with pytest.raises(subprocess.CalledProcessError, match="stderr: error: stream closed"):
+        check._kubectl("exec", "service/database")
+
+
+def test_only_verify_collections_are_read_as_rows(monkeypatch):
+    check = HotelReservationRecoveryCheck(
+        SimpleNamespace(namespace="app", frontend_service="frontend", frontend_port=5000)
+    )
+    profiles = [{"id": "1"}]
+    read, fingerprinted, verified = [], [], []
+    monkeypatch.setattr(check, "read_collection", lambda name: read.append(name) or profiles)
+    monkeypatch.setattr(check, "read_fingerprints", lambda name: fingerprinted.append(name) or Counter())
+    monkeypatch.setattr(check, "frontend", lambda: contextlib.nullcontext("http://localhost"))
+    monkeypatch.setattr(check, "verify_requests", lambda url, records: verified.append(records))
+    check.capture_baseline()
+    assert check.evaluate().success
+    assert read == ["profiles", "profiles"]
+    assert fingerprinted == ["profiles", "reservations"] * 2
+    assert verified == [{"profiles": profiles}] * 2
 
 
 def test_incorrect_response_fails_with_preserved_database(check):
