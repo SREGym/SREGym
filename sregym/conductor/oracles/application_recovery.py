@@ -3,16 +3,38 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import http.client
 import io
 import json
+import re
 import subprocess
 import time
 import urllib.parse
 from abc import ABC, abstractmethod
 from collections import Counter
 from dataclasses import dataclass, field
+
+# The shell hashes each record, so kubectl exec returns ~33 bytes per record instead of the record.
+_FINGERPRINT_SCRIPT = """
+function sorted(key, value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+  var out = {};
+  Object.keys(value).sort().forEach(function (k) { out[k] = value[k]; });
+  return out;
+}
+var hashes = [];
+db.getCollection(COLLECTION).find({}, {_id: 0, password: 0, salt: 0}).forEach(function (doc) {
+  hashes.push(hex_md5(JSON.stringify(doc, sorted)));
+});
+print(hashes.join("\\n"));
+print(hashes.length);
+"""
+
+
+class KubectlError(subprocess.CalledProcessError):
+    def __str__(self) -> str:
+        stderr = self.stderr.decode(errors="replace") if isinstance(self.stderr, bytes) else self.stderr or ""
+        return f"{super().__str__()} stderr: {stderr.strip()[-1000:]}"
 
 
 @dataclass(frozen=True)
@@ -37,6 +59,8 @@ class ApplicationRecoveryCheck(ABC):
     """Preserve baseline records without fixing pod identities or database IDs."""
 
     collections: dict[str, tuple[str, str, str]]
+    # Collections verify_requests receives as full rows; keep them small.
+    verify_collections: tuple[str, ...] = ()
 
     def __init__(self, app):
         self.namespace = app.namespace
@@ -47,28 +71,58 @@ class ApplicationRecoveryCheck(ABC):
         self.baseline: dict[str, Counter] | None = None
 
     def _kubectl(self, *args: str) -> str:
-        result = subprocess.run(["kubectl", "-n", self.namespace, *args], capture_output=True, check=True, timeout=60)
+        result = subprocess.run(["kubectl", "-n", self.namespace, *args], capture_output=True, timeout=60)
+        if result.returncode:
+            raise KubectlError(result.returncode, result.args, result.stdout, result.stderr)
         return result.stdout.decode()
 
+    def _read(self, name: str, script: str, parse):
+        """Run a read-only mongo script, retrying failed or cut-off output since reads are idempotent."""
+        service, database, _ = self.collections[name]
+        for attempt in range(3):
+            try:
+                output = self._kubectl(
+                    "exec", f"service/{service}", "--", "mongo", "--quiet", database, "--eval", script
+                )
+                return parse(output)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as error:
+                if attempt == 2:
+                    raise
+                print(f"[SLO] reading {name} failed, retrying: {type(error).__name__}: {error}")
+                time.sleep(5)
+
     def read_collection(self, name: str, query: dict | None = None) -> list[dict]:
-        service, database, collection = self.collections[name]
+        collection = self.collections[name][2]
         # Internal MongoDB IDs and login secrets are not public record identity.
         script = (
             f"print(JSON.stringify(db.getCollection({json.dumps(collection)}).find("
             f"{json.dumps(query or {})},{{_id:0,password:0,salt:0}}).toArray()));"
         )
-        rows = json.loads(
-            self._kubectl("exec", f"service/{service}", "--", "mongo", "--quiet", database, "--eval", script)
-        )
-        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-            raise ValueError(f"Invalid application records in {name}")
-        return rows
 
-    @staticmethod
-    def fingerprints(rows: list[dict]) -> Counter:
-        return Counter(
-            hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).hexdigest() for row in rows
-        )
+        def parse(output: str) -> list[dict]:
+            rows = json.loads(output)
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ValueError(f"Invalid application records in {name}")
+            return rows
+
+        return self._read(name, script, parse)
+
+    def read_fingerprints(self, name: str) -> Counter:
+        script = f"var COLLECTION = {json.dumps(self.collections[name][2])};{_FINGERPRINT_SCRIPT}"
+
+        def parse(output: str) -> Counter:
+            *hashes, count = output.split() or [""]
+            # The trailing count rejects output that stopped early. Without its newline, a cut a few
+            # characters into a hash line could be read as the count.
+            if (
+                not output.endswith("\n")
+                or count != str(len(hashes))
+                or not all(re.fullmatch(r"[0-9a-f]{32}", value) for value in hashes)
+            ):
+                raise ValueError(f"Invalid application records in {name}")
+            return Counter(hashes)
+
+        return self._read(name, script, parse)
 
     @contextlib.contextmanager
     def frontend(self):
@@ -126,23 +180,21 @@ class ApplicationRecoveryCheck(ABC):
         return response.read().decode()
 
     def capture_baseline(self) -> None:
-        records = {name: self.read_collection(name) for name in self.collections}
+        records = {name: self.read_collection(name) for name in self.verify_collections}
         with self.frontend() as url:
             self._verify_with_retry(url, records)
         # A healthy fresh app can have no posts yet. Include the probe's real
         # write in the baseline rather than rejecting an empty initial store.
-        records = {name: self.read_collection(name) for name in self.collections}
-        self.baseline = {name: self.fingerprints(rows) for name, rows in records.items()}
+        self.baseline = {name: self.read_fingerprints(name) for name in self.collections}
 
     def evaluate(self) -> RecoveryCheckResult:
         if self.baseline is None:
             raise RuntimeError("Application recovery check has no pre-fault baseline")
-        records = {name: self.read_collection(name) for name in self.collections}
-        missing = {
-            name: sum((before - self.fingerprints(records[name])).values()) for name, before in self.baseline.items()
-        }
+        current = {name: self.read_fingerprints(name) for name in self.collections}
+        missing = {name: sum((before - current[name]).values()) for name, before in self.baseline.items()}
         if any(missing.values()):
             return RecoveryCheckResult("application_data_changed", {"missing_or_changed": missing})
+        records = {name: self.read_collection(name) for name in self.verify_collections}
         try:
             with self.frontend() as url:
                 self._verify_with_retry(url, records)

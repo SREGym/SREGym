@@ -173,9 +173,7 @@ class _Raising(Oracle):
 
 
 def _compound(**children):
-    compound = CompoundedOracle.__new__(CompoundedOracle)
-    compound.oracles = children
-    return compound
+    return CompoundedOracle(None, **children)
 
 
 def test_a_passing_compound_grows_no_failure_columns():
