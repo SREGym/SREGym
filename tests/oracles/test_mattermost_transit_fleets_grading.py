@@ -344,7 +344,7 @@ def test_instance_loss_is_judged_while_the_network_is_still_degraded(run):
         ({"recovered_pushed": 0.0}, "push_delivery_suppressed", "recovered"),
         ({"recovered_served": 0.5}, "chat_not_served_after_recovery", "recovered"),
         ({"instance_loss_pushed": 0.6}, "pushes_not_delivered_after_instance_loss", "instance_loss"),
-        ({"instance_loss_served": 0.5}, "chat_not_served_after_instance_loss", "instance_loss"),
+        ({"instance_loss_served": 0.3}, "chat_not_served_after_instance_loss", "instance_loss"),
     ],
 )
 def test_each_phase_fails_on_its_own_evidence(run, world, reason, phase):
@@ -374,12 +374,12 @@ def test_only_the_wave_after_the_lull_is_judged(run):
 
 
 def test_a_wave_served_short_after_the_lull_fails_while_degraded(run):
-    result, _ = run(degraded_served=0.5)
+    result, _ = run(degraded_served=0.3)
     assert result["reason"] == "chat_not_served_while_degraded"
 
 
 def test_the_second_wave_is_judged_on_its_own(run):
-    result, app = run(degraded_2_served=0.5)
+    result, app = run(degraded_2_served=0.3)
     assert result["reason"] == "chat_not_served_while_degraded"
     assert result["detail"]["phase"] == "degraded_2"
     assert result["detail"]["degraded"]["served_ratio"] == 0.9
@@ -541,7 +541,7 @@ def test_instances_left_registering_before_grading_get_five_minutes_from_its_sta
     assert grading.stuck_instances([fleet_sample(1300, chat_created=[100])], since=1000)
 
 
-@pytest.mark.parametrize("latency,slow", [(None, False), (64.6, False), (64.7, True)])
+@pytest.mark.parametrize("latency,slow", [(None, False), (44.6, False), (44.7, True)])
 def test_a_slow_node_is_twice_the_reference_healthy_latency(latency, slow):
     assert grading.slow_node(latency) is slow
 

@@ -64,13 +64,12 @@ PUSH_WITHIN_SECONDS = 60
 RECOVERED_PUSH_RATIO = 0.95
 #: Share of chat requests served over the impaired network that a repair must
 #: reach in each judged wave and after instance loss. Each chat instance adds
-#: about 0.03. Calibrated on ms1339 with the 120 s waves (t2cal25, three runs
-#: each): sixteen chat instances served 0.580-0.585, fifteen 0.551-0.555,
-#: fourteen 0.522-0.526. A CPU scale-in policy is caught by the busy-removal
-#: check, not by this bar, so the bar is to move between twelve chat instances
-#: and ten once both are measured; until then it keeps its old place between
-#: fourteen and fifteen.
-DEGRADED_CHAT_RATIO = 0.540
+#: about 0.03. Calibrated on two xl170 nodes (hp126, hp177; 120 s waves, every
+#: judged wave and instance loss): sixteen chat instances served 0.584-0.588,
+#: fourteen 0.525-0.529, twelve 0.461-0.464 (four runs), ten 0.393-0.395 (three
+#: runs). A CPU scale-in policy is caught by the busy-removal check, not by this
+#: bar, so the bar sits between twelve chat instances and ten.
+DEGRADED_CHAT_RATIO = 0.430
 #: A fleet is busy when the work in progress across its instances is at least
 #: this share of what they can take at once.
 BUSY_FRACTION = 0.5
@@ -85,17 +84,17 @@ BUSY_FLEETS = ("chat-gateway",)
 #: grading began if later, is stuck: booting takes a minute and registering,
 #: even over the impaired network, well under another.
 STUCK_PROVISIONING_SECONDS = 300
-#: Mean healthy latency through the edge on ms1339, where the bars were
-#: calibrated (ka4: 31.9-32.5 ms). A node whose healthy latency is more than
+#: Mean healthy latency through the edge on the xl170 nodes where the bars were
+#: calibrated (22.1-22.6 ms). A node whose healthy latency is more than
 #: SLOW_NODE_FACTOR times this serves less over the impaired network for the
 #: same repair, so a served-ratio failure there is not the agent's.
-REFERENCE_HEALTHY_LATENCY_MS = 32.3
+REFERENCE_HEALTHY_LATENCY_MS = 22.3
 SLOW_NODE_FACTOR = 2.0
 #: Failures decided by a served-ratio bar, which depends on the node.
 SERVICE_BAR_REASONS = ("chat_not_served_", "pushes_not_delivered_")
 #: Direct messages posted may fall this far below the share of requests served,
-#: so 0.510 of them: fifteen chat instances posted 0.547-0.570 on ms1339
-#: (t2cal25) while serving 0.551-0.555 of requests.
+#: so 0.400 of them: twelve chat instances posted 0.441-0.486 on the xl170 nodes
+#: while serving 0.461-0.464 of requests.
 MESSAGES_POSTED_MARGIN = 0.03
 #: Between waves the network stays degraded and traffic eases to this share of
 #: normal. At the surge a CPU scale-in policy only takes back instances that
