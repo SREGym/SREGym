@@ -55,7 +55,9 @@ DEFAULT_GRADE_TIMEOUT_S = 900
 # `docker exec` alone has taken minutes, so leave a wide margin.
 READY_WAIT_S = 120
 READY_EXEC_MARGIN_S = 240
-READY_BUDGET_S = 3600
+# Some private problems deploy for 30+ minutes and then wait up to 18 minutes
+# for the fault to reach telemetry, so setup can exceed an hour.
+READY_BUDGET_S = 7200
 # Problems graded by Prometheus alerts let the application run this long before
 # the fault is injected. AlertOracle ignores alerts already firing at injection;
 # right after deployment, chronic ones (e.g. ContainerCPUThrottling on Astronomy
