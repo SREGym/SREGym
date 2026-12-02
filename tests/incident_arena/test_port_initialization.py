@@ -44,3 +44,23 @@ def test_port_initializes_its_actual_parent_with_the_selected_app(offline_port_c
         with patch.object(parent, "__init__", initialize_parent):
             second = factory()
         assert calls == [second]
+
+
+def test_calico_slack_port_cleans_up_the_app_once(offline_port_cluster, monkeypatch):
+    from sregym.conductor.problems.apps.slack_spine import networking
+
+    calls = []
+    make_app = networking.make_app
+
+    def stubbed_app(name):
+        app = make_app(name)
+        app.cleanup = lambda: calls.append("app")
+        return app
+
+    monkeypatch.setattr(networking, "make_app", stubbed_app)
+    problem = networking.CalicoRouteReflectorLabelDriftSlack()
+    monkeypatch.setattr(problem, "_delete_support_resources", lambda: calls.append("support"))
+
+    # Wrapping app.cleanup twice made the wrapper call itself.
+    problem.app.cleanup()
+    assert calls == ["support", "app"]
