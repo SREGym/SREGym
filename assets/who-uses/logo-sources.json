@@ -38,5 +38,8 @@
   "bluebox-light.svg": "Provided by Simon Ott (Bluebox) on 2026-11-25 as logo-horizontal-light.svg",
   "bluebox-dark.svg": "Provided by Simon Ott (Bluebox) on 2026-11-25 as logo-horizontal-dark.svg",
   "lums-color.png": "https://lums.edu.pk/sites/default/files/inline-images/LUMS%20Logo.png",
-  "lums-white.png": "https://lums.edu.pk/sites/default/files/inline-images/LUMS%20Logo-white.png"
+  "lums-white.png": "https://lums.edu.pk/sites/default/files/inline-images/LUMS%20Logo-white.png",
+  "sphinx.svg": "https://framerusercontent.com/images/MQjwCTYzrCO9AE0Mh6WCH9zcug.svg (official wordmark from https://sphinx.ai/)",
+  "light/sphinx.png": "Rendered from logos/sphinx.svg with #1F2328 lettering for light backgrounds",
+  "dark/sphinx.png": "Rendered from logos/sphinx.svg with its original #EEE7E3 fill"
 }
