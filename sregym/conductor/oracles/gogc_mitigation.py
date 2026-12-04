@@ -62,4 +62,4 @@ class GOGCMitigationOracle(Oracle):
             print(f"❌ GOGC still below {self.min_gogc}: {', '.join(offenders)}")
             return self.fail("gogc_still_aggressive", containers=offenders)
         print("✅ No application container runs with an aggressive GOGC")
-        return {"success": True, "accuracy": 1.0}
+        return {"success": True}

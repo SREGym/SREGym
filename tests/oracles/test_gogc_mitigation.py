@@ -79,3 +79,24 @@ def test_gc_problem_grades_gogc_before_alerts(monkeypatch):
     problem = module.GCCapacityDegradation()
     assert list(problem.mitigation_oracle.oracles) == ["gogc", "alerts"]
     assert "gogc_still_aggressive" in problem.mitigation_oracle.stop_on_failure_reasons
+
+
+def test_a_passing_check_does_not_halve_the_compound_accuracy():
+    # Oracles in this repository report accuracy out of 100, and a compound
+    # weights its children by importance. Reporting 1.0 for a pass would have
+    # capped a fully mitigated gc_capacity_degradation at about 50.
+    problem = _problem(_deployment("frontend", "100"))
+
+    class Alerts(GOGCMitigationOracle):
+        def evaluate(self, *args, **kwargs):
+            return {"success": True}
+
+    oracle = CompoundedOracle(problem, gogc=GOGCMitigationOracle(problem), alerts=Alerts(problem))
+    assert oracle.evaluate() == {
+        "success": True,
+        "accuracy": 100.0,
+        "oracles": [
+            {"success": True, "name": "gogc"},
+            {"success": True, "name": "alerts"},
+        ],
+    }
