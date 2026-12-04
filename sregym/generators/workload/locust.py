@@ -55,7 +55,7 @@ class LocustWorkloadManager(StreamWorkloadManager):
                 print(f"Error removing pod: {e}")
                 return
 
-    def create_fetcher(self):
+    def create_fetcher(self, node_name: str | None = None):
         self.remove_fetcher()
 
         wrk_job_yaml = BASE_DIR / "generators" / "workload" / "locust-fetcher-template.yaml"
@@ -66,6 +66,8 @@ class LocustWorkloadManager(StreamWorkloadManager):
             if env["name"] == "LOCUST_URL":
                 envs[i]["value"] = f"http://{self.locust_url}"
                 break
+        if node_name is not None:
+            job_template["spec"]["nodeName"] = node_name
 
         try:
             self.core_v1_api.create_namespaced_pod(

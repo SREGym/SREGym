@@ -81,3 +81,21 @@ def test_failed_round_preserves_adjacent_successful_samples(monkeypatch, capsys)
     samples = manager.retrievelog()
     assert len(samples) == 2
     assert all(sample.number == 20 and sample.ok for sample in samples)
+
+
+@pytest.mark.parametrize("node_name", [None, "worker-b"])
+def test_fetcher_is_created_on_the_requested_node(node_name):
+    manager = LocustWorkloadManager.__new__(LocustWorkloadManager)
+    manager.namespace = "shop"
+    manager.locust_url = "load-generator:8089"
+    created = []
+    ready = SimpleNamespace(status=SimpleNamespace(conditions=[SimpleNamespace(type="Ready", status="True")]))
+    manager.core_v1_api = SimpleNamespace(
+        list_namespaced_pod=lambda **_kwargs: SimpleNamespace(items=[]),
+        create_namespaced_pod=lambda namespace, body: created.append(body),
+        read_namespaced_pod_status=lambda **_kwargs: ready,
+    )
+
+    manager.create_fetcher(node_name=node_name)
+
+    assert created[0]["spec"].get("nodeName") == node_name

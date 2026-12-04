@@ -39,10 +39,10 @@ class KubeletEvictionThresholdMisconfig(Problem):
 
         self.app.create_workload()
 
-    def _pick_worker_node(self) -> str:
+    def _pick_worker_node(self, move_fetcher: bool = False) -> str:
         """Protect workload helpers and minimize collateral local-volume disruption."""
         pods = self.kubectl.core_v1_api.list_pod_for_all_namespaces().items
-        protected_nodes = set()
+        helpers = []
         for pod in pods:
             labels = pod.metadata.labels or {}
             if pod.metadata.namespace == self.namespace and (
@@ -51,13 +51,16 @@ class KubeletEvictionThresholdMisconfig(Problem):
                 or labels.get("app.kubernetes.io/component") == "loadgen"
                 or labels.get("opentelemetry.io/name") == "load-generator"
             ):
-                protected_nodes.add(pod.spec.node_name)
-        candidates = [
+                helpers.append(pod)
+        protected_nodes = {pod.spec.node_name for pod in helpers}
+        workers = [
             node.metadata.name
             for node in self.kubectl.list_nodes().items
             if "node-role.kubernetes.io/control-plane" not in (node.metadata.labels or {})
-            and node.metadata.name not in protected_nodes
         ]
+        candidates = [node for node in workers if node not in protected_nodes]
+        if not candidates and move_fetcher and self._move_fetcher_beside_other_helpers(helpers, workers):
+            return self._pick_worker_node()
         if not candidates:
             raise RuntimeError("No worker is available without disrupting benchmark workload helpers.")
 
@@ -71,6 +74,18 @@ class KubeletEvictionThresholdMisconfig(Problem):
 
         return min(candidates, key=lambda node: (bound_volumes(node), node))
 
+    def _move_fetcher_beside_other_helpers(self, helpers, workers) -> bool:
+        """Free the fetcher's worker by recreating the bare pod where another helper runs."""
+        fetchers = [pod for pod in helpers if (pod.metadata.labels or {}).get("app") == "locust-fetcher"]
+        if len(fetchers) != 1:
+            return False
+        fetcher = fetchers[0]
+        others = sorted({pod.spec.node_name for pod in helpers if pod is not fetcher} - {None})
+        if not others or fetcher.spec.node_name not in workers or fetcher.spec.node_name in others:
+            return False
+        self.app.wrk.create_fetcher(node_name=others[0])
+        return True
+
     def _description(self) -> str:
         return (
             f"Node `{self.target_node}` reports `DiskPressure=True` due to a misconfigured "
@@ -82,7 +97,7 @@ class KubeletEvictionThresholdMisconfig(Problem):
 
     def _prepare_injection(self):
         # Placement is known only after Conductor has deployed the workload.
-        self.target_node = self._pick_worker_node()
+        self.target_node = self._pick_worker_node(move_fetcher=True)
         self.root_cause = self.build_structured_root_cause(
             component=f"node/{self.target_node}", namespace=self.namespace, description=self._description()
         )

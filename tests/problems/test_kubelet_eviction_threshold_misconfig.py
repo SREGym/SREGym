@@ -71,6 +71,24 @@ def test_recovery_unpins_after_partial_injection(fault):
     assert all("delete pods" not in call.args[0] for call in fault.kubectl.exec_command.call_args_list)
 
 
+FETCHER = {"app": "locust-fetcher", "job": "workload"}
+LOAD_GENERATOR = {"opentelemetry.io/name": "load-generator"}
+
+
+def pod(node, labels=None, volumes=None):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(namespace="application", labels=labels),
+        spec=SimpleNamespace(node_name=node, volumes=volumes),
+    )
+
+
+def nodes(*workers):
+    control_plane = SimpleNamespace(
+        metadata=SimpleNamespace(name="control-plane", labels={"node-role.kubernetes.io/control-plane": ""})
+    )
+    return [control_plane] + [SimpleNamespace(metadata=SimpleNamespace(name=name, labels={})) for name in workers]
+
+
 @pytest.mark.parametrize(
     "labels",
     [
@@ -82,27 +100,62 @@ def test_recovery_unpins_after_partial_injection(fault):
 )
 def test_node_selection_protects_workload_helpers(fault, labels):
     del fault._pick_worker_node
-
-    def pod(node, labels=None, volumes=None):
-        return SimpleNamespace(
-            metadata=SimpleNamespace(namespace="application", labels=labels),
-            spec=SimpleNamespace(node_name=node, volumes=volumes),
-        )
-
     fault.kubectl.core_v1_api.list_pod_for_all_namespaces.return_value.items = [
         pod("worker-a", labels),
         pod("worker-b", volumes=[SimpleNamespace(persistent_volume_claim=object())]),
     ]
-    fault.kubectl.list_nodes.return_value.items = [
-        SimpleNamespace(metadata=SimpleNamespace(name=name, labels=metadata))
-        for name, metadata in [
-            ("control-plane", {"node-role.kubernetes.io/control-plane": ""}),
-            ("worker-a", {}),
-            ("worker-b", {}),
-            ("worker-c", {}),
-        ]
-    ]
+    fault.kubectl.list_nodes.return_value.items = nodes("worker-a", "worker-b", "worker-c")
     assert fault._pick_worker_node() == "worker-c"
-    fault.kubectl.list_nodes.return_value.items = fault.kubectl.list_nodes.return_value.items[:2]
+    fault.kubectl.list_nodes.return_value.items = nodes("worker-a")
     with pytest.raises(RuntimeError, match="workload helpers"):
         fault._pick_worker_node()
+
+
+def test_injection_may_move_the_fetcher(fault):
+    fault.inject_fault()
+
+    fault._pick_worker_node.assert_called_once_with(move_fetcher=True)
+
+
+def test_fetcher_moves_beside_the_load_generator_when_no_worker_is_free(fault):
+    del fault._pick_worker_node
+    fault.app = Mock()
+    fault.kubectl.list_nodes.return_value.items = nodes("worker-a", "worker-b")
+    fault.kubectl.core_v1_api.list_pod_for_all_namespaces.side_effect = [
+        SimpleNamespace(items=[pod("worker-a", FETCHER), pod("worker-b", LOAD_GENERATOR)]),
+        SimpleNamespace(items=[pod("worker-b", FETCHER), pod("worker-b", LOAD_GENERATOR)]),
+    ]
+
+    assert fault._pick_worker_node(move_fetcher=True) == "worker-a"
+    fault.app.wrk.create_fetcher.assert_called_once_with(node_name="worker-b")
+
+
+@pytest.mark.parametrize(
+    ("move_fetcher", "placement", "workers"),
+    [
+        (False, [("worker-a", FETCHER), ("worker-b", LOAD_GENERATOR)], ["worker-a", "worker-b"]),
+        (True, [("worker-a", FETCHER)], ["worker-a"]),
+        (
+            True,
+            [
+                ("worker-a", FETCHER),
+                ("worker-a", LOAD_GENERATOR),
+                ("worker-b", {"app.kubernetes.io/component": "loadgen"}),
+            ],
+            ["worker-a", "worker-b"],
+        ),
+        (True, [("worker-a", LOAD_GENERATOR), ("worker-b", LOAD_GENERATOR)], ["worker-a", "worker-b"]),
+    ],
+    ids=["not-requested", "no-other-helper", "fetcher-not-alone", "no-fetcher"],
+)
+def test_fetcher_stays_when_moving_it_frees_no_worker(fault, move_fetcher, placement, workers):
+    del fault._pick_worker_node
+    fault.app = Mock()
+    fault.kubectl.list_nodes.return_value.items = nodes(*workers)
+    fault.kubectl.core_v1_api.list_pod_for_all_namespaces.return_value.items = [
+        pod(node, labels) for node, labels in placement
+    ]
+
+    with pytest.raises(RuntimeError, match="workload helpers"):
+        fault._pick_worker_node(move_fetcher=move_fetcher)
+    fault.app.wrk.create_fetcher.assert_not_called()
