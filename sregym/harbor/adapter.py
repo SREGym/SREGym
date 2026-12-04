@@ -188,6 +188,17 @@ def task_name(problem_id: str) -> str:
     return "".join(c if c.isalnum() else "-" for c in problem_id.lower()).strip("-")
 
 
+def _oracle_tree(oracle):
+    """``oracle`` and every oracle it composes, at any depth.
+
+    A CompoundedOracle holds no grading budget and is not alert-graded itself,
+    so a problem that wraps its oracle in one would otherwise lose both.
+    """
+    yield oracle
+    for child in (getattr(oracle, "oracles", None) or {}).values():
+        yield from _oracle_tree(child)
+
+
 def harbor_skip_reason(problem_id: str, registry=None) -> str | None:
     """Why the Harbor runtime cannot run ``problem_id``, known without a cluster; None if it can."""
     from sregym.conductor.problems.environment_ports import SOURCE_PORTS
@@ -236,9 +247,10 @@ def _inspect_in_this_process(problem_ids: list[str] | None) -> Inspection:
             inspection.skipped[problem_id] = "has no mitigation oracle to grade with"
             continue
         app = problem.app
-        oracle_timeout = getattr(oracle, "evaluation_timeout_seconds", None) or 0
+        graders = list(_oracle_tree(oracle))
+        oracle_timeout = max(getattr(grader, "evaluation_timeout_seconds", None) or 0 for grader in graders)
         steady_state_s = int(getattr(problem, "baseline_duration_s", 0) or 0)
-        if isinstance(oracle, AlertOracle):
+        if any(isinstance(grader, AlertOracle) for grader in graders):
             steady_state_s = max(steady_state_s, ALERT_STEADY_STATE_S)
         inspection.eligible.append(
             ProblemInfo(

@@ -299,3 +299,13 @@ def test_alert_graded_problems_run_steady_before_the_fault(tmp_path):
 def test_inspection_rejects_unknown_problems():
     with pytest.raises(ValueError, match="not_a_problem"):
         adapter.inspect_problems(["not_a_problem"])
+
+
+def test_a_compound_oracle_keeps_its_children_steady_state_and_budget():
+    # gc_capacity_degradation grades on alerts through a CompoundedOracle, which
+    # is neither alert-graded nor budgeted itself.
+    inspection = adapter.inspect_problems(["gc_capacity_degradation", "valkey_memory_disruption"])
+    by_id = {info.problem_id: info for info in inspection.eligible}
+    plain, compound = by_id["valkey_memory_disruption"], by_id["gc_capacity_degradation"]
+    assert compound.steady_state_s == plain.steady_state_s == adapter.ALERT_STEADY_STATE_S
+    assert compound.grade_timeout_s == plain.grade_timeout_s
