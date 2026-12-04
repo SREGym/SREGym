@@ -188,15 +188,33 @@ def task_name(problem_id: str) -> str:
     return "".join(c if c.isalnum() else "-" for c in problem_id.lower()).strip("-")
 
 
-def _inspect_in_this_process(problem_ids: list[str] | None) -> Inspection:
-    """Inspect problems. Must run with KUBECONFIG set before kubernetes is imported."""
-    from sregym.conductor.oracles.alert_oracle import AlertOracle
+def harbor_skip_reason(problem_id: str, registry=None) -> str | None:
+    """Why the Harbor runtime cannot run ``problem_id``, known without a cluster; None if it can."""
     from sregym.conductor.problems.environment_ports import SOURCE_PORTS
-    from sregym.conductor.problems.registry import ProblemRegistry
 
+    if registry is None:
+        from sregym.conductor.problems.registry import ProblemRegistry
+
+        registry = ProblemRegistry()
+    if problem_id in registry.non_emulated_cluster_problems:
+        return "requires a non-emulated cluster"
+    for table in (K3S_UNSUPPORTED, TOO_LARGE, FLAKY_ALERT_GRADED):
+        if problem_id in table:
+            return table[problem_id]
     # Problems ported to another application inject the same fault, so they
     # inherit their source problem's k3s limitation.
     port_sources = {port_id: source for source, (port_id, _) in SOURCE_PORTS.items()}
+    source = port_sources.get(problem_id)
+    if source in K3S_UNSUPPORTED:
+        return f"port of {source}, which {K3S_UNSUPPORTED[source]}"
+    return None
+
+
+def _inspect_in_this_process(problem_ids: list[str] | None) -> Inspection:
+    """Inspect problems. Must run with KUBECONFIG set before kubernetes is imported."""
+    from sregym.conductor.oracles.alert_oracle import AlertOracle
+    from sregym.conductor.problems.registry import ProblemRegistry
+
     inspection = Inspection()
     registry = ProblemRegistry()
     all_ids = registry.get_problem_ids(all=True)
@@ -204,21 +222,9 @@ def _inspect_in_this_process(problem_ids: list[str] | None) -> Inspection:
     if unknown:
         raise ValueError(f"Unknown SREGym problem IDs: {', '.join(unknown)}")
     for problem_id in problem_ids or all_ids:
-        if problem_id in registry.non_emulated_cluster_problems:
-            inspection.skipped[problem_id] = "requires a non-emulated cluster"
-            continue
-        if problem_id in K3S_UNSUPPORTED:
-            inspection.skipped[problem_id] = K3S_UNSUPPORTED[problem_id]
-            continue
-        if problem_id in TOO_LARGE:
-            inspection.skipped[problem_id] = TOO_LARGE[problem_id]
-            continue
-        if problem_id in FLAKY_ALERT_GRADED:
-            inspection.skipped[problem_id] = FLAKY_ALERT_GRADED[problem_id]
-            continue
-        if port_sources.get(problem_id) in K3S_UNSUPPORTED:
-            source = port_sources[problem_id]
-            inspection.skipped[problem_id] = f"port of {source}, which {K3S_UNSUPPORTED[source]}"
+        reason = harbor_skip_reason(problem_id, registry)
+        if reason:
+            inspection.skipped[problem_id] = reason
             continue
         try:
             problem = registry.get_problem(problem_id)()
