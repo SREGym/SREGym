@@ -61,6 +61,10 @@ SREGym is used by researchers and engineers at organizations including:
 </p>
 
 <p align="center">
+  <a href="https://sphinx.ai/#gh-light-mode-only"><img src="assets/who-uses/light/sphinx.png" alt="Sphinx" height="40"></a><a href="https://sphinx.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/sphinx.png" alt="Sphinx" height="40"></a>
+</p>
+
+<p align="center">
   <a href="https://illinois.edu/#gh-light-mode-only"><img src="assets/who-uses/light/illinois.png" alt="University of Illinois Urbana-Champaign" height="38"></a><a href="https://illinois.edu/#gh-dark-mode-only"><img src="assets/who-uses/dark/illinois.png" alt="University of Illinois Urbana-Champaign" height="38"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.washington.edu/#gh-light-mode-only"><img src="assets/who-uses/light/washington_light.png" alt="University of Washington" height="52"></a><a href="https://www.washington.edu/#gh-dark-mode-only"><img src="assets/who-uses/dark/washington_dark.png" alt="University of Washington" height="52"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.utoronto.ca/#gh-light-mode-only"><img src="assets/who-uses/light/toronto.png" alt="University of Toronto" height="45"></a><a href="https://www.utoronto.ca/#gh-dark-mode-only"><img src="assets/who-uses/dark/toronto.png" alt="University of Toronto" height="45"></a>&nbsp;&nbsp;&nbsp;&nbsp;
