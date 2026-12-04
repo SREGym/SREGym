@@ -22,3 +22,31 @@ def test_sregym_2_0_is_reserved_and_disjoint_from_lite():
 def test_1_1_matches_the_release_and_excludes_2_0():
     assert len(SREGYM_1_1_PROBLEMS) == len(set(SREGYM_1_1_PROBLEMS)) == 101
     assert not set(SREGYM_1_1_PROBLEMS) & set(SREGYM_2_0_PROBLEMS)
+
+
+def test_1_2_is_the_calibrated_harbor_set_plus_native_only_problems():
+    from sregym.conductor.problem_sets import (
+        SREGYM_1_2_HARBOR_PROBLEMS,
+        SREGYM_1_2_NATIVE_ONLY_PROBLEMS,
+        SREGYM_1_2_PROBLEMS,
+    )
+
+    assert PROBLEM_SETS["1.2"] == SREGYM_1_2_PROBLEMS
+    assert PROBLEM_SETS["1.2-harbor"] == SREGYM_1_2_HARBOR_PROBLEMS
+    assert len(set(SREGYM_1_2_HARBOR_PROBLEMS)) == len(SREGYM_1_2_HARBOR_PROBLEMS) == 13
+    assert len(set(SREGYM_1_2_NATIVE_ONLY_PROBLEMS)) == len(SREGYM_1_2_NATIVE_ONLY_PROBLEMS) == 10
+    assert not set(SREGYM_1_2_HARBOR_PROBLEMS) & set(SREGYM_1_2_NATIVE_ONLY_PROBLEMS)
+    assert not set(SREGYM_1_2_PROBLEMS) & set(SREGYM_2_0_PROBLEMS)
+
+
+def test_1_2_native_only_problems_are_the_ones_harbor_cannot_run(monkeypatch):
+    from sregym.conductor.problem_sets import SREGYM_1_2_HARBOR_PROBLEMS, SREGYM_1_2_NATIVE_ONLY_PROBLEMS
+    from sregym.conductor.problems import registry as registry_module
+    from sregym.harbor import adapter
+
+    monkeypatch.setattr(registry_module, "KubeCtl", lambda: None)
+    registry = registry_module.ProblemRegistry()
+    for problem_id in SREGYM_1_2_NATIVE_ONLY_PROBLEMS:
+        assert adapter.harbor_skip_reason(problem_id, registry), problem_id
+    for problem_id in SREGYM_1_2_HARBOR_PROBLEMS:
+        assert adapter.harbor_skip_reason(problem_id, registry) is None, problem_id

@@ -37,10 +37,14 @@ def test_each_ported_task_is_vendored_once():
 
 
 def test_ported_problems_are_ordinary_problems():
-    # No separate suite and no source prefix: they are selected like any other problem.
+    # No separate suite and no source prefix: they are selected like any other
+    # problem. A version suite may include one on merit, as 1.2 does, but no
+    # suite groups them by where they came from.
     assert all(not pid.startswith("scenario") for pid in SCENARIO_PROBLEMS)
-    for problem_set in PROBLEM_SETS.values():
-        assert not set(problem_set) & set(SCENARIO_PROBLEMS)
+    for name, problem_set in PROBLEM_SETS.items():
+        assert not set(problem_set) <= set(SCENARIO_PROBLEMS), name
+    for lite in ("sregym-lite", "sregym-lite-ported"):
+        assert not set(PROBLEM_SETS[lite]) & set(SCENARIO_PROBLEMS)
 
 
 def test_problem_ids_are_registered(monkeypatch):
