@@ -385,6 +385,19 @@ def _is_exec_or_attach_request(path: str) -> bool:
     return resource == "pods" and _object_subresource(path) in {"exec", "attach"}
 
 
+# Subresources that reach inside a running object instead of reading or
+# changing its API record. The response filters cannot police them: an exec,
+# attach or port-forward upgrade leaves HTTP at 101 and a log stream carries no
+# object, so a hidden object must be refused before the request is forwarded.
+REACH_IN_SUBRESOURCES = frozenset({"attach", "ephemeralcontainers", "exec", "log", "portforward", "proxy"})
+
+
+def _is_reach_in_subresource_request(path: str) -> bool:
+    """Return whether a request reaches into a named object through a subresource."""
+    _, name = _resource_request(path)
+    return bool(name) and _object_subresource(path) in REACH_IN_SUBRESOURCES
+
+
 # Disable SSL warnings for self-signed certs
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -803,17 +816,29 @@ class KubernetesAPIProxy:
                     self.send_error(403, "Forbidden: Proxying through a workload's status is not allowed")
                     return
 
-                if restrict_network_access and _is_exec_or_attach_request(path):
-                    _, name = _resource_request(path)
-                    target = self._read_object(_object_path(path)) if name else None
-                    if target and workload_network_settings("pods", target).get("hostNetwork"):
-                        self.send_error(403, "Forbidden: Cannot exec into a host-network pod")
-                        return
-
                 # Block direct access to hidden namespaces
                 if _is_hidden_namespace_request(path, hidden_namespaces):
                     self.send_error(404, "Not Found")
                     return
+
+                if _is_reach_in_subresource_request(path):
+                    try:
+                        target = self._read_object(_object_path(path))
+                    except Exception:
+                        logger.exception("Could not read the object behind a Kubernetes subresource request")
+                        self.send_error(502, "Bad Gateway: Could not read resource state")
+                        return
+                    if target is not None and self._is_hidden_resource(target):
+                        self.send_error(403, "Forbidden: Access to this resource is not allowed")
+                        return
+                    if (
+                        restrict_network_access
+                        and _is_exec_or_attach_request(path)
+                        and target
+                        and workload_network_settings("pods", target).get("hostNetwork")
+                    ):
+                        self.send_error(403, "Forbidden: Cannot exec into a host-network pod")
+                        return
 
                 # A Helm release Secret is benchmark source data, not runtime
                 # evidence. Block direct access before forwarding so an agent
