@@ -1154,7 +1154,16 @@ class Conductor:
                 observed_future = future
                 stage_timeout = timeout
                 if timeout is not None and type(oracle_timeout) in (int, float) and math.isfinite(oracle_timeout):
-                    stage_timeout = max(timeout, oracle_timeout)
+                    # The oracle's declared budget is for the oracle; *timeout*
+                    # is the drain the stage needs around it. Granting the
+                    # larger of the two rather than their sum fires at the
+                    # oracle's own deadline with nothing left for the rest of
+                    # the stage, and an evaluation cut short drops the trial
+                    # instead of failing it -- usually a repaired one, since the
+                    # expensive path through an oracle is the one with something
+                    # to measure. Harbor sizes its grading budget the same way
+                    # (adapter.py: max(900, oracle + 300)).
+                    stage_timeout = timeout + max(oracle_timeout, 0.0)
                 deadline = loop.time() + stage_timeout if stage_timeout is not None else None
 
             if future is not None and future.done():

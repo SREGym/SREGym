@@ -720,6 +720,47 @@ def test_oracle_budget_is_bound_to_accepted_stage():
     assert conductor.submission_stage == "done"
 
 
+def test_the_oracle_budget_is_granted_on_top_of_the_drain_margin():
+    """A stage gets the oracle's declared budget *plus* the drain, as Harbor
+    provisions it (``max(900, oracle + 300)`` in harbor/adapter.py).
+
+    ``max(drain, oracle)`` fired at the oracle's own declared deadline, so the
+    drain the stage still needs came out of the oracle's budget and the margin
+    was unreachable. An evaluation cut short drops the trial rather than failing
+    it, and the expensive path through an oracle is usually the repaired one --
+    so the bias runs toward dropping trials that deserved to pass.
+    """
+    gate = threading.Event()
+    conductor = _conductor(mitigation_evaluation=lambda _: gate.wait(5))
+    conductor.current_stage_index = 1
+    conductor.submission_stage = "mitigation"
+    conductor.problem = SimpleNamespace(
+        mitigation_oracle=SimpleNamespace(evaluation_timeout_seconds=1.0),
+        recover_fault=lambda: None,
+        app=SimpleNamespace(cleanup=lambda: None),
+    )
+
+    async def run():
+        await conductor.submit("", expected_stage="mitigation")
+
+        async def release():
+            # Past the oracle's own 1.0s budget, inside 1.0 + 0.5.
+            await asyncio.sleep(1.2)
+            gate.set()
+
+        task = asyncio.create_task(release())
+        await conductor.wait_for_submission_evaluations(timeout=0.5)
+        await task
+        await conductor.wait_for_submission_work(timeout=2)
+
+    try:
+        asyncio.run(run())
+    finally:
+        gate.set()
+        _wait_for_current_evaluation(conductor)
+    assert conductor.submission_stage == "done"
+
+
 @pytest.mark.parametrize("budget", [None, -1, 0, float("inf"), float("nan"), "300", True])
 def test_unspecified_or_invalid_oracle_budget_preserves_default_deadline(budget):
     gate = threading.Event()

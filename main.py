@@ -50,6 +50,11 @@ logger = logging.getLogger(__name__)
 _driver_results: list[dict] = []
 _driver_base_dir: Path | None = None
 _driver_error: BaseException | None = None
+# Seconds the stage needs around its oracle: finishing the evaluation, advancing
+# the stage and recording the result. The conductor adds it to whatever budget
+# the oracle itself declared (evaluation_timeout_seconds) rather than taking the
+# larger of the two, so an oracle that uses its whole budget is not cut short.
+# Harbor provisions its grading budget the same way (sregym/harbor/adapter.py).
 EVALUATION_DRAIN_TIMEOUT_SECONDS = 300
 # Seconds the agent process gets to exit and flush its logs before it is
 # reaped. Used by both the normal completion path and the timeout path.
