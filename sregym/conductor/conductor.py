@@ -8,6 +8,7 @@ import shlex
 import shutil
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -369,6 +370,23 @@ class Conductor:
             problem.diagnosis_oracle.load_diagnosis_checkpoint()
             self.logger.info("Diagnosis checkpoint loaded after fault injection.")
 
+    def _report_oracle_crash(self, stage: str, exc: BaseException, verdict: dict) -> None:
+        """Put a crashed oracle where nobody reading the run can miss it.
+
+        A crash classifies as ``oracle_raised`` -> HARNESS_ERROR, and that is
+        correct: our code broke, so there is no verdict about the agent. It also
+        means the trial is excluded from scoring rather than charged, which is
+        the right policy and exactly the wrong thing to be quiet about -- a
+        dropped trial is invisible in a passes/attempts figure, so an oracle that
+        crashes on a state the agent can reach can run for a whole calibration
+        without anyone noticing. The oracles write their findings to stdout, so
+        this goes next to them rather than only into the logger.
+        """
+        rule = "=" * 72
+        print(f"\n{rule}\nSREGYM BUG: the {stage} oracle raised {type(exc).__name__}: {exc}")
+        print(f"This trial cannot be scored ({verdict.get('reason')}) and is reported as an error, not as a failure.")
+        print(f"{traceback.format_exc().rstrip()}\n{rule}\n")
+
     def _evaluate_diagnosis(self, solution):
         """Evaluation logic for diagnosis stage."""
         problem = self.current_problem
@@ -379,6 +397,7 @@ class Conductor:
         except Exception as e:
             self.logger.exception("Diagnosis oracle raised; recording as failure to avoid a stuck stage.")
             r = {**Oracle.fail_from_exception(e), "error": f"{type(e).__name__}: {e}"}
+            self._report_oracle_crash("diagnosis", e, r)
         r["submission"] = solution
         self.logger.info(
             f"[EVAL] Diagnosis {'Succeed' if r.get('success') else 'Failed'}\n "
@@ -406,6 +425,7 @@ class Conductor:
             self.logger.exception("Mitigation oracle raised; recording as failure to avoid a stuck stage.")
             # Keep the existing top-level error field for result consumers.
             r = {**Oracle.fail_from_exception(e), "error": f"{type(e).__name__}: {e}"}
+            self._report_oracle_crash("mitigation", e, r)
         self.logger.info(
             f"[EVAL] Mitigation {'Succeed' if r.get('success') else 'Failed'}\n "
             f"TTM: {time.time() - self.execution_start_time}"
