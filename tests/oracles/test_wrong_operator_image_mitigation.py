@@ -40,7 +40,11 @@ def _deployment(name, *, ready=1):
 def _pod(name, *, waiting=None):
     state = SimpleNamespace(waiting=SimpleNamespace(reason=waiting) if waiting else None, terminated=None)
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name),
+        # The operator's pods come from its own Deployment, so they carry an
+        # ownerReference; the shared readiness walk skips pods nothing owns.
+        metadata=SimpleNamespace(
+            name=name, owner_references=[SimpleNamespace(kind="ReplicaSet", uid=f"{name}-rs", controller=True)]
+        ),
         status=SimpleNamespace(
             phase="Running",
             container_statuses=[SimpleNamespace(name="c", ready=waiting is None, state=state)],

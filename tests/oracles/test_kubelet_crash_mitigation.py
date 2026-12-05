@@ -24,8 +24,16 @@ def deployment(name="frontend"):
 
 
 def pod(name="frontend-current", node="healthy"):
+    # Owned, as every application pod is: this oracle only grades pods it has
+    # already traced back to a Deployment's current ReplicaSet, and the shared
+    # readiness walk skips pods nothing owns.
     return NS(
-        metadata=NS(name=name, uid=name, deletion_timestamp=None),
+        metadata=NS(
+            name=name,
+            uid=name,
+            deletion_timestamp=None,
+            owner_references=[NS(kind="ReplicaSet", uid="frontend-rs")],
+        ),
         spec=NS(node_name=node),
         status=NS(
             phase="Running", container_statuses=[NS(ready=True, name="app", state=NS(waiting=None, terminated=None))]
