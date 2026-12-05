@@ -434,3 +434,18 @@ def test_a_compound_oracle_keeps_its_children_steady_state_and_budget():
     plain, compound = by_id["valkey_memory_disruption"], by_id["gc_capacity_degradation"]
     assert compound.steady_state_s == plain.steady_state_s == adapter.ALERT_STEADY_STATE_S
     assert compound.grade_timeout_s == plain.grade_timeout_s
+
+
+def test_a_problem_may_declare_a_longer_agent_budget(tmp_path):
+    """A task whose repair is irreducibly long must not be graded on typing speed."""
+    generator = SREGymAdapter(tmp_path, backend_image="example.test/sregym:1")
+    default = tomllib.loads((generator.generate_task(_info()) / "task.toml").read_text())
+    assert default["agent"]["timeout_sec"] == float(adapter.DEFAULT_AGENT_TIMEOUT_S)
+    longer = generator.generate_task(_info(problem_id="slow_one", min_agent_timeout_s=2700))
+    assert tomllib.loads((longer / "task.toml").read_text())["agent"]["timeout_sec"] == 2700.0
+
+
+def test_a_fleet_wide_budget_above_the_problem_s_minimum_still_wins(tmp_path):
+    generator = SREGymAdapter(tmp_path, backend_image="example.test/sregym:1", agent_timeout=3600)
+    task = generator.generate_task(_info(min_agent_timeout_s=2700))
+    assert tomllib.loads((task / "task.toml").read_text())["agent"]["timeout_sec"] == 3600.0

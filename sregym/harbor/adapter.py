@@ -145,6 +145,11 @@ class ProblemInfo:
     namespaces: list[str]
     grade_timeout_s: int = DEFAULT_GRADE_TIMEOUT_S
     steady_state_s: int = 0
+    #: The shortest budget at which this problem measures reasoning rather than typing speed, from
+    #: the problem's own ``min_agent_timeout_s``. Problems that do not set one are left at the
+    #: generator's value; a generator value above a problem's minimum still wins, so raising the
+    #: fleet-wide budget never shortens anyone's.
+    min_agent_timeout_s: int = 0
 
 
 SELFTEST = ProblemInfo(
@@ -260,6 +265,7 @@ def _inspect_in_this_process(problem_ids: list[str] | None) -> Inspection:
                 namespaces=list(getattr(app, "namespaces", None) or [app.namespace]),
                 grade_timeout_s=max(DEFAULT_GRADE_TIMEOUT_S, int(oracle_timeout) + 300),
                 steady_state_s=steady_state_s,
+                min_agent_timeout_s=int(getattr(problem, "min_agent_timeout_s", 0) or 0),
             )
         )
     return inspection
@@ -442,7 +448,7 @@ class SREGymAdapter:
             "app_description": info.app_description,
             "namespace_block": namespace_block,
             "keywords": json.dumps(["sregym", "sre", "kubernetes", app_slug]),
-            "agent_timeout": f"{float(self.agent_timeout)}",
+            "agent_timeout": f"{float(max(self.agent_timeout, info.min_agent_timeout_s))}",
             "cpus": str(self.cpus),
             "memory_mb": str(self.memory_mb),
             "storage_mb": str(self.storage_mb),
