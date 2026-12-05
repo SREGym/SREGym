@@ -2,8 +2,10 @@
 
 import importlib.util
 import json
+import os
 import re
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -295,6 +297,82 @@ def test_the_generated_scorer_cannot_drift_from_the_shared_table(task_dir, tmp_p
     # The readiness gate's exclusions are a different, narrower question: an
     # ambiguous failure shows something is wrong without showing who did it.
     assert NOT_THE_FAULT < ALL_CLASSES - SCORED_CLASSES
+
+
+@pytest.mark.parametrize(
+    ("mitigation", "marker"),
+    [
+        ({"success": True}, "SREGYM_SCORED"),
+        ({"success": False, "failure_class": "agent_error"}, "SREGYM_SCORED"),
+        ({"success": False, "failure_class": "ambiguous"}, "SREGYM_UNSCORED unattributable_verdict"),
+        ({"success": False, "failure_class": "environment_error"}, "SREGYM_UNSCORED unattributable_verdict"),
+    ],
+)
+def test_every_outcome_says_whether_it_was_scored(task_dir, tmp_path, capsys, mitigation, marker):
+    """An unscored trial leaves the denominator, so it must not read like a
+    measured verdict in the verifier's log."""
+    _score(task_dir, tmp_path, mitigation)
+    captured = capsys.readouterr()
+    assert marker in captured.out + captured.err
+
+
+def test_a_grading_overrun_is_reported_as_a_grading_overrun(task_dir, tmp_path, capsys):
+    """A grade request that outlived the grading budget is SREGym running out of
+    time to judge, not a grade file that nobody wrote."""
+    score = _load_score(task_dir, tmp_path / "missing.json", tmp_path / "reward.json")
+
+    assert score.main(["28"]) == 1
+    timed_out = capsys.readouterr().err
+    assert score.main(["0"]) == 1
+    no_grade = capsys.readouterr().err
+
+    assert "SREGYM_UNSCORED grading_timeout" in timed_out
+    assert "grading budget" in timed_out
+    assert "SREGYM_UNSCORED no_grade" in no_grade
+    assert not (tmp_path / "reward.json").exists()
+
+
+def test_a_failed_grade_request_is_distinct_from_both(task_dir, tmp_path, capsys):
+    score = _load_score(task_dir, tmp_path / "missing.json", tmp_path / "reward.json")
+    assert score.main(["7"]) == 1
+    assert "SREGYM_UNSCORED grade_request_failed" in capsys.readouterr().err
+
+
+def test_the_verifier_hands_the_scorer_the_grade_request_status(task_dir, tmp_path):
+    """End to end through the generated test.sh: curl's status reaches score.py.
+
+    The script used to discard it (``curl ... || echo``), which is what made a
+    grading overrun indistinguishable from a missing grade file.
+    """
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    (stub_bin / "pkill").write_text("#!/bin/sh\nexit 0\n")
+    (stub_bin / "curl").write_text("#!/bin/sh\nexit 28\n")
+    # /tests/score.py does not exist here; run the generated one, with its paths
+    # pointed at this test's directory, on whatever arguments test.sh passes.
+    harness = tmp_path / "harness.py"
+    harness.write_text(
+        "import importlib.util, pathlib, sys\n"
+        f"spec = importlib.util.spec_from_file_location('score', {str(task_dir / 'tests/score.py')!r})\n"
+        "module = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(module)\n"
+        f"module.GRADE = pathlib.Path({str(tmp_path / 'missing.json')!r})\n"
+        f"module.REWARD = pathlib.Path({str(tmp_path / 'reward.json')!r})\n"
+        "sys.exit(module.main(sys.argv[1:]))\n"
+    )
+    (stub_bin / "python3").write_text(f"#!/bin/sh\nshift\nexec {sys.executable} {harness} \"$@\"\n")
+    for stub in stub_bin.iterdir():
+        stub.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(task_dir / "tests/test.sh")],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}"},
+    )
+
+    assert "SREGYM_UNSCORED grading_timeout" in result.stderr
+    assert not (tmp_path / "reward.json").exists()
 
 
 def test_inspection_skips_problems_that_cannot_run_on_kind():

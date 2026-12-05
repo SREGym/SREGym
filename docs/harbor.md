@@ -135,6 +135,16 @@ ambiguous failure as evidence that *something* is wrong, which is why
 `NOT_THE_FAULT` is narrower than the unscored classes; scoring needs evidence of
 *who*, which is a stricter question.
 
+An unscored trial is never silent. Every path through `tests/score.py` prints one
+line beginning `SREGYM_SCORED` or `SREGYM_UNSCORED <kind>` to the verifier's log,
+so a dropped trial is greppable and cannot be mistaken for a measured verdict.
+`tests/test.sh` hands the scorer curl's exit status, so a grade request that
+outlived the task's grading budget is reported as `SREGYM_UNSCORED
+grading_timeout` -- SREGym running out of time to judge -- rather than as a grade
+file nobody wrote. That distinction matters for published pass rates: the
+expensive path through an oracle is usually the repaired one, so an overrun drops
+trials that correlate with passes.
+
 The generated `tests/score.py` carries `SCORED_FAILURE_CLASSES` rendered from
 `SCORED_CLASSES` by the adapter. The task image keeps SREGym root-only and off
 the verifier's import path, so the generator carries the value across instead of
