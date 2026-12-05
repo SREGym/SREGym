@@ -34,8 +34,11 @@ Sandbox sizes verified with oracle (reference fix) and no-op runs of a task:
 
 ## Grading
 
-The reward is 1.0 if the application is healthy after the agent stops, and 0.0
-otherwise.
+The reward is 1.0 if the application is healthy after the agent stops, and 0.0 if
+the problem's mitigation oracle found a failure it can attribute to the agent. A
+trial the oracle could not judge -- a broken cluster, a bug in SREGym, or a
+verdict it cannot attribute -- is unscored: no reward is written and Harbor
+records an error for it.
 
 ## Citation
 

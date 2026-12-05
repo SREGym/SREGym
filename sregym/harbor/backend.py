@@ -46,6 +46,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Protocol
 
+from sregym.conductor.oracles import failure
 from sregym.harbor import protocol, selftest
 
 logger = logging.getLogger("all.sregym.harbor")
@@ -64,9 +65,11 @@ RECOVERY_SETTLE_INTERVAL_S = 15
 # 5-minute rate window, then `for: 2m`) had not fired by then.
 FAULT_LIVE_TIMEOUT_S = 600
 FAULT_LIVE_INTERVAL_S = 15
-# Oracle failure classes (sregym/conductor/oracles/failure.py) that say nothing
-# about the fault.
-NOT_THE_FAULT = frozenset({"environment_error", "harness_error"})
+# Oracle failure classes that say nothing about the fault. Imported rather than
+# respelled: the same table decides, in failure.py, which verdicts a trial may be
+# scored on, and a reason code must not mean "establishes nothing" here and "the
+# model failed" an hour later at grading time.
+NOT_THE_FAULT = failure.NOT_THE_FAULT
 # Generic health oracles deliberately classify an unready rollout as ambiguous,
 # even when it is the injected fault. Preserve their existing readiness contract.
 # Missing SLO measurements, however, do not establish any observed violation.

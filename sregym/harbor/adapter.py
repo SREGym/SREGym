@@ -415,6 +415,12 @@ class SREGymAdapter:
         return f"{self.task_image_repo}:{tag}"
 
     def _values(self, info: ProblemInfo) -> dict[str, str]:
+        # The generated scorer must agree with the classification the oracles and
+        # the backend use, and the task image cannot import it: the verifier runs
+        # /tests/score.py while SREGym stays root-only and off its path.
+        # Rendering the value is what keeps the two from drifting.
+        from sregym.conductor.oracles.failure import SCORED_CLASSES
+
         if len(info.namespaces) > 1:
             namespace_block = (
                 f"Namespaces: {', '.join(info.namespaces)}\n"
@@ -440,6 +446,7 @@ class SREGymAdapter:
             "dataset_name": self.dataset_name,
             "grade_timeout": str(info.grade_timeout_s),
             "grade_timeout_hook": f"{float(info.grade_timeout_s + 60)}",
+            "scored_failure_classes": " ".join(sorted(SCORED_CLASSES)),
             "ready_wait": str(READY_WAIT_S),
             "ready_timeout": f"{float(READY_WAIT_S + READY_EXEC_MARGIN_S)}",
             "ready_retries": str(READY_BUDGET_S // READY_WAIT_S),

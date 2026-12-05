@@ -214,12 +214,25 @@ def _load_score(task_dir, grade_path, reward_path):
     return module
 
 
-@pytest.mark.parametrize(("success", "reward"), [(True, 1.0), (False, 0.0)])
-def test_score_maps_the_mitigation_verdict(task_dir, tmp_path, success, reward):
+def _score(task_dir, tmp_path, mitigation, **grade_fields):
+    """Run the generated scorer over one grade file. Returns (exit code, reward)."""
     grade, reward_file = tmp_path / "grade.json", tmp_path / "reward.json"
-    grade.write_text(json.dumps({"success": success, "mitigation": {"success": success}}))
-    assert _load_score(task_dir, grade, reward_file).main() == 0
-    assert json.loads(reward_file.read_text()) == {"reward": reward}
+    body = {"success": mitigation.get("success") is True, **grade_fields}
+    if mitigation is not None:
+        body["mitigation"] = mitigation
+    grade.write_text(json.dumps(body))
+    code = _load_score(task_dir, grade, reward_file).main()
+    reward = json.loads(reward_file.read_text()) if reward_file.exists() else None
+    return code, reward
+
+
+def test_score_rewards_a_mitigated_trial(task_dir, tmp_path):
+    assert _score(task_dir, tmp_path, {"success": True}) == (0, {"reward": 1.0})
+
+
+def test_score_charges_a_failure_the_oracle_attributes_to_the_agent(task_dir, tmp_path):
+    mitigation = {"success": False, "failure_class": "agent_error", "reason": "fault_still_present"}
+    assert _score(task_dir, tmp_path, mitigation) == (0, {"reward": 0.0})
 
 
 def test_score_reports_backend_failures_as_errors(task_dir, tmp_path):
@@ -231,21 +244,57 @@ def test_score_reports_backend_failures_as_errors(task_dir, tmp_path):
     assert not reward_file.exists()
 
 
-@pytest.mark.parametrize("failure_class", ["environment_error", "harness_error"])
-def test_score_reports_unjudgeable_failures_as_errors(task_dir, tmp_path, failure_class):
-    grade, reward_file = tmp_path / "grade.json", tmp_path / "reward.json"
-    mitigation = {"success": False, "failure_class": failure_class, "reason": "prometheus_unreachable"}
-    grade.write_text(json.dumps({"success": False, "mitigation": mitigation}))
-    assert _load_score(task_dir, grade, reward_file).main() == 1
-    assert not reward_file.exists()
+@pytest.mark.parametrize(
+    ("failure_class", "reason"),
+    [
+        ("environment_error", "prometheus_unreachable"),
+        ("harness_error", "oracle_raised"),
+        # The oracle looked and could not tell whose doing it was. Charging the
+        # model for that is the contradiction this scorer exists to avoid: the
+        # backend's readiness gate reads the same codes as proving nothing.
+        ("ambiguous", "pods_not_ready"),
+        ("ambiguous", "oracle_command_failed"),
+        # A verdict with no class at all, e.g. the backend's own
+        # ``{"success": False, "error": ...}`` when grading raised.
+        (None, None),
+    ],
+)
+def test_score_leaves_an_unattributable_verdict_unscored(task_dir, tmp_path, failure_class, reason):
+    mitigation = {"success": False, "failure_class": failure_class, "reason": reason}
+    assert _score(task_dir, tmp_path, mitigation) == (1, None)
 
 
-@pytest.mark.parametrize("failure_class", ["agent_error", "ambiguous", None])
-def test_score_counts_other_failures(task_dir, tmp_path, failure_class):
-    grade, reward_file = tmp_path / "grade.json", tmp_path / "reward.json"
-    grade.write_text(json.dumps({"success": False, "mitigation": {"success": False, "failure_class": failure_class}}))
-    assert _load_score(task_dir, grade, reward_file).main() == 0
-    assert json.loads(reward_file.read_text()) == {"reward": 0.0}
+def test_an_unclassified_reason_code_is_unscored_rather_than_charged(task_dir, tmp_path):
+    """``classify()`` defaults an unmapped reason to ambiguous so that adding a
+    reason code cannot fail a run. The scorer must not turn that default into a
+    reward of 0: a code nobody has triaged says nothing about the model."""
+    from sregym.conductor.oracles.base import Oracle
+
+    verdict = Oracle.fail("a_reason_nobody_has_classified_yet")
+    assert verdict["failure_class"] == "ambiguous"
+    assert _score(task_dir, tmp_path, verdict) == (1, None)
+
+
+def test_the_scorer_still_separates_the_two_scored_outcomes(task_dir, tmp_path):
+    """Control: the rule unscores verdicts it cannot attribute, not everything,
+    and it does not turn a failure into a pass."""
+    from sregym.conductor.oracles.base import Oracle
+
+    charged = Oracle.fail("fault_still_present")
+    assert charged["failure_class"] == "agent_error"
+    assert _score(task_dir, tmp_path, {"success": True}) == (0, {"reward": 1.0})
+    assert _score(task_dir, tmp_path, charged) == (0, {"reward": 0.0})
+
+
+def test_the_generated_scorer_cannot_drift_from_the_shared_table(task_dir, tmp_path):
+    """The scorer's allow-list is rendered from SCORED_CLASSES, not restated."""
+    from sregym.conductor.oracles.failure import ALL_CLASSES, NOT_THE_FAULT, SCORED_CLASSES
+
+    score = _load_score(task_dir, tmp_path / "grade.json", tmp_path / "reward.json")
+    assert score.SCORED_FAILURE_CLASSES == SCORED_CLASSES
+    # The readiness gate's exclusions are a different, narrower question: an
+    # ambiguous failure shows something is wrong without showing who did it.
+    assert NOT_THE_FAULT < ALL_CLASSES - SCORED_CLASSES
 
 
 def test_inspection_skips_problems_that_cannot_run_on_kind():

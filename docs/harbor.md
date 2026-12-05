@@ -90,8 +90,10 @@ The integration targets Harbor 0.23 or newer (task `schema_version = "1.4"`).
    mitigation oracle. That oracle is the same object that captured the
    pre-fault baseline. `/grade` needs a token generated per trial and readable
    only by root, because the agent shares the backend's loopback. The reward is
-   1.0 when the oracle succeeds and 0.0 otherwise. If the backend could not
-   grade, no reward is written, so Harbor reports an error instead of a zero.
+   1.0 when the oracle succeeds and 0.0 when it fails with a verdict the oracle
+   can attribute to the agent. Any other outcome is unscored: no reward is
+   written, so Harbor reports an error instead of a zero. See
+   [What counts as a scored trial](#what-counts-as-a-scored-trial).
 5. **Reference solution.** Harbor's oracle agent runs `solution/solve.sh`. It
    asks the backend to run the problem's own `recover_fault()`, then waits up
    to 10 minutes for the mitigation oracle to pass, as SREGym's problem
@@ -103,6 +105,41 @@ The integration targets Harbor 0.23 or newer (task `schema_version = "1.4"`).
    exist, and the `agent` user cannot create it.
 
 The generated `instruction.md` never names the fault or problem ID.
+
+### What counts as a scored trial
+
+A trial is scored only when the mitigation oracle reached a verdict it can
+attribute to the agent. That is `success: true`, or a failure whose
+`failure_class` is in `SCORED_CLASSES`
+(`sregym/conductor/oracles/failure.py`), today `agent_error` alone. Everything
+else -- `environment_error`, `harness_error`, `ambiguous`, and any reason code
+nobody has classified yet, which `classify()` defaults to `ambiguous` -- is
+unscored: `tests/score.py` writes no `reward.json` and exits non-zero, so Harbor
+records an infrastructure error for the trial. An unscored trial is absent from
+the denominator, not a zero in it.
+
+Two reasons for an allow-list rather than a list of excluded classes:
+
+- The backend already refuses to read `environment_error` and `harness_error` as
+  evidence an hour earlier in the same trial, when it waits for the oracle to see
+  the injected fault (`NOT_THE_FAULT`, imported from the same module). One reason
+  code cannot mean "establishes nothing" before the agent runs and "the model
+  failed, reward 0" after.
+- `classify()` defaults an unmapped reason to `ambiguous` on purpose, so that
+  adding a reason code can never fail a run. Under an exclusion list that default
+  bucket is also the scored-as-failure bucket. Under the allow-list a new reason
+  code is unscored until someone classifies it.
+
+`ambiguous` is not a synonym for "no verdict". Harbor's readiness gate accepts an
+ambiguous failure as evidence that *something* is wrong, which is why
+`NOT_THE_FAULT` is narrower than the unscored classes; scoring needs evidence of
+*who*, which is a stricter question.
+
+The generated `tests/score.py` carries `SCORED_FAILURE_CLASSES` rendered from
+`SCORED_CLASSES` by the adapter. The task image keeps SREGym root-only and off
+the verifier's import path, so the generator carries the value across instead of
+the scorer restating it; `tests/harbor/test_harbor_adapter.py` fails if the two
+ever disagree.
 
 ### The cluster
 

@@ -51,6 +51,34 @@ ALL_CLASSES = frozenset(
     }
 )
 
+#: The verdicts a trial may be scored on: a success, or a failure the oracle can
+#: attribute to the agent. Everything else is unscored and reported as an
+#: infrastructure error, because a reward of 0 is a statement about the model and
+#: these classes do not support one.
+#:
+#: An allow-list rather than a deny-list on purpose. ``classify()`` deliberately
+#: falls back to ``AMBIGUOUS`` for an unmapped reason, so that adding a reason
+#: code can never fail a run; under a deny-list that default bucket is also the
+#: scored-as-failure bucket, and a reason nobody has classified yet is charged to
+#: the model. Here the untriaged default is unscored until someone places it,
+#: which is the honest direction to fail.
+#:
+#: Rendered into each generated Harbor task's ``tests/score.py`` -- see
+#: ``sregym/harbor/adapter.py`` -- so the scorer in the task container cannot
+#: drift from this table.
+SCORED_CLASSES = frozenset({FailureClass.AGENT_ERROR})
+
+#: Classes that establish nothing about the state of the injected fault: SREGym's
+#: own code broke, or the cluster did. Harbor's post-injection readiness gate
+#: skips them while it waits for the oracle to see the fault.
+#:
+#: Deliberately narrower than ``ALL_CLASSES - SCORED_CLASSES``. An ambiguous
+#: failure is still a failure the oracle observed, so it is evidence that
+#: *something* is wrong (readiness accepts it) without being evidence about who
+#: caused it (scoring does not). The two sets answer different questions and are
+#: defined together here so that staying different stays deliberate.
+NOT_THE_FAULT = frozenset({FailureClass.ENVIRONMENT_ERROR, FailureClass.HARNESS_ERROR})
+
 
 #: Precedence when several failures must collapse into one verdict, most
 #: tainting first. Read it as "how much does this failure undermine our ability
