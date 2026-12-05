@@ -125,6 +125,11 @@ SHARED_FAILURE_CLASSES = {
     # So this is an action, and if the problem did not take it, the agent did.
     # It is also the classic way to make a health check pass by demolition.
     "required_deployment_scaled_to_zero": FailureClass.AGENT_ERROR,
+    # Same reasoning for a StatefulSet, and it needs saying separately because
+    # the object survives by name: emptying one is the cheapest way past a
+    # database pod a node-level fault has stranded, and neither the baseline
+    # name check nor the pod walk can see it.
+    "required_statefulset_scaled_to_zero": FailureClass.AGENT_ERROR,
     # Likewise: a replica count below one is a spec edit, not a symptom.
     "invalid_replica_count": FailureClass.AGENT_ERROR,
     # -- The environment could not host the work ---------------------------
