@@ -30,9 +30,10 @@ from pathlib import Path
 GRADE = Path("{{grade_path}}")
 REWARD = Path("/logs/verifier/reward.json")
 # Rendered from SCORED_CLASSES in sregym/conductor/oracles/failure.py by
-# sregym/harbor/adapter.py. This file is a template copied into the task image,
-# where SREGym is root-only and not importable from /tests, so the generator
-# carries the value across rather than this file restating it.
+# sregym/harbor/adapter.py. This file is a template copied into the task image
+# and run under whatever `python3` the provider resolves, so it cannot import
+# SREGym; the generator carries the value across rather than this file
+# restating it, and the generator's tests fail if the two disagree.
 SCORED_FAILURE_CLASSES = frozenset("{{scored_failure_classes}}".split())
 # curl's exit status for a request that outlived --max-time, passed in by
 # tests/test.sh. The budget is the task's grading budget, so overrunning it is

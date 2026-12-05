@@ -416,8 +416,11 @@ class SREGymAdapter:
 
     def _values(self, info: ProblemInfo) -> dict[str, str]:
         # The generated scorer must agree with the classification the oracles and
-        # the backend use, and the task image cannot import it: the verifier runs
-        # /tests/score.py while SREGym stays root-only and off its path.
+        # the backend use, and it cannot import it: /tests/score.py runs under
+        # whatever `python3` the provider's exec environment resolves, which is
+        # the SREGym venv only when the image's ENV applies (it does not on
+        # every provider -- see docker/harbor/sregym-env.sh), and importing
+        # sregym.conductor would pull the whole conductor in for one constant.
         # Rendering the value is what keeps the two from drifting.
         from sregym.conductor.oracles.failure import SCORED_CLASSES
 

@@ -146,10 +146,12 @@ expensive path through an oracle is usually the repaired one, so an overrun drop
 trials that correlate with passes.
 
 The generated `tests/score.py` carries `SCORED_FAILURE_CLASSES` rendered from
-`SCORED_CLASSES` by the adapter. The task image keeps SREGym root-only and off
-the verifier's import path, so the generator carries the value across instead of
-the scorer restating it; `tests/harbor/test_harbor_adapter.py` fails if the two
-ever disagree.
+`SCORED_CLASSES` by the adapter. The scorer cannot import SREGym: it runs under
+whatever `python3` the provider's exec environment resolves, which is the
+SREGym venv only when the image's `ENV` applies, and pulling in
+`sregym.conductor` for one constant would be the wrong dependency anyway. So the
+generator carries the value across instead of the scorer restating it, and
+`tests/harbor/test_harbor_adapter.py` fails if the two ever disagree.
 
 ### The cluster
 
