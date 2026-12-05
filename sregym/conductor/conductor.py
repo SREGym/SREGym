@@ -392,6 +392,15 @@ class Conductor:
         # Currently mitigation_oracle.evaluate() does not take the agent solution directly.
         self.logger.info("Start Eval for Mitigation", extra={"sol": solution})
         try:
+            # The attempt is over before it is graded. A problem whose incident
+            # keeps a background thread running stops it here, so the oracle
+            # only measures: Harbor evaluates the same oracle as its pre-agent
+            # readiness gate, where stopping anything hands the agent a cluster
+            # the problem does not describe. Inside the try so a workload that
+            # will not drain is classified exactly as it was when the oracle
+            # stopped it itself. getattr as everywhere else here: tests and
+            # adapters pass stand-in problems that are not Problem subclasses.
+            getattr(problem, "end_attempt", lambda: None)()
             r = problem.mitigation_oracle.evaluate()
         except Exception as e:
             self.logger.exception("Mitigation oracle raised; recording as failure to avoid a stuck stage.")
