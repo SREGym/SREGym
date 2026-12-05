@@ -8,8 +8,7 @@ joins a thread or cancels a workload for good, and nothing the oracle does
 afterwards brings it back -- so one of these calls inside an evaluation ends
 the incident for the whole session, before the agent has even been handed the
 cluster. That is what killed the customer traffic of
-``stale_hostaliases_dns_poisoning_astronomy_shop`` and the team activity of the
-GitLab notification problems.
+``stale_hostaliases_dns_poisoning_astronomy_shop``.
 
 Where the measurement genuinely needs a quiet cluster, the conductor ends the
 attempt first through ``Problem.end_attempt()``.

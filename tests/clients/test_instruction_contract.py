@@ -72,9 +72,9 @@ def test_the_harbor_template_is_the_source_the_adapter_renders(tmp_path):
 
 @pytest.mark.parametrize("build", NATIVE_BUILDERS)
 def test_native_mitigation_does_not_promise_a_request_latency_contract(build):
-    # gitlab_support_notifications_repeated grades notification bookkeeping and
-    # never measures a request; promising the agent a latency contract told it
-    # the wrong thing to finish.
+    # An oracle that grades the application's own records never measures a
+    # request, so promising the agent a latency contract tells it the wrong
+    # thing to finish.
     native = _native(build, stages=["mitigation"])
     assert "normal latency" not in native
     assert "End users of the application are experiencing degraded service" not in native
