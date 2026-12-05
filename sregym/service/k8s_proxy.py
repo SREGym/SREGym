@@ -398,6 +398,51 @@ def _is_reach_in_subresource_request(path: str) -> bool:
     return bool(name) and _object_subresource(path) in REACH_IN_SUBRESOURCES
 
 
+# Kubernetes generates these from a Service's selector and gives them no labels
+# of their own, so the visibility policy finds nothing to hide in them even when
+# every entry names a pod it hides. The Service itself can be visible on
+# purpose, so only the entries that name a hidden pod are removed.
+ENDPOINT_RESOURCES = frozenset({"endpoints", "endpointslices"})
+
+
+def _strip_hidden_endpoint_entries(
+    resource: dict, api_resource: str, is_hidden_target: Callable[[dict, str], bool]
+) -> None:
+    """Remove from one endpoint object the entries that name a hidden pod."""
+    namespace = (resource.get("metadata") or {}).get("namespace") or ""
+
+    def hidden(entry) -> bool:
+        return isinstance(entry, dict) and is_hidden_target(entry, namespace)
+
+    if api_resource == "endpointslices":
+        entries = resource.get("endpoints")
+        if isinstance(entries, list):
+            resource["endpoints"] = [entry for entry in entries if not hidden(entry)]
+        return
+
+    subsets = resource.get("subsets")
+    if not isinstance(subsets, list):
+        return
+    kept = []
+    for subset in subsets:
+        if not isinstance(subset, dict):
+            kept.append(subset)
+            continue
+        addresses = {
+            field: [entry for entry in subset[field] if not hidden(entry)]
+            for field in ("addresses", "notReadyAddresses")
+            if isinstance(subset.get(field), list)
+        }
+        subset.update(addresses)
+        # Kubernetes never reports a subset of ports with no address behind it.
+        if not addresses or any(addresses.values()):
+            kept.append(subset)
+    if kept:
+        resource["subsets"] = kept
+    elif subsets:
+        resource.pop("subsets", None)
+
+
 # Disable SSL warnings for self-signed certs
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -725,6 +770,38 @@ class KubernetesAPIProxy:
                     self._reference_results[key] = hidden
                 return self._reference_results[key]
 
+            def _is_hidden_endpoint_target(self, entry: dict, namespace: str) -> bool:
+                """Return whether an endpoint entry points at a pod the policy hides."""
+                target = entry.get("targetRef")
+                if not isinstance(target, dict) or target.get("kind") != "Pod":
+                    return False
+                return self._is_hidden_reference(
+                    {
+                        # Kubernetes writes this reference without an apiVersion,
+                        # and can omit the namespace the slice already carries.
+                        "apiVersion": target.get("apiVersion") or "v1",
+                        "kind": "Pod",
+                        "namespace": target.get("namespace") or namespace,
+                        "name": target.get("name"),
+                        "uid": target.get("uid"),
+                    }
+                )
+
+            def _hide_endpoint_targets(self, data: dict, path: str) -> dict:
+                """Remove endpoint entries that name a hidden pod, from any response shape."""
+                api_resource, _ = _resource_request(path)
+                if api_resource not in ENDPOINT_RESOURCES:
+                    return data
+                if isinstance(data.get("items"), list):
+                    objects = [item for item in data["items"] if isinstance(item, dict)]
+                elif isinstance(data.get("rows"), list):
+                    objects = [row["object"] for row in data["rows"] if isinstance(row.get("object"), dict)]
+                else:
+                    objects = [data]
+                for obj in objects:
+                    _strip_hidden_endpoint_entries(obj, api_resource, self._is_hidden_endpoint_target)
+                return data
+
             def _is_hidden_resource(self, obj: dict) -> bool:
                 hidden = is_hidden_resource(
                     obj, hidden_namespaces, hidden_labels, is_hidden_reference=self._is_hidden_reference
@@ -996,7 +1073,7 @@ class KubernetesAPIProxy:
                                 return None
                             if self._is_hidden_resource(obj):
                                 return None
-                            event["object"] = sanitize_visible_resource(obj)
+                            event["object"] = self._hide_endpoint_targets(sanitize_visible_resource(obj), path)
                             return event
 
                         try:
@@ -1068,7 +1145,7 @@ class KubernetesAPIProxy:
                                     self.send_error(404, "Not Found")
                                     conn.close()
                                     return
-                                response_body = json.dumps(data).encode()
+                                response_body = json.dumps(self._hide_endpoint_targets(data, path)).encode()
                             elif filter_type is None and self._is_hidden_resource(data):
                                 # Block direct access to individual hidden resources
                                 if data.get("kind") == "Event" or "involvedObject" in data or "regarding" in data:
@@ -1078,7 +1155,8 @@ class KubernetesAPIProxy:
                                 conn.close()
                                 return
                             else:
-                                response_body = json.dumps(sanitize_visible_resource(data)).encode()
+                                visible = self._hide_endpoint_targets(sanitize_visible_resource(data), path)
+                                response_body = json.dumps(visible).encode()
                         except json.JSONDecodeError:
                             if requires_json:
                                 self.send_error(502, "Bad Gateway: Kubernetes returned invalid JSON")

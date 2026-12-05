@@ -1056,6 +1056,242 @@ def test_hidden_cluster_scoped_objects_are_refused_including_their_subresources(
     assert FakeHTTPSConnection.requests == []
 
 
+# The GitLab notification problems hide their mail provider but leave its
+# Service visible, because the agent must read the provider's audit API.
+# Kubernetes generates that Service's Endpoints and EndpointSlice with no
+# labels of their own, so the visibility policy finds nothing to hide in them
+# even though every entry names the hidden pod.
+MAILBOX_NAMESPACE = "gitlab-ce"
+HIDDEN_MAILBOX_POD = "notification-mailbox-97f9f6776-6tb82"
+VISIBLE_MONITOR_POD = "delivery-monitor-5f4c7d9b-9xq2z"
+ENDPOINTS_PATH = f"/api/v1/namespaces/{MAILBOX_NAMESPACE}/endpoints/notification-mailbox"
+ENDPOINTSLICE_PATH = f"/apis/discovery.k8s.io/v1/namespaces/{MAILBOX_NAMESPACE}/endpointslices/mailbox-x9k2p"
+
+
+def mailbox_pod(name: str, labels: dict[str, str]) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": MAILBOX_NAMESPACE, "uid": f"uid-{name}", "labels": labels},
+        "spec": {"containers": [{"name": "main"}]},
+    }
+
+
+def pod_path(name: str) -> str:
+    return f"/api/v1/namespaces/{MAILBOX_NAMESPACE}/pods/{name}"
+
+
+def serve_mailbox_pods() -> None:
+    """Serve the hidden provider pod and an ordinary pod in the same namespace."""
+    FakeHTTPSConnection.responses = {
+        pod_path(HIDDEN_MAILBOX_POD): FakeResponse(
+            json.dumps(mailbox_pod(HIDDEN_MAILBOX_POD, {"network-access": "restricted"})).encode()
+        ),
+        pod_path(VISIBLE_MONITOR_POD): FakeResponse(
+            json.dumps(mailbox_pod(VISIBLE_MONITOR_POD, {"app": "delivery-monitor"})).encode()
+        ),
+    }
+
+
+def endpoint_target(name: str) -> dict:
+    # Kubernetes writes this reference without an apiVersion.
+    return {"kind": "Pod", "name": name, "namespace": MAILBOX_NAMESPACE, "uid": f"uid-{name}"}
+
+
+def endpoints_object(*pod_names: str) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Endpoints",
+        "metadata": {"name": "notification-mailbox", "namespace": MAILBOX_NAMESPACE},
+        "subsets": [
+            {
+                "addresses": [
+                    {"ip": f"10.42.0.{index + 10}", "nodeName": "worker", "targetRef": endpoint_target(name)}
+                    for index, name in enumerate(pod_names)
+                ],
+                "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+            }
+        ],
+    }
+
+
+def endpointslice_object(*pod_names: str) -> dict:
+    return {
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "mailbox-x9k2p",
+            "namespace": MAILBOX_NAMESPACE,
+            "labels": {"kubernetes.io/service-name": "notification-mailbox"},
+        },
+        "addressType": "IPv4",
+        "endpoints": [
+            {
+                "addresses": [f"10.42.0.{index + 10}"],
+                "conditions": {"ready": True},
+                "nodeName": "worker",
+                "targetRef": endpoint_target(name),
+            }
+            for index, name in enumerate(pod_names)
+        ],
+        "ports": [{"name": "http", "port": 8080}],
+    }
+
+
+ENDPOINT_KINDS = {
+    "endpoints": (ENDPOINTS_PATH, endpoints_object),
+    "endpointslices": (ENDPOINTSLICE_PATH, endpointslice_object),
+}
+
+
+def endpoint_entries(resource: str, obj: dict) -> list[dict]:
+    """Return the per-pod entries of an endpoint object, whichever kind it is."""
+    if resource == "endpointslices":
+        return obj.get("endpoints") or []
+    return [address for subset in obj.get("subsets") or [] for address in subset.get("addresses") or []]
+
+
+def read_endpoint_object(proxy, resource: str, shape: str, payload: dict) -> dict:
+    """Read one endpoint object through the response shape an agent's command produces."""
+    path, _ = ENDPOINT_KINDS[resource]
+    headers = None
+    if shape == "list":
+        # Kubernetes omits apiVersion and kind from the items of a list.
+        item = {key: value for key, value in payload.items() if key not in {"apiVersion", "kind"}}
+        payload = {"apiVersion": "v1", "kind": "EndpointsList", "items": [item]}
+        path = path.rsplit("/", 1)[0]
+    elif shape == "table":
+        payload = {
+            "kind": "Table",
+            "columnDefinitions": [{"name": "Name"}, {"name": "Endpoints"}],
+            "rows": [{"cells": ["notification-mailbox", "10.42.0.10:8080"], "object": payload}],
+        }
+        headers = {"Accept": "application/json;as=Table;v=v1;g=meta.k8s.io,application/json"}
+    FakeHTTPSConnection.response = FakeResponse(json.dumps(payload).encode())
+    status, _, body = request(proxy, path, headers=headers)
+    assert status == 200
+    result = json.loads(body)
+    if shape == "list":
+        return result["items"][0]
+    if shape == "table":
+        return result["rows"][0]["object"]
+    return result
+
+
+@pytest.mark.parametrize("resource", sorted(ENDPOINT_KINDS))
+@pytest.mark.parametrize("shape", ["direct", "list", "table"])
+def test_endpoint_entries_never_name_a_pod_the_policy_hides(proxy, resource, shape):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_mailbox_pods()
+    _, build = ENDPOINT_KINDS[resource]
+
+    result = read_endpoint_object(proxy, resource, shape, build(HIDDEN_MAILBOX_POD, VISIBLE_MONITOR_POD))
+
+    assert HIDDEN_MAILBOX_POD not in json.dumps(result)
+    assert [entry["targetRef"] for entry in endpoint_entries(resource, result)] == [
+        endpoint_target(VISIBLE_MONITOR_POD)
+    ]
+    # Only the hidden entry goes; the object itself and its ports stay.
+    assert result["metadata"]["namespace"] == MAILBOX_NAMESPACE
+    assert result["ports" if resource == "endpointslices" else "subsets"]
+
+
+@pytest.mark.parametrize("resource", sorted(ENDPOINT_KINDS))
+@pytest.mark.parametrize("shape", ["direct", "list", "table"])
+def test_endpoints_of_an_ordinary_service_are_unchanged(proxy, resource, shape):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_mailbox_pods()
+    _, build = ENDPOINT_KINDS[resource]
+    payload = build(VISIBLE_MONITOR_POD)
+
+    result = read_endpoint_object(proxy, resource, shape, copy.deepcopy(payload))
+
+    expected = payload if shape != "list" else {k: v for k, v in payload.items() if k not in {"apiVersion", "kind"}}
+    assert result == expected
+
+
+@pytest.mark.parametrize("resource", sorted(ENDPOINT_KINDS))
+def test_an_endpoint_object_whose_targets_are_all_hidden_looks_empty(proxy, resource):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_mailbox_pods()
+    _, build = ENDPOINT_KINDS[resource]
+
+    result = read_endpoint_object(proxy, resource, "direct", build(HIDDEN_MAILBOX_POD))
+
+    assert HIDDEN_MAILBOX_POD not in json.dumps(result)
+    assert endpoint_entries(resource, result) == []
+    # Kubernetes never reports a subset of ports with no address behind it.
+    assert result.get("subsets", []) == []
+
+
+def test_resolving_endpoint_targets_costs_one_read_per_pod(proxy):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_mailbox_pods()
+    items = [
+        {key: value for key, value in obj.items() if key not in {"apiVersion", "kind"}}
+        for obj in (
+            endpoints_object(HIDDEN_MAILBOX_POD, VISIBLE_MONITOR_POD),
+            endpoints_object(VISIBLE_MONITOR_POD, HIDDEN_MAILBOX_POD),
+        )
+    ]
+    FakeHTTPSConnection.response = FakeResponse(json.dumps({"kind": "EndpointsList", "items": items}).encode())
+
+    status, _, body = request(proxy, f"/api/v1/namespaces/{MAILBOX_NAMESPACE}/endpoints")
+
+    assert status == 200 and HIDDEN_MAILBOX_POD not in body.decode()
+    # Four entries name two pods, and the request-wide cache reads each one once.
+    reads = [path for method, path, _ in FakeHTTPSConnection.requests if method == "GET" and "/pods/" in path]
+    assert sorted(reads) == sorted([pod_path(HIDDEN_MAILBOX_POD), pod_path(VISIBLE_MONITOR_POD)])
+
+
+def test_watched_endpoints_never_name_a_pod_the_policy_hides(proxy):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    upstream_reader, upstream_writer = socket.socketpair()
+    finish = threading.Event()
+    event = {"type": "MODIFIED", "object": endpoints_object(HIDDEN_MAILBOX_POD, VISIBLE_MONITOR_POD)}
+    frame = (json.dumps(event) + "\n").encode()
+
+    def produce():
+        upstream_writer.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        upstream_writer.sendall(f"{len(frame):x}\r\n".encode() + frame + b"\r\n")
+        finish.wait(3)
+        upstream_writer.sendall(b"0\r\n\r\n")
+
+    producer = threading.Thread(target=produce, daemon=True)
+    producer.start()
+    upstream_response = http.client.HTTPResponse(upstream_reader)
+    upstream_response.begin()
+    FakeHTTPSConnection.response = upstream_response
+    serve_mailbox_pods()
+    try:
+        with (
+            socket.create_connection(("127.0.0.1", proxy.server.server_address[1]), timeout=2) as raw,
+            ssl._create_unverified_context().wrap_socket(raw, server_hostname="localhost") as connection,
+        ):
+            connection.sendall(
+                f"GET /api/v1/namespaces/{MAILBOX_NAMESPACE}/endpoints?watch=true HTTP/1.1\r\n"
+                f"Host: localhost\r\nAuthorization: Bearer {proxy._agent_token}\r\nConnection: close\r\n\r\n".encode()
+            )
+            response = http.client.HTTPResponse(connection)
+            response.begin()
+            line = response.readline()
+            assert response.status == 200
+            streamed = json.loads(line)
+            assert HIDDEN_MAILBOX_POD not in line.decode()
+            assert [entry["targetRef"] for entry in endpoint_entries("endpoints", streamed["object"])] == [
+                endpoint_target(VISIBLE_MONITOR_POD)
+            ]
+            finish.set()
+            assert response.read() == b""
+    finally:
+        finish.set()
+        producer.join(3)
+        upstream_reader.close()
+        upstream_writer.close()
+
+
 def test_ordinary_secret_remains_accessible(proxy):
     FakeHTTPSConnection.response = FakeResponse(json.dumps(ORDINARY_SECRET).encode())
 
