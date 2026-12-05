@@ -232,6 +232,21 @@ def pytest_addoption(parser):
 
 
 def pytest_configure(config):
+    # Keep harness state out of the shared default directory, which another
+    # user on the same host may already own at mode 700.
+    state = tempfile.TemporaryDirectory(prefix="sregym-pytest-state-")
+    original = os.environ.get("SREGYM_PROBLEM_STATE_DIR")
+    os.environ["SREGYM_PROBLEM_STATE_DIR"] = state.name
+
+    def restore():
+        if original is None:
+            os.environ.pop("SREGYM_PROBLEM_STATE_DIR", None)
+        else:
+            os.environ["SREGYM_PROBLEM_STATE_DIR"] = original
+        state.cleanup()
+
+    config.add_cleanup(restore)
+
     guard = _KubernetesGuard()
     config.stash[_GUARD] = guard
     config.add_cleanup(guard.close)

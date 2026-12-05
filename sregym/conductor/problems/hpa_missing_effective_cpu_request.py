@@ -18,6 +18,7 @@ from sregym.conductor.problems.base import Problem
 from sregym.service.apps.base import Application
 from sregym.service.apps.hotel_reservation import HotelReservation
 from sregym.service.kubectl import KubeCtl
+from sregym.state import state_path, write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -232,9 +233,8 @@ class HPAMissingEffectiveCPURequest(Problem):
 
         self._annotate_deployment_for_hpa_rollout(deployment)
 
-        faulty_path = f"/tmp/{service}_hpa_missing_effective_cpu_request_faulty.yaml"
-        with open(faulty_path, "w") as file:
-            yaml.safe_dump(deployment, file)
+        faulty_path = state_path(f"{service}_hpa_missing_effective_cpu_request_faulty.yaml")
+        write_state(faulty_path, yaml.safe_dump(deployment))
 
         # limits.cpu is removed alongside requests.cpu because K8s uses a CPU limit as the
         # effective request when the request is absent, which would prevent the fault from taking hold.
@@ -280,9 +280,8 @@ class HPAMissingEffectiveCPURequest(Problem):
             },
         }
 
-        hpa_path = f"/tmp/{hpa_name}.yaml"
-        with open(hpa_path, "w") as file:
-            yaml.safe_dump(hpa, file)
+        hpa_path = state_path(f"{hpa_name}.yaml")
+        write_state(hpa_path, yaml.safe_dump(hpa))
 
         apply_out = self.kubectl.exec_command(f"kubectl apply -f {hpa_path} -n {self.namespace}")
         print(f"Created or updated HPA/{hpa_name}: {apply_out.strip()}")
@@ -416,8 +415,8 @@ class HPAMissingEffectiveCPURequest(Problem):
         annotations = template_metadata.setdefault("annotations", {})
         annotations[self.ROLLOUT_RESTART_ANNOTATION] = restart_stamp
 
-    def _hpa_snapshot_path(self, service: str) -> str:
-        return f"/tmp/{service}_{self.HPA_SNAPSHOT_SUFFIX}.yaml"
+    def _hpa_snapshot_path(self, service: str) -> Path:
+        return state_path(f"{service}_{self.HPA_SNAPSHOT_SUFFIX}.yaml")
 
     @staticmethod
     def _parse_json_or_raise(raw: str, resource_name: str) -> dict:

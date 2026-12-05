@@ -19,6 +19,7 @@ from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.cronjob_sidecar_blocks_completion import CronJobSidecarBlocksCompletionHotelReservation
 from sregym.conductor.problems.environment import configure_port, make_app
 from sregym.conductor.problems.finalizer_deadlock_controller import FinalizerDeadlockController
+from sregym.state import state_path, write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -210,7 +211,7 @@ class RollingUpdateMisconfiguredIA(Problem):
 
     @property
     def _state_path(self) -> Path:
-        return Path(f"/tmp/sregym-{self.namespace}-{self.faulty_service}-rollout.json")
+        return state_path(f"sregym-{self.namespace}-{self.faulty_service}-rollout.json")
 
     @mark_fault_injected
     def inject_fault(self):
@@ -222,7 +223,7 @@ class RollingUpdateMisconfiguredIA(Problem):
             "strategy": spec.get("strategy"),
             "initContainers": spec["template"]["spec"].get("initContainers"),
         }
-        self._state_path.write_text(json.dumps(self.saved))
+        write_state(self._state_path, json.dumps(self.saved))
         patch = {
             "spec": {
                 "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": "100%", "maxSurge": "0%"}},

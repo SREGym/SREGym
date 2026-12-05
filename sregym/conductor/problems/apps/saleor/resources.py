@@ -33,6 +33,7 @@ from sregym.conductor.problems.namespace_memory_limit import NamespaceMemoryLimi
 from sregym.conductor.problems.nightly_rebalance_oom import NightlyRebalanceOOM
 from sregym.conductor.problems.priority_preemption_cascade import PriorityPreemptionCascadeHotelReservation
 from sregym.conductor.problems.resource_request import ResourceRequest
+from sregym.state import write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -391,7 +392,7 @@ while True:
         saved = {"command": container.get("command"), "args": container.get("args")}
         if not saved["command"]:
             raise RuntimeError(f"{self.faulty_service} has no explicit command to wrap")
-        state_file(self, "fd-exhaustion").write_text(json.dumps(saved))
+        write_state(state_file(self, "fd-exhaustion"), json.dumps(saved))
         entrypoint = " ".join(shlex.quote(part) for part in [*saved["command"], *(saved["args"] or [])])
         self._patch_container(["/bin/sh", "-c"], [f"ulimit -n {self.forced_ulimit} && exec {entrypoint}"])
         print(f"{self.faulty_service} now runs with ulimit -n {self.forced_ulimit}")

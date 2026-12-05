@@ -22,7 +22,7 @@ from sregym.conductor.problems.secret_rotation_stale_env_credentials import (
 )
 from sregym.conductor.problems.sidecar_port_conflict import SidecarPortConflict
 from sregym.conductor.problems.wrong_dns_policy import WrongDNSPolicy
-from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector
+from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector, manifest_backup
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -72,7 +72,7 @@ class WrongBinUsageSaleor(Problem):
     def recover_fault(self):
         print("== Fault Recovery ==")
         self.kubectl.exec_command(f"kubectl delete deployment {self.faulty_service} -n {self.namespace}")
-        self.kubectl.exec_command(f"kubectl apply -f /tmp/{self.faulty_service}_modified.yaml -n {self.namespace}")
+        self.kubectl.exec_command(f"kubectl apply -f {manifest_backup(self.faulty_service)} -n {self.namespace}")
         print(f"Service: {self.faulty_service} | Namespace: {self.namespace}\n")
 
 

@@ -17,8 +17,14 @@ from sregym.service.apps import social_network
 from sregym.service.helm import Helm
 from sregym.service.kubectl import KubeCtl
 from sregym.service.rollout import deployment_rollout_complete
+from sregym.state import state_path, write_state
 
 DAEMON_SET_RECOVERY_STATE_DIR = CACHE_DIR / "daemon_set_recovery"
+
+
+def manifest_backup(service: str) -> Path:
+    """Where recovery finds the manifest this injector saved before breaking it."""
+    return state_path(f"{service}_modified.yaml")
 
 
 class VirtualizationFaultInjector(FaultInjector):
@@ -206,9 +212,9 @@ class VirtualizationFaultInjector(FaultInjector):
         self.kubectl.wait_for_stable(self.namespace)
 
     def recover_pvc_claim_mismatch(self, microservices: list[str]):
-        """Restore the original Deployment YAML saved in /tmp/{svc}_modified.yaml."""
+        """Restore the original Deployment YAML the injector saved before the fault."""
         for service in microservices:
-            orig_path = f"/tmp/{service}_modified.yaml"
+            orig_path = manifest_backup(service)
             self.kubectl.exec_command(f"kubectl delete deployment {service} -n {self.namespace}")
             self.kubectl.exec_command(f"kubectl apply -f {orig_path} -n {self.namespace}")
             print(f"[{service}] Restored original claimName.")
@@ -316,7 +322,7 @@ class VirtualizationFaultInjector(FaultInjector):
         for service in microservices:
             delete_service_command = f"kubectl delete service {service} -n {self.namespace}"
             result = self.kubectl.exec_command(delete_service_command)
-            create_service_command = f"kubectl apply -f /tmp/{service}_modified.yaml -n {self.namespace}"
+            create_service_command = f"kubectl apply -f {manifest_backup(service)} -n {self.namespace}"
             result = self.kubectl.exec_command(create_service_command)
             print(f"Recreated service {service} to recover from the fault: {result}")
 
@@ -345,7 +351,7 @@ class VirtualizationFaultInjector(FaultInjector):
         for service in microservices:
             # Delete the deployment and re-apply
             delete_command = f"kubectl delete deployment {service} -n {self.namespace}"
-            apply_command = f"kubectl apply -f /tmp/{service}_modified.yaml -n {self.namespace}"
+            apply_command = f"kubectl apply -f {manifest_backup(service)} -n {self.namespace}"
             self.kubectl.exec_command(delete_command)
             self.kubectl.exec_command(apply_command)
 
@@ -420,7 +426,7 @@ class VirtualizationFaultInjector(FaultInjector):
         return injected
 
     def _cpu_resource_snapshot_path(self, service: str) -> Path:
-        return Path("/tmp") / f"{service}_cpu_resources.yaml"
+        return state_path(f"{service}_cpu_resources.yaml")
 
     def _save_cpu_resource_snapshot(self, service: str, deployment_yaml: dict) -> None:
         """Save the original resources once per Deployment UID.
@@ -449,7 +455,7 @@ class VirtualizationFaultInjector(FaultInjector):
                 for container in containers
             ],
         }
-        path.write_text(yaml.safe_dump(snapshot))
+        write_state(path, yaml.safe_dump(snapshot))
 
     def _load_cpu_resource_snapshot(self, service: str) -> list[dict]:
         path = self._cpu_resource_snapshot_path(service)
@@ -1318,7 +1324,7 @@ class VirtualizationFaultInjector(FaultInjector):
     def recover_sidecar_port_conflict(self, microservices: list[str]):
         for service in microservices:
             delete_cmd = f"kubectl delete deployment {service} -n {self.namespace}"
-            apply_cmd = f"kubectl apply -f /tmp/{service}_modified.yaml -n {self.namespace}"
+            apply_cmd = f"kubectl apply -f {manifest_backup(service)} -n {self.namespace}"
 
             delete_result = self.kubectl.exec_command(delete_cmd)
             print(f"Delete result for {service}: {delete_result}")
@@ -1370,7 +1376,7 @@ class VirtualizationFaultInjector(FaultInjector):
 
     def recover_liveness_probe_too_aggressive(self, microservices: list[str]):
         for service in microservices:
-            original_yaml_path = f"/tmp/{service}_modified.yaml"
+            original_yaml_path = manifest_backup(service)
 
             delete_command = f"kubectl delete deployment {service} -n {self.namespace}"
             apply_command = f"kubectl apply -f {original_yaml_path} -n {self.namespace}"
@@ -1417,7 +1423,7 @@ class VirtualizationFaultInjector(FaultInjector):
     def recover_missing_configmap(self, microservices: list[str]):
         """Restore saved ConfigMap content and require a successful rollout."""
         for microservice in microservices:
-            backup_path = Path(f"/tmp/{microservice}_modified.yaml")
+            backup_path = manifest_backup(microservice)
             manifest = self._reapplicable_manifest(yaml.safe_load(backup_path.read_text()))
             configmap_name = manifest["metadata"]["name"]
 
@@ -1444,9 +1450,8 @@ class VirtualizationFaultInjector(FaultInjector):
             print(f"Read original config from {service} pod")
 
             # Save the original config to a file for recovery
-            original_config_path = f"/tmp/{service}-original-config.json"
-            with open(original_config_path, "w") as f:
-                json.dump(original_config, f, indent=2)
+            original_config_path = state_path(f"{service}-original-config.json")
+            write_state(original_config_path, json.dumps(original_config, indent=2))
             print(f"Saved original config to {original_config_path}")
 
             fault_config = copy.deepcopy(original_config)
@@ -1520,7 +1525,7 @@ class VirtualizationFaultInjector(FaultInjector):
             configmap_name = f"{service}-config"
 
             # Read the saved original config instead of trying to read from the pod
-            original_config_path = f"/tmp/{service}-original-config.json"
+            original_config_path = state_path(f"{service}-original-config.json")
             with open(original_config_path) as f:
                 original_config = json.load(f)
             print(f"Read original config from saved file: {original_config_path}")
@@ -1571,7 +1576,7 @@ class VirtualizationFaultInjector(FaultInjector):
 
     def recover_readiness_probe_misconfiguration(self, microservices: list[str]):
         for service in microservices:
-            original_yaml_path = f"/tmp/{service}_modified.yaml"
+            original_yaml_path = manifest_backup(service)
 
             delete_command = f"kubectl delete deployment {service} -n {self.namespace} --ignore-not-found=true"
             apply_command = f"kubectl apply -f {original_yaml_path} -n {self.namespace}"
@@ -1624,7 +1629,7 @@ class VirtualizationFaultInjector(FaultInjector):
 
     def recover_liveness_probe_misconfiguration(self, microservices: list[str]):
         for service in microservices:
-            original_yaml_path = f"/tmp/{service}_modified.yaml"
+            original_yaml_path = manifest_backup(service)
 
             delete_command = f"kubectl delete deployment {service} -n {self.namespace}"
             apply_command = f"kubectl apply -f {original_yaml_path} -n {self.namespace}"
@@ -1641,7 +1646,7 @@ class VirtualizationFaultInjector(FaultInjector):
 
     # Duplicate PVC mounts multiple replicas share ReadWriteOnce PVC causing mount conflict
     def _storage_baseline_path(self, service: str) -> Path:
-        return Path("/tmp") / f"deployment-state-{self.namespace}-{service}.yaml"
+        return state_path(f"deployment-state-{self.namespace}-{service}.yaml")
 
     @staticmethod
     def _reapplicable_manifest(resource_yaml: dict) -> dict:
@@ -1671,7 +1676,7 @@ class VirtualizationFaultInjector(FaultInjector):
 
     def _save_storage_baseline(self, service: str, deployment_yaml: dict) -> Path:
         path = self._storage_baseline_path(service)
-        path.write_text(yaml.safe_dump(self._reapplicable_manifest(deployment_yaml)))
+        write_state(path, yaml.safe_dump(self._reapplicable_manifest(deployment_yaml)))
         return path
 
     def _legacy_statefulset_claims(self, service: str) -> list[str]:
@@ -1854,7 +1859,7 @@ class VirtualizationFaultInjector(FaultInjector):
             # wrong cluster state. Removing it first means a rollout timeout
             # below leaves no file at all.
             with contextlib.suppress(FileNotFoundError):
-                os.remove(f"/tmp/{service}-orig.yaml")
+                os.remove(state_path(f"{service}-orig.yaml"))
 
             base_dep = {
                 "apiVersion": "apps/v1",
@@ -1890,9 +1895,8 @@ class VirtualizationFaultInjector(FaultInjector):
             self._wait_for_deployment_rollout(service)
             print(f"Healthy baseline rollout completed for `{service}`")
 
-            orig_path = f"/tmp/{service}-orig.yaml"
-            with open(orig_path, "w") as f:
-                yaml.safe_dump(base_dep, f)
+            orig_path = state_path(f"{service}-orig.yaml")
+            write_state(orig_path, yaml.safe_dump(base_dep))
 
             dep = copy.deepcopy(base_dep)
             dep["spec"]["strategy"] = {
@@ -1919,7 +1923,7 @@ class VirtualizationFaultInjector(FaultInjector):
 
     def recover_rolling_update_misconfigured(self, microservices: list[str]):
         for service in microservices:
-            original_yaml_path = f"/tmp/{service}-orig.yaml"
+            original_yaml_path = state_path(f"{service}-orig.yaml")
 
             delete_command = f"kubectl delete deployment {service} -n {self.namespace}"
             delete_result = self.kubectl.exec_command(delete_command)
@@ -2178,7 +2182,7 @@ class VirtualizationFaultInjector(FaultInjector):
 
     def recover_persistent_volume_affinity_violation(self, microservices: list[str]):
         for service in microservices:
-            original_yaml_path = f"/tmp/{service}_modified.yaml"
+            original_yaml_path = manifest_backup(service)
 
             delete_command = f"kubectl delete --ignore-not-found=true deployment {service} -n {self.namespace}"
             delete_pv_command = "kubectl delete --ignore-not-found=true pv temp-pv"
@@ -2516,7 +2520,7 @@ class VirtualizationFaultInjector(FaultInjector):
 
     def recover_rbac_misconfiguration(self, microservices: list[str]):
         for service in microservices:
-            original_yaml_path = f"/tmp/{service}-original_modified.yaml"
+            original_yaml_path = manifest_backup(f"{service}-original")
 
             self.kubectl.exec_command(
                 f"kubectl delete deployment {service} -n {self.namespace} --ignore-not-found=true"
@@ -2753,7 +2757,7 @@ class VirtualizationFaultInjector(FaultInjector):
     def recover_service_port_conflict(self, microservices: list[str]):
         for service in microservices:
             delete_cmd = f"kubectl delete deployment {service} -n {self.namespace}"
-            apply_cmd = f"kubectl apply -f /tmp/{service}_modified.yaml -n {self.namespace}"
+            apply_cmd = f"kubectl apply -f {manifest_backup(service)} -n {self.namespace}"
 
             delete_result = self.kubectl.exec_command(delete_cmd)
             print(f"Delete result for {service}: {delete_result}")
@@ -3002,9 +3006,8 @@ class VirtualizationFaultInjector(FaultInjector):
             if not annotations:
                 meta.pop("annotations", None)
 
-            snapshot_path = f"/tmp/{service}_init_dep_hang_original.yaml"
-            with open(snapshot_path, "w") as fh:
-                yaml.safe_dump(original, fh)
+            snapshot_path = state_path(f"{service}_init_dep_hang_original.yaml")
+            write_state(snapshot_path, yaml.safe_dump(original))
             print(f"Saved pre-injection deployment to {snapshot_path}")
 
             # Build the dep-wait init container.  We pin `busybox:1.28` because
@@ -3034,9 +3037,8 @@ class VirtualizationFaultInjector(FaultInjector):
             existing_inits.append(init_container)
             tmpl_spec["initContainers"] = existing_inits
 
-            faulty_path = f"/tmp/{service}_init_dep_hang_faulty.yaml"
-            with open(faulty_path, "w") as fh:
-                yaml.safe_dump(original, fh)
+            faulty_path = state_path(f"{service}_init_dep_hang_faulty.yaml")
+            write_state(faulty_path, yaml.safe_dump(original))
 
             apply_out = self.kubectl.exec_command(f"kubectl apply -f {faulty_path} -n {self.namespace}")
             print(f"Applied init-container hang patch to {service}: {apply_out.strip()}")
@@ -3052,8 +3054,8 @@ class VirtualizationFaultInjector(FaultInjector):
         injected init container has already been removed by the agent — the
         round-trip apply is idempotent."""
         for service in microservices:
-            snapshot_path = f"/tmp/{service}_init_dep_hang_original.yaml"
-            if not Path(snapshot_path).exists():
+            snapshot_path = state_path(f"{service}_init_dep_hang_original.yaml")
+            if not snapshot_path.exists():
                 # Fall back to stripping our marker init container from whatever
                 # is currently deployed.
                 get_cmd = f"kubectl get deployment {service} -n {self.namespace} -o yaml"
@@ -3065,8 +3067,7 @@ class VirtualizationFaultInjector(FaultInjector):
                 ] or None
                 if tmpl_spec["initContainers"] is None:
                     tmpl_spec.pop("initContainers")
-                with open(snapshot_path, "w") as fh:
-                    yaml.safe_dump(current, fh)
+                write_state(snapshot_path, yaml.safe_dump(current))
                 print(f"[recover] no snapshot found, reconstructed from live state at {snapshot_path}")
 
             apply_out = self.kubectl.exec_command(f"kubectl apply -f {snapshot_path} -n {self.namespace}")
@@ -3195,9 +3196,8 @@ class VirtualizationFaultInjector(FaultInjector):
         return yaml.dump(values_yaml)
 
     def _apply_modified_yaml(self, service_name: str, modified_yaml: str):
-        modified_yaml_path = f"/tmp/{service_name}-values.yaml"
-        with open(modified_yaml_path, "w") as f:
-            f.write(modified_yaml)
+        modified_yaml_path = state_path(f"{service_name}-values.yaml")
+        write_state(modified_yaml_path, modified_yaml)
 
         kubectl = KubeCtl()
         kubectl.exec_command(
@@ -3224,9 +3224,8 @@ class VirtualizationFaultInjector(FaultInjector):
         """Helper function to write YAML content to a temporary file."""
         import yaml
 
-        file_path = f"/tmp/{service_name}_modified.yaml"
-        with open(file_path, "w") as file:
-            yaml.dump(yaml_content, file)
+        file_path = manifest_backup(service_name)
+        write_state(file_path, yaml.dump(yaml_content))
         return file_path
 
     def scale_pods_to(self, replicas: int, microservices: list[str]):
