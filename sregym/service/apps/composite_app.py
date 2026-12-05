@@ -22,26 +22,37 @@ class CompositeApp:
         self.namespace = self.namespaces[0] if self.namespaces else None
         self.description = f"Composite application containing {len(self.apps)} apps: {', '.join(self.apps.keys())}"
 
-    def deploy(self):
-        def deploy_app(app):
-            print(f"[CompositeApp] Deploying {app.name}...")
-            app.deploy()
+    def _run_on_all(self, action: str, method_name: str):
+        """Run one method on every app in parallel and raise if any of them failed.
 
+        Every app runs to completion first, so one failure does not leave the
+        others half-done. The first failure (in app order) is raised with its
+        own type, so callers that check the exception type still work; the
+        other failures are attached to it as notes.
+        """
+
+        def run(app):
+            print(f"[CompositeApp] {action} {app.name}...")
+            getattr(app, method_name)()
+
+        apps = list(self.apps.values())
         with ThreadPoolExecutor() as executor:
-            executor.map(deploy_app, self.apps.values())
+            futures = [executor.submit(run, app) for app in apps]
+        failures = [(app, future.exception()) for app, future in zip(apps, futures, strict=True) if future.exception()]
+        if not failures:
+            return
+
+        _, first = failures[0]
+        first.add_note(f"[CompositeApp] {method_name}() failed for {len(failures)} of {len(apps)} apps")
+        for app, error in failures[1:]:
+            first.add_note(f"[CompositeApp] {app.name}: {type(error).__name__}: {error}")
+        raise first
+
+    def deploy(self):
+        self._run_on_all("Deploying", "deploy")
 
     def start_workload(self):
-        def start_workload_app(app):
-            print(f"[CompositeApp] Starting workload for {app.name}...")
-            app.start_workload()
-
-        with ThreadPoolExecutor() as executor:
-            executor.map(start_workload_app, self.apps.values())
+        self._run_on_all("Starting workload for", "start_workload")
 
     def cleanup(self):
-        def cleanup_app(app):
-            print(f"[CompositeApp] Cleaning up {app.name}...")
-            app.cleanup()
-
-        with ThreadPoolExecutor() as executor:
-            executor.map(cleanup_app, self.apps.values())
+        self._run_on_all("Cleaning up", "cleanup")
