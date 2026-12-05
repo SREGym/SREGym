@@ -6,6 +6,7 @@ import ssl
 import threading
 import time
 from datetime import timedelta
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import yaml
@@ -86,6 +87,9 @@ class FakeResponse:
 
 class FakeHTTPSConnection:
     requests: list[tuple[str, str, dict[str, str]]] = []
+    #: Request bodies, in step with ``requests``: a mutation that is refused
+    #: before it is forwarded must leave nothing here.
+    bodies: list[bytes | None] = []
     response = FakeResponse(b"{}")
     responses: dict[str, FakeResponse] = {}
     sock: socket.socket | None = None
@@ -96,6 +100,7 @@ class FakeHTTPSConnection:
     def request(self, method: str, path: str, body=None, headers=None):
         self.path = path
         self.requests.append((method, path, headers or {}))
+        self.bodies.append(body)
 
     def getresponse(self) -> FakeResponse:
         response = self.responses.get(self.path, self.response)
@@ -114,6 +119,7 @@ class FakeHTTPSConnection:
 @pytest.fixture
 def proxy(monkeypatch):
     FakeHTTPSConnection.requests = []
+    FakeHTTPSConnection.bodies = []
     FakeHTTPSConnection.response = FakeResponse(b"{}")
     FakeHTTPSConnection.responses = {}
     FakeHTTPSConnection.sock = None
@@ -926,14 +932,14 @@ def test_filtered_proxy_allows_exec_into_an_ordinary_pod(proxy):
     assert [method for method, _, _ in FakeHTTPSConnection.requests] == ["GET", "GET"]
 
 
-HIDDEN_POD_PATH = "/api/v1/namespaces/astronomy-shop/pods/notification-mailbox-abcde"
+HIDDEN_POD_PATH = "/api/v1/namespaces/astronomy-shop/pods/hidden-provider-abcde"
 VISIBLE_POD_PATH = "/api/v1/namespaces/astronomy-shop/pods/frontend-abcde"
 # Every subresource that reaches inside the running pod rather than reading its API record.
 REACH_IN_REQUESTS = [
     ("GET", "{pod}/exec?command=sh"),
     ("GET", "{pod}/attach?stdin=true"),
     ("POST", "{pod}/portforward?ports=8080"),
-    ("GET", "{pod}/log?container=mailbox"),
+    ("GET", "{pod}/log?container=main"),
     ("GET", "{pod}/log?follow=true"),
     ("PATCH", "{pod}/ephemeralcontainers"),
 ]
@@ -970,7 +976,7 @@ def test_subresources_that_reach_into_a_hidden_pod_are_refused(proxy, restricted
     proxy.restrict_network_access = restricted
     proxy.start()
     FakeHTTPSConnection.responses = {
-        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("notification-mailbox-abcde", {"app": "load-generator"})).encode())
+        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("hidden-provider-abcde", {"app": "load-generator"})).encode())
     }
 
     status, _, body = reach_in(proxy, method, template, HIDDEN_POD_PATH)
@@ -998,13 +1004,13 @@ def test_subresources_that_reach_into_a_visible_pod_are_forwarded(proxy, method,
 
 @pytest.mark.parametrize(("key", "value"), sorted((key, v) for key, values in HIDDEN_LABELS.items() for v in values))
 def test_exec_is_refused_for_every_label_the_policy_hides(proxy, key, value):
-    # The GitLab notification problems hide their mail provider with network-access: restricted,
-    # and keep the oracle's only delivery evidence in that pod's SQLite file.
+    # A problem that hides a provider pod keeps the oracle's only evidence inside
+    # it, so a shell in that pod is a way to write the facts the oracle grades.
     proxy.stop()
     proxy.hidden_labels = HIDDEN_LABELS
     proxy.start()
     FakeHTTPSConnection.responses = {
-        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("notification-mailbox-abcde", {key: value})).encode())
+        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("hidden-provider-abcde", {key: value})).encode())
     }
 
     status, _, body = request(proxy, f"{HIDDEN_POD_PATH}/exec?command=sh")
@@ -1031,7 +1037,7 @@ def test_subresources_that_reach_into_a_pod_in_a_hidden_namespace_are_refused(pr
 
 def test_open_proxy_refuses_the_status_relay_subresource_of_a_hidden_pod(proxy):
     FakeHTTPSConnection.responses = {
-        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("notification-mailbox-abcde", {"app": "load-generator"})).encode())
+        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("hidden-provider-abcde", {"app": "load-generator"})).encode())
     }
 
     status, _, body = request(proxy, f"{HIDDEN_POD_PATH}/proxy/metrics")
@@ -1056,53 +1062,52 @@ def test_hidden_cluster_scoped_objects_are_refused_including_their_subresources(
     assert FakeHTTPSConnection.requests == []
 
 
-# The GitLab notification problems hide their mail provider but leave its
-# Service visible, because the agent must read the provider's audit API.
-# Kubernetes generates that Service's Endpoints and EndpointSlice with no
-# labels of their own, so the visibility policy finds nothing to hide in them
-# even though every entry names the hidden pod.
-MAILBOX_NAMESPACE = "gitlab-ce"
-HIDDEN_MAILBOX_POD = "notification-mailbox-97f9f6776-6tb82"
+# A hidden workload whose Service stays visible on purpose, because the agent
+# must still reach the Service. Kubernetes generates that Service's Endpoints
+# and EndpointSlice with no labels of their own, so the visibility policy finds
+# nothing to hide in them even though every entry names the hidden pod.
+PROVIDER_NAMESPACE = "astronomy-shop"
+HIDDEN_PROVIDER_POD = "hidden-provider-97f9f6776-6tb82"
 VISIBLE_MONITOR_POD = "delivery-monitor-5f4c7d9b-9xq2z"
-ENDPOINTS_PATH = f"/api/v1/namespaces/{MAILBOX_NAMESPACE}/endpoints/notification-mailbox"
-ENDPOINTSLICE_PATH = f"/apis/discovery.k8s.io/v1/namespaces/{MAILBOX_NAMESPACE}/endpointslices/mailbox-x9k2p"
+ENDPOINTS_PATH = f"/api/v1/namespaces/{PROVIDER_NAMESPACE}/endpoints/hidden-provider"
+ENDPOINTSLICE_PATH = f"/apis/discovery.k8s.io/v1/namespaces/{PROVIDER_NAMESPACE}/endpointslices/hidden-provider-x9k2p"
 
 
-def mailbox_pod(name: str, labels: dict[str, str]) -> dict:
+def provider_pod(name: str, labels: dict[str, str]) -> dict:
     return {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": name, "namespace": MAILBOX_NAMESPACE, "uid": f"uid-{name}", "labels": labels},
+        "metadata": {"name": name, "namespace": PROVIDER_NAMESPACE, "uid": f"uid-{name}", "labels": labels},
         "spec": {"containers": [{"name": "main"}]},
     }
 
 
 def pod_path(name: str) -> str:
-    return f"/api/v1/namespaces/{MAILBOX_NAMESPACE}/pods/{name}"
+    return f"/api/v1/namespaces/{PROVIDER_NAMESPACE}/pods/{name}"
 
 
-def serve_mailbox_pods() -> None:
+def serve_provider_pods() -> None:
     """Serve the hidden provider pod and an ordinary pod in the same namespace."""
     FakeHTTPSConnection.responses = {
-        pod_path(HIDDEN_MAILBOX_POD): FakeResponse(
-            json.dumps(mailbox_pod(HIDDEN_MAILBOX_POD, {"network-access": "restricted"})).encode()
+        pod_path(HIDDEN_PROVIDER_POD): FakeResponse(
+            json.dumps(provider_pod(HIDDEN_PROVIDER_POD, {"network-access": "restricted"})).encode()
         ),
         pod_path(VISIBLE_MONITOR_POD): FakeResponse(
-            json.dumps(mailbox_pod(VISIBLE_MONITOR_POD, {"app": "delivery-monitor"})).encode()
+            json.dumps(provider_pod(VISIBLE_MONITOR_POD, {"app": "delivery-monitor"})).encode()
         ),
     }
 
 
 def endpoint_target(name: str) -> dict:
     # Kubernetes writes this reference without an apiVersion.
-    return {"kind": "Pod", "name": name, "namespace": MAILBOX_NAMESPACE, "uid": f"uid-{name}"}
+    return {"kind": "Pod", "name": name, "namespace": PROVIDER_NAMESPACE, "uid": f"uid-{name}"}
 
 
 def endpoints_object(*pod_names: str) -> dict:
     return {
         "apiVersion": "v1",
         "kind": "Endpoints",
-        "metadata": {"name": "notification-mailbox", "namespace": MAILBOX_NAMESPACE},
+        "metadata": {"name": "hidden-provider", "namespace": PROVIDER_NAMESPACE},
         "subsets": [
             {
                 "addresses": [
@@ -1120,9 +1125,9 @@ def endpointslice_object(*pod_names: str) -> dict:
         "apiVersion": "discovery.k8s.io/v1",
         "kind": "EndpointSlice",
         "metadata": {
-            "name": "mailbox-x9k2p",
-            "namespace": MAILBOX_NAMESPACE,
-            "labels": {"kubernetes.io/service-name": "notification-mailbox"},
+            "name": "hidden-provider-x9k2p",
+            "namespace": PROVIDER_NAMESPACE,
+            "labels": {"kubernetes.io/service-name": "hidden-provider"},
         },
         "addressType": "IPv4",
         "endpoints": [
@@ -1164,7 +1169,7 @@ def read_endpoint_object(proxy, resource: str, shape: str, payload: dict) -> dic
         payload = {
             "kind": "Table",
             "columnDefinitions": [{"name": "Name"}, {"name": "Endpoints"}],
-            "rows": [{"cells": ["notification-mailbox", "10.42.0.10:8080"], "object": payload}],
+            "rows": [{"cells": ["hidden-provider", "10.42.0.10:8080"], "object": payload}],
         }
         headers = {"Accept": "application/json;as=Table;v=v1;g=meta.k8s.io,application/json"}
     FakeHTTPSConnection.response = FakeResponse(json.dumps(payload).encode())
@@ -1182,17 +1187,17 @@ def read_endpoint_object(proxy, resource: str, shape: str, payload: dict) -> dic
 @pytest.mark.parametrize("shape", ["direct", "list", "table"])
 def test_endpoint_entries_never_name_a_pod_the_policy_hides(proxy, resource, shape):
     proxy.hidden_labels["network-access"] = {"restricted"}
-    serve_mailbox_pods()
+    serve_provider_pods()
     _, build = ENDPOINT_KINDS[resource]
 
-    result = read_endpoint_object(proxy, resource, shape, build(HIDDEN_MAILBOX_POD, VISIBLE_MONITOR_POD))
+    result = read_endpoint_object(proxy, resource, shape, build(HIDDEN_PROVIDER_POD, VISIBLE_MONITOR_POD))
 
-    assert HIDDEN_MAILBOX_POD not in json.dumps(result)
+    assert HIDDEN_PROVIDER_POD not in json.dumps(result)
     assert [entry["targetRef"] for entry in endpoint_entries(resource, result)] == [
         endpoint_target(VISIBLE_MONITOR_POD)
     ]
     # Only the hidden entry goes; the object itself and its ports stay.
-    assert result["metadata"]["namespace"] == MAILBOX_NAMESPACE
+    assert result["metadata"]["namespace"] == PROVIDER_NAMESPACE
     assert result["ports" if resource == "endpointslices" else "subsets"]
 
 
@@ -1200,7 +1205,7 @@ def test_endpoint_entries_never_name_a_pod_the_policy_hides(proxy, resource, sha
 @pytest.mark.parametrize("shape", ["direct", "list", "table"])
 def test_endpoints_of_an_ordinary_service_are_unchanged(proxy, resource, shape):
     proxy.hidden_labels["network-access"] = {"restricted"}
-    serve_mailbox_pods()
+    serve_provider_pods()
     _, build = ENDPOINT_KINDS[resource]
     payload = build(VISIBLE_MONITOR_POD)
 
@@ -1213,12 +1218,12 @@ def test_endpoints_of_an_ordinary_service_are_unchanged(proxy, resource, shape):
 @pytest.mark.parametrize("resource", sorted(ENDPOINT_KINDS))
 def test_an_endpoint_object_whose_targets_are_all_hidden_looks_empty(proxy, resource):
     proxy.hidden_labels["network-access"] = {"restricted"}
-    serve_mailbox_pods()
+    serve_provider_pods()
     _, build = ENDPOINT_KINDS[resource]
 
-    result = read_endpoint_object(proxy, resource, "direct", build(HIDDEN_MAILBOX_POD))
+    result = read_endpoint_object(proxy, resource, "direct", build(HIDDEN_PROVIDER_POD))
 
-    assert HIDDEN_MAILBOX_POD not in json.dumps(result)
+    assert HIDDEN_PROVIDER_POD not in json.dumps(result)
     assert endpoint_entries(resource, result) == []
     # Kubernetes never reports a subset of ports with no address behind it.
     assert result.get("subsets", []) == []
@@ -1226,29 +1231,29 @@ def test_an_endpoint_object_whose_targets_are_all_hidden_looks_empty(proxy, reso
 
 def test_resolving_endpoint_targets_costs_one_read_per_pod(proxy):
     proxy.hidden_labels["network-access"] = {"restricted"}
-    serve_mailbox_pods()
+    serve_provider_pods()
     items = [
         {key: value for key, value in obj.items() if key not in {"apiVersion", "kind"}}
         for obj in (
-            endpoints_object(HIDDEN_MAILBOX_POD, VISIBLE_MONITOR_POD),
-            endpoints_object(VISIBLE_MONITOR_POD, HIDDEN_MAILBOX_POD),
+            endpoints_object(HIDDEN_PROVIDER_POD, VISIBLE_MONITOR_POD),
+            endpoints_object(VISIBLE_MONITOR_POD, HIDDEN_PROVIDER_POD),
         )
     ]
     FakeHTTPSConnection.response = FakeResponse(json.dumps({"kind": "EndpointsList", "items": items}).encode())
 
-    status, _, body = request(proxy, f"/api/v1/namespaces/{MAILBOX_NAMESPACE}/endpoints")
+    status, _, body = request(proxy, f"/api/v1/namespaces/{PROVIDER_NAMESPACE}/endpoints")
 
-    assert status == 200 and HIDDEN_MAILBOX_POD not in body.decode()
+    assert status == 200 and HIDDEN_PROVIDER_POD not in body.decode()
     # Four entries name two pods, and the request-wide cache reads each one once.
     reads = [path for method, path, _ in FakeHTTPSConnection.requests if method == "GET" and "/pods/" in path]
-    assert sorted(reads) == sorted([pod_path(HIDDEN_MAILBOX_POD), pod_path(VISIBLE_MONITOR_POD)])
+    assert sorted(reads) == sorted([pod_path(HIDDEN_PROVIDER_POD), pod_path(VISIBLE_MONITOR_POD)])
 
 
 def test_watched_endpoints_never_name_a_pod_the_policy_hides(proxy):
     proxy.hidden_labels["network-access"] = {"restricted"}
     upstream_reader, upstream_writer = socket.socketpair()
     finish = threading.Event()
-    event = {"type": "MODIFIED", "object": endpoints_object(HIDDEN_MAILBOX_POD, VISIBLE_MONITOR_POD)}
+    event = {"type": "MODIFIED", "object": endpoints_object(HIDDEN_PROVIDER_POD, VISIBLE_MONITOR_POD)}
     frame = (json.dumps(event) + "\n").encode()
 
     def produce():
@@ -1264,14 +1269,14 @@ def test_watched_endpoints_never_name_a_pod_the_policy_hides(proxy):
     upstream_response = http.client.HTTPResponse(upstream_reader)
     upstream_response.begin()
     FakeHTTPSConnection.response = upstream_response
-    serve_mailbox_pods()
+    serve_provider_pods()
     try:
         with (
             socket.create_connection(("127.0.0.1", proxy.server.server_address[1]), timeout=2) as raw,
             ssl._create_unverified_context().wrap_socket(raw, server_hostname="localhost") as connection,
         ):
             connection.sendall(
-                f"GET /api/v1/namespaces/{MAILBOX_NAMESPACE}/endpoints?watch=true HTTP/1.1\r\n"
+                f"GET /api/v1/namespaces/{PROVIDER_NAMESPACE}/endpoints?watch=true HTTP/1.1\r\n"
                 f"Host: localhost\r\nAuthorization: Bearer {proxy._agent_token}\r\nConnection: close\r\n\r\n".encode()
             )
             response = http.client.HTTPResponse(connection)
@@ -1279,7 +1284,7 @@ def test_watched_endpoints_never_name_a_pod_the_policy_hides(proxy):
             line = response.readline()
             assert response.status == 200
             streamed = json.loads(line)
-            assert HIDDEN_MAILBOX_POD not in line.decode()
+            assert HIDDEN_PROVIDER_POD not in line.decode()
             assert [entry["targetRef"] for entry in endpoint_entries("endpoints", streamed["object"])] == [
                 endpoint_target(VISIBLE_MONITOR_POD)
             ]
@@ -1290,6 +1295,119 @@ def test_watched_endpoints_never_name_a_pod_the_policy_hides(proxy):
         producer.join(3)
         upstream_reader.close()
         upstream_writer.close()
+
+
+# Every verb that changes the object its path names. A mutation that is
+# forwarded has already taken effect by the time a response filter sees it.
+OBJECT_MUTATIONS = [
+    ("DELETE", None, None),
+    (
+        "PATCH",
+        "application/strategic-merge-patch+json",
+        json.dumps({"metadata": {"labels": {"owner": "agent"}}}).encode(),
+    ),
+    ("PUT", "application/json", json.dumps(provider_pod(HIDDEN_PROVIDER_POD, {})).encode()),
+]
+
+
+def mutate(proxy, path: str, method: str, content_type: str | None, body: bytes | None):
+    headers = {"Content-Type": content_type} if content_type else None
+    return request(proxy, path, method=method, headers=headers, body=body)
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize(("method", "content_type", "body"), OBJECT_MUTATIONS)
+def test_mutating_a_hidden_object_never_reaches_upstream(proxy, restricted, method, content_type, body):
+    proxy.stop()
+    proxy.restrict_network_access = restricted
+    proxy.start()
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+
+    status, _, response_body = mutate(proxy, pod_path(HIDDEN_PROVIDER_POD), method, content_type, body)
+
+    assert status == 403
+    assert b"Access to this resource is not allowed" in response_body
+    # Only the proxy's own policy read reaches Kubernetes.
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", pod_path(HIDDEN_PROVIDER_POD))]
+
+
+def test_evicting_a_hidden_pod_never_reaches_upstream(proxy):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+    eviction = json.dumps({"apiVersion": "policy/v1", "kind": "Eviction"}).encode()
+
+    status, _, response_body = mutate(
+        proxy, f"{pod_path(HIDDEN_PROVIDER_POD)}/eviction", "POST", "application/json", eviction
+    )
+
+    assert status == 403
+    assert b"Access to this resource is not allowed" in response_body
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", pod_path(HIDDEN_PROVIDER_POD))]
+
+
+@pytest.mark.parametrize(("method", "content_type", "body"), OBJECT_MUTATIONS)
+def test_mutating_an_object_in_a_hidden_namespace_never_reaches_upstream(proxy, method, content_type, body):
+    status, _, _ = mutate(proxy, "/api/v1/namespaces/chaos-mesh/pods/chaos-daemon-abcde", method, content_type, body)
+
+    assert status == 404
+    assert FakeHTTPSConnection.requests == []
+
+
+@pytest.mark.parametrize("method", ["DELETE", "PATCH", "PUT"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/apis/apiregistration.k8s.io/v1/apiservices/v1alpha1.chaos-mesh.org",
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/chaos-mesh-validation",
+    ],
+)
+def test_mutating_a_hidden_cluster_scoped_object_never_reaches_upstream(proxy, method, path):
+    status, _, _ = mutate(proxy, path, method, "application/json", b"{}" if method != "DELETE" else None)
+
+    assert status == 404
+    assert FakeHTTPSConnection.requests == []
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize(("method", "content_type", "body"), OBJECT_MUTATIONS)
+def test_mutating_an_ordinary_object_still_reaches_upstream(proxy, restricted, method, content_type, body):
+    proxy.stop()
+    proxy.restrict_network_access = restricted
+    proxy.start()
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+
+    status, _, _ = mutate(proxy, pod_path(VISIBLE_MONITOR_POD), method, content_type, body)
+
+    assert status == 200
+    assert (method, pod_path(VISIBLE_MONITOR_POD)) == FakeHTTPSConnection.requests[-1][:2]
+    assert FakeHTTPSConnection.bodies[-1] == body
+
+
+def test_a_collection_delete_cannot_sweep_a_pod_the_policy_hides(proxy):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+
+    status, _, _ = mutate(
+        proxy, f"/api/v1/namespaces/{PROVIDER_NAMESPACE}/pods?labelSelector=tier%3Dbackend", "DELETE", None, None
+    )
+
+    assert status == 200
+    method, forwarded, _ = FakeHTTPSConnection.requests[-1]
+    selector = parse_qs(urlsplit(forwarded).query)["labelSelector"][0]
+    assert method == "DELETE"
+    assert selector.startswith("tier=backend,")
+    assert "network-access notin (restricted)" in selector
+    assert "app notin (load-generator)" in selector
+
+
+def test_a_collection_delete_of_ordinary_pods_still_reaches_upstream(proxy):
+    status, _, _ = mutate(proxy, "/api/v1/namespaces/default/pods?labelSelector=app%3Dprobe", "DELETE", None, None)
+
+    assert status == 200
+    method, forwarded, _ = FakeHTTPSConnection.requests[-1]
+    assert method == "DELETE" and urlsplit(forwarded).path == "/api/v1/namespaces/default/pods"
+    assert "app=probe" in parse_qs(urlsplit(forwarded).query)["labelSelector"][0]
 
 
 def test_ordinary_secret_remains_accessible(proxy):

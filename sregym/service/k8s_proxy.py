@@ -29,7 +29,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
-from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 import urllib3
 import yaml
@@ -396,6 +396,52 @@ def _is_reach_in_subresource_request(path: str) -> bool:
     """Return whether a request reaches into a named object through a subresource."""
     _, name = _resource_request(path)
     return bool(name) and _object_subresource(path) in REACH_IN_SUBRESOURCES
+
+
+MUTATING_METHODS = frozenset({"DELETE", "PATCH", "POST", "PUT"})
+
+
+def _is_object_mutation(path: str, method: str) -> bool:
+    """Return whether a request changes the Kubernetes object its path names.
+
+    A forwarded mutation has already taken effect by the time the response
+    filter inspects what came back, so the response path cannot refuse one.
+    """
+    _, name = _resource_request(path)
+    return method in MUTATING_METHODS and bool(name)
+
+
+def _is_collection_delete(path: str, method: str) -> bool:
+    """Return whether a request deletes every object a selector matches."""
+    resource, name = _resource_request(path)
+    return method == "DELETE" and bool(resource) and name is None
+
+
+def _is_event_object(resource: dict) -> bool:
+    """Kubernetes omits kind from Event items in lists, Tables and watch streams."""
+    return resource.get("kind") == "Event" or "involvedObject" in resource or "regarding" in resource
+
+
+def _visible_collection_path(path: str, hidden_labels: dict[str, set[str]]) -> str:
+    """Narrow a collection request to the objects an agent can already list.
+
+    A collection delete names no object, so refusing one because a hidden
+    member matched would tell the agent that the member exists. Excluding the
+    hidden labels instead leaves a hidden object as untouched, and as
+    unmentioned, as an absent one. ``notin`` also matches an object that
+    carries no such label at all, so nothing visible is excluded.
+    """
+    requirements = [
+        f"{key} notin ({','.join(sorted(values))})" for key, values in sorted(hidden_labels.items()) if values
+    ]
+    if not requirements:
+        return path
+    parsed = urlsplit(path)
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    selectors = [value for key, value in query if key == "labelSelector" and value]
+    remainder = [(key, value) for key, value in query if key != "labelSelector"]
+    remainder.append(("labelSelector", ",".join(selectors + requirements)))
+    return urlunsplit(parsed._replace(query=urlencode(remainder)))
 
 
 # Kubernetes generates these from a Service's selector and gives them no labels
@@ -770,6 +816,35 @@ class KubernetesAPIProxy:
                     self._reference_results[key] = hidden
                 return self._reference_results[key]
 
+            def _request_target(self, path: str) -> dict | None:
+                """Read the object a request names, once per request."""
+                object_path = _object_path(path)
+                if object_path not in self._target_objects:
+                    self._target_objects[object_path] = self._read_object(object_path)
+                return self._target_objects[object_path]
+
+            def _refused_hidden_target(self, path: str) -> bool:
+                """Refuse a request for an object the policy hides, before it is forwarded.
+
+                Returns whether a response has already been sent. A failed
+                policy read also sends one: the proxy must not forward a
+                request whose target it cannot judge.
+                """
+                try:
+                    target = self._request_target(path)
+                except Exception:
+                    logger.exception("Could not read the object a Kubernetes request names")
+                    self.send_error(502, "Bad Gateway: Could not read resource state")
+                    return True
+                if target is None or not self._is_hidden_resource(target):
+                    return False
+                # Give the refusal the response filter already gives this object.
+                if _is_event_object(target):
+                    self.send_error(404, "Not Found")
+                else:
+                    self.send_error(403, "Forbidden: Access to this resource is not allowed")
+                return True
+
             def _is_hidden_endpoint_target(self, entry: dict, namespace: str) -> bool:
                 """Return whether an endpoint entry points at a pod the policy hides."""
                 target = entry.get("targetRef")
@@ -807,7 +882,7 @@ class KubernetesAPIProxy:
                     obj, hidden_namespaces, hidden_labels, is_hidden_reference=self._is_hidden_reference
                 )
                 uid = (obj.get("metadata") or {}).get("uid")
-                if uid and obj.get("kind") != "Event" and "involvedObject" not in obj and "regarding" not in obj:
+                if uid and not _is_event_object(obj):
                     with reference_lock:
                         reference_visibility[uid] = hidden
                         reference_visibility.move_to_end(uid)
@@ -817,12 +892,12 @@ class KubernetesAPIProxy:
 
             def _validate_mutation(self, path, method, body, content_type):
                 resource, name = _resource_request(path)
-                if method not in {"POST", "PUT", "PATCH", "DELETE"}:
+                if method not in MUTATING_METHODS:
                     return None
                 if resource in WORKLOAD_RESOURCES and method != "DELETE" and body:
                     current = None
                     if restrict_network_access and name and method in {"PUT", "PATCH"}:
-                        current = self._read_object(_object_path(path))
+                        current = self._request_target(path)
                     return _inspect_workload_request(
                         path,
                         method,
@@ -837,7 +912,7 @@ class KubernetesAPIProxy:
                     and resource in CALICO_POLICY_RESOURCES
                 ):
                     return None
-                current = self._read_object(_object_path(path)) if name else None
+                current = self._request_target(path) if name else None
                 candidates = [current] if current else []
                 if method != "DELETE":
                     data = _decode_mutation(body or b"{}", content_type)
@@ -871,6 +946,7 @@ class KubernetesAPIProxy:
             def _proxy_request(self, method: str):
                 """Proxy request to upstream API and filter response."""
                 self._reference_results = {}
+                self._target_objects: dict[str, dict | None] = {}
                 path = self.path
 
                 if not is_valid_bearer_token(self.headers.get("Authorization"), agent_token):
@@ -899,15 +975,9 @@ class KubernetesAPIProxy:
                     return
 
                 if _is_reach_in_subresource_request(path):
-                    try:
-                        target = self._read_object(_object_path(path))
-                    except Exception:
-                        logger.exception("Could not read the object behind a Kubernetes subresource request")
-                        self.send_error(502, "Bad Gateway: Could not read resource state")
+                    if self._refused_hidden_target(path):
                         return
-                    if target is not None and self._is_hidden_resource(target):
-                        self.send_error(403, "Forbidden: Access to this resource is not allowed")
-                        return
+                    target = self._request_target(path)
                     if (
                         restrict_network_access
                         and _is_exec_or_attach_request(path)
@@ -971,6 +1041,16 @@ class KubernetesAPIProxy:
                 if workload_inspection == "unsupported":
                     self.send_error(415, "Unsupported Media Type: Workload request body cannot be inspected")
                     return
+
+                # Kubernetes applies a mutation before it answers, so the
+                # response filter's 403 arrives after the hidden object is
+                # already changed or gone. Decide visibility here instead,
+                # reusing the read the checks above may already have done.
+                if _is_object_mutation(path, method) and self._refused_hidden_target(path):
+                    return
+
+                if _is_collection_delete(path, method):
+                    path = _visible_collection_path(path, hidden_labels)
 
                 # Forward request to upstream
                 try:
@@ -1148,7 +1228,7 @@ class KubernetesAPIProxy:
                                 response_body = json.dumps(self._hide_endpoint_targets(data, path)).encode()
                             elif filter_type is None and self._is_hidden_resource(data):
                                 # Block direct access to individual hidden resources
-                                if data.get("kind") == "Event" or "involvedObject" in data or "regarding" in data:
+                                if _is_event_object(data):
                                     self.send_error(404, "Not Found")
                                 else:
                                     self.send_error(403, "Forbidden: Access to this resource is not allowed")
