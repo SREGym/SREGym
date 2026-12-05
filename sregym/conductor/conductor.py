@@ -1099,6 +1099,19 @@ class Conductor:
         with self._submission_lock:
             return self.submission_stage, self._evaluating, self._submission_generation
 
+    @property
+    def awaiting_submission(self) -> bool:
+        """Whether a submission for the open stage would be accepted right now.
+
+        The stage name alone does not say this: the stage keeps its name while
+        the submission that arrived for it is graded, and after the attempt has
+        been closed. A harness deciding whether to re-prompt its agent needs
+        the difference, or it re-prompts an agent whose work is already under
+        its oracle.
+        """
+        with self._submission_lock:
+            return bool(self._accepting_submissions and self.waiting_for_agent and not self._evaluating)
+
     def unregister_pending_submission(self, stage: str, generation: int) -> None:
         """Stop tracking an API request after it is accepted or rejected."""
         with self._submission_lock:

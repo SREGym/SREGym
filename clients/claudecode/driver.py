@@ -15,6 +15,7 @@ import requests
 
 from clients.claudecode.claudecode_agent import ClaudeCodeAgent
 from clients.harness.bedrock import is_bedrock_model
+from clients.harness.followup import follow_up_loop
 from clients.harness.problem_id import resolve_problem_id
 from clients.harness.stages import GRADING_CONTRACT, ROOT_CAUSE_RULE, mitigation_workflow
 from logger import init_logger
@@ -328,9 +329,11 @@ def main():
         sessions_dir=sessions_dir,
     )
 
-    # Run Claude Code
+    # Run Claude Code, and re-prompt it if it ends its turn while the conductor
+    # is still waiting for a submission and the attempt still has budget.
     logger.info("Starting Claude Code execution...")
     return_code = agent.run(instruction)
+    return_code = follow_up_loop(agent.resume, get_api_base_url(), return_code=return_code)
 
     # Get usage metrics
     usage_metrics = agent.get_usage_metrics()

@@ -79,7 +79,7 @@ def test_status_exposes_remaining_budget_without_changing_stage(monkeypatch, dea
     conductor.agent_timeout_seconds = timeout
     monkeypatch.setattr(conductor_api, "_conductor", conductor)
     monkeypatch.setattr(conductor_api.time, "monotonic", lambda: 1000)
-    expected = {"stage": "diagnosis"}
+    expected = {"stage": "diagnosis", "awaiting_submission": True}
     if remaining is not None:
         expected["agent_remaining_seconds"] = remaining
     assert asyncio.run(conductor_api.get_status()) == expected
@@ -110,6 +110,30 @@ def test_conductor_rejects_duplicate_submission_during_evaluation():
     finally:
         gate.set()
         _wait_for_current_evaluation(conductor)
+
+
+def test_a_submission_under_evaluation_is_not_an_open_stage(monkeypatch):
+    # The stage keeps its name while its submission is graded. A harness that
+    # re-prompted its agent on the name alone would let the agent edit the
+    # cluster underneath the oracle that is grading it.
+    gate = threading.Event()
+    conductor = _conductor(diagnosis_evaluation=lambda _solution: gate.wait(2))
+    monkeypatch.setattr(conductor_api, "_conductor", conductor)
+    assert conductor.awaiting_submission is True
+
+    async def run():
+        await conductor.submit("diagnosis", expected_stage="diagnosis")
+        status = await conductor_api.get_status()
+        assert status["stage"] == "diagnosis"
+        assert status["awaiting_submission"] is False
+
+    try:
+        asyncio.run(run())
+    finally:
+        gate.set()
+        _wait_for_current_evaluation(conductor)
+
+    assert conductor.awaiting_submission is True, "the next stage is open again once grading is done"
 
 
 def test_legacy_early_mitigation_waits_and_is_accepted_for_mitigation(monkeypatch):
@@ -296,7 +320,8 @@ def test_closed_incomplete_attempt_does_not_claim_all_stages_were_graded(monkeyp
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             status = await client.get("/status")
             late = await client.post("/submit", json={"stage": "mitigation", "solution": ""})
-            assert status.json() == {"stage": "done"}
+            # A closed attempt owes nothing: a harness must not re-prompt here.
+            assert status.json() == {"stage": "done", "awaiting_submission": False}
             assert late.status_code == 409
             assert "no longer accepts" in late.json()["detail"]
 

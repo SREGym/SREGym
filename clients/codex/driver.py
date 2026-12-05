@@ -29,6 +29,7 @@ from clients.codex.codex_agent import (  # noqa: E402
     filtered_runtime_args,
     use_bedrock_provider,
 )
+from clients.harness.followup import follow_up_loop  # noqa: E402
 from clients.harness.problem_id import resolve_problem_id  # noqa: E402
 from clients.harness.stages import GRADING_CONTRACT, ROOT_CAUSE_RULE, mitigation_workflow  # noqa: E402
 from clients.jev.config import MODEL_ENV as JEV_MODEL_ENV
@@ -349,9 +350,11 @@ def main():
         codex_home=codex_home,
     )
 
-    # Run Codex
+    # Run Codex, and re-prompt it if it ends its turn while the conductor is
+    # still waiting for a submission and the attempt still has budget.
     logger.info("Starting Codex execution...")
     return_code = agent.run(instruction)
+    return_code = follow_up_loop(agent.resume, get_api_base_url(), return_code=return_code)
 
     # Get usage metrics
     usage_metrics = agent.get_usage_metrics()
