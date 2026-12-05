@@ -407,8 +407,14 @@ class Backend:
             try:
                 verdict = self.session.grade()
             except Exception as exc:
+                from sregym.conductor.oracles.base import Oracle
+
                 logger.exception("[HARBOR] Mitigation grading raised")
-                verdict = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+                # Classify it as the conductor does. Without a failure_class the
+                # verifier can only report that it reached no attributable
+                # verdict, which is true but says nothing about whose fault it
+                # was, and the trial is dropped either way.
+                verdict = {**Oracle.fail_from_exception(exc), "error": f"{type(exc).__name__}: {exc}"}
             self._grade = {
                 "problem_id": self.problem_id,
                 "success": verdict.get("success") is True,

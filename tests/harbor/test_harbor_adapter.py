@@ -219,9 +219,7 @@ def _load_score(task_dir, grade_path, reward_path):
 def _score(task_dir, tmp_path, mitigation, **grade_fields):
     """Run the generated scorer over one grade file. Returns (exit code, reward)."""
     grade, reward_file = tmp_path / "grade.json", tmp_path / "reward.json"
-    body = {"success": mitigation.get("success") is True, **grade_fields}
-    if mitigation is not None:
-        body["mitigation"] = mitigation
+    body = {"success": mitigation.get("success") is True, "mitigation": mitigation, **grade_fields}
     grade.write_text(json.dumps(body))
     code = _load_score(task_dir, grade, reward_file).main()
     reward = json.loads(reward_file.read_text()) if reward_file.exists() else None

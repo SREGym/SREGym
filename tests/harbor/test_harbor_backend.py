@@ -120,6 +120,26 @@ def test_grade_runs_the_oracle_once_and_persists_the_verdict(make_backend):
         backend.recover()
 
 
+def test_a_grading_crash_is_classified_rather_than_left_unlabelled(make_backend):
+    """The verifier reads failure_class to decide whether a trial is scorable.
+
+    A verdict without one is unscored, which is right, but it cannot say whose
+    fault the trial was.
+    """
+
+    def boom():
+        raise RuntimeError("the oracle machinery broke")
+
+    backend, session = make_backend()
+    backend.setup()
+    session.grade = boom
+
+    mitigation = backend.grade()["mitigation"]
+    assert mitigation["failure_class"] == "harness_error"
+    assert mitigation["reason"] == "oracle_raised"
+    assert "the oracle machinery broke" in mitigation["error"]
+
+
 def test_recovery_then_grade_succeeds(make_backend):
     backend, _ = make_backend()
     backend.setup()
