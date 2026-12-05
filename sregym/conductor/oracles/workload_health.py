@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 
 from sregym.conductor.oracles.base import Oracle
@@ -9,7 +10,17 @@ from sregym.conductor.oracles.scenario import OutcomeSpec, evaluate_outcome
 
 
 class LoadgenHealthOracle(Oracle):
-    """Compare a complete post-repair traffic window with the healthy baseline."""
+    """Compare a complete post-repair traffic window with the healthy baseline.
+
+    This is the application-health half of every ported 1.2 problem, so what
+    it can and cannot decide is worth stating plainly.
+
+    **Rate bands are graded as evidence, not as point estimates.** See
+    ``oracles/sampling.py``: a check fails only when the window rules out the
+    null that the true rate sits at the band. A driver offering six requests
+    cannot fail on one error, and says in its own detail what it could have
+    caught.
+    """
 
     FAILURE_CLASSES = {
         "service_unhealthy": "ambiguous",
@@ -23,6 +34,13 @@ class LoadgenHealthOracle(Oracle):
     SLACK = 0.02
     MAX_CEILING = 0.15
     BASELINE_TIMEOUT_S = 600.0
+    # Chance this gate fails a healthy window, per graded attempt. Split
+    # across every rate check the window grades rather than spent per check,
+    # so thirteen drivers do not get thirteen chances to be unlucky.
+    FAMILY_ALPHA = 0.01
+    # The band a clean baseline produces, and the one a baseline candidate is
+    # held to. Error rate zero, so the bands collapse to ABS_CEILING.
+    HEALTHY_REFERENCE = {"error_rate": 0.0}
 
     def __init__(self, problem, window_s: float | None = None, soak_s: float | None = None):
         super().__init__(problem)
@@ -56,7 +74,8 @@ class LoadgenHealthOracle(Oracle):
 
     @classmethod
     def _limits(cls, stats: dict) -> dict:
-        ceiling = min(cls.MAX_CEILING, max(cls.ABS_CEILING, cls.BASELINE_FACTOR * stats["error_rate"] + cls.SLACK))
+        error_rate = float(stats.get("error_rate") or 0.0)
+        ceiling = min(cls.MAX_CEILING, max(cls.ABS_CEILING, cls.BASELINE_FACTOR * error_rate + cls.SLACK))
         return {"error_rate_max": ceiling, "goodput_min_ratio": 1.0 - ceiling}
 
     @staticmethod
@@ -66,6 +85,23 @@ class LoadgenHealthOracle(Oracle):
             for kind, value in (stats.get("latency") or {}).items()
             if value.get("n") and value.get("p_ms") is not None
         }
+
+    @staticmethod
+    def _absence_is_evidence(stats: dict, significance: float) -> bool:
+        """Would a healthy window this long be unlikely to offer nothing?
+
+        Baseline and graded windows are both ``window_s`` long, so the
+        baseline's own count is the expected count. A driver offering six
+        requests to the baseline is absent from one window in 400 by chance
+        alone, which is not something to fail an attempt over; one offering
+        two hundred is absent only if something stopped it.
+        """
+        return math.exp(-float(stats.get("offered") or 0)) < significance
+
+    def _significance(self, drivers: int) -> float:
+        """The per-check level that spends ``FAMILY_ALPHA`` over the window."""
+        # Two aggregate rate checks plus one per driver.
+        return self.FAMILY_ALPHA / (drivers + 2)
 
     def _spec(self, summary: dict) -> OutcomeSpec:
         baseline = self.baseline
@@ -77,24 +113,67 @@ class LoadgenHealthOracle(Oracle):
         intermittent = {"session_file_download"} if self.problem.app.app_id == "slack-spine" else set()
         required = set(drivers) - intermittent
         observed = set(summary.get("by_driver") or {})
+        names = required | observed
+        significance = self._significance(len(names))
         thresholds = {
             **self._limits(baseline),
             "p99_ms_by_phase": self._latency_bands(baseline),
-            "by_driver": {name: self._limits(drivers.get(name) or baseline) for name in required | observed},
+            "by_driver": {
+                name: {
+                    **self._limits(drivers.get(name) or baseline),
+                    "require_traffic": name in required
+                    and self._absence_is_evidence(drivers.get(name) or {}, significance),
+                }
+                for name in names
+            },
         }
-        return OutcomeSpec(thresholds, tolerance=0.0)
+        return OutcomeSpec(thresholds, tolerance=0.0, significance=significance)
+
+    def _acceptance_spec(self, candidate: dict) -> OutcomeSpec:
+        """Grade a baseline candidate the way a graded window will be graded.
+
+        The bands a graded window must clear are derived from the baseline, so
+        holding a *candidate* to bands derived from itself is a check that
+        cannot fail: ``_limits`` always admits the error rate it was built
+        from, which is why the retry loop below used to reject only the
+        windows where one request failed on a small driver -- noise -- while
+        accepting windows whose p99 was ten seconds. The candidate is held to
+        the gate's tightest bands instead, which is the bar a graded window
+        clears whenever the accepted baseline is clean.
+        """
+        names = sorted(candidate.get("by_driver") or {})
+        floor = self._limits(self.HEALTHY_REFERENCE)
+        thresholds = {
+            **floor,
+            # Self-referential, and left that way deliberately: it asserts
+            # only that the window carries latency samples at all. Holding a
+            # candidate to an absolute latency band would reject the
+            # warm-up windows this loop exists to let age out, and on the
+            # 1.2 calibration logs it would have rejected 4 baselines in 15.
+            "p99_ms_by_phase": self._latency_bands(candidate),
+            "by_driver": {name: dict(floor) for name in names},
+        }
+        return OutcomeSpec(thresholds, tolerance=0.0, significance=self._significance(len(names)))
 
     def capture_baseline(self) -> None:
         deadline = time.monotonic() + self.BASELINE_TIMEOUT_S
+        windows = 0
         while True:
             state = self._state(minimum=self.window_s)
             until = float(state["latest_sent_s"])
+            windows += 1
             self.baseline = self._completed_window(until - self.window_s, until, state["episode_id"])
-            checks = evaluate_outcome(self.baseline, self._spec(self.baseline))
+            checks = evaluate_outcome(self.baseline, self._acceptance_spec(self.baseline))
             if self.baseline.get("by_driver") and all(check.passed for check in checks):
+                # Each retry slides the window forward by about a minute
+                # rather than drawing a fresh one, so this counts warm-up
+                # aging, not resampling. It is printed because a count above
+                # one is the only visible sign that the accepted baseline was
+                # selected at all, and selection is what makes a baseline and
+                # a graded window stop being comparable.
                 print(
                     f"[LoadgenHealth] baseline: {self.baseline['offered']} requests; "
-                    f"error_rate={self.baseline['error_rate']}"
+                    f"error_rate={self.baseline['error_rate']}; windows={windows}"
                 )
                 by_driver_latency = {
                     name: stats.get("latency") for name, stats in (self.baseline.get("by_driver") or {}).items()

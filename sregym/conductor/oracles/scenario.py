@@ -32,6 +32,7 @@ from typing import Any
 
 from sregym.conductor.oracles.base import Oracle
 from sregym.conductor.oracles.failure import FailureClass
+from sregym.conductor.oracles.sampling import binomial_evidence
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +89,12 @@ class OutcomeSpec:
     # Native incident contracts include a 20% band tolerance. Calibrated
     # callers can use zero when their supplied limits already include slack.
     tolerance: float = 0.20
+    # When set, a rate band is graded as a one-sided test at this level rather
+    # than by comparing point estimates: the window must *prove* the rate
+    # exceeds the band before the check fails (``oracles/sampling.py``). None
+    # keeps the point-estimate comparison, which is what the native incident
+    # contracts were calibrated against.
+    significance: float | None = None
 
     @property
     def latency_percentile(self) -> float:
@@ -116,46 +123,73 @@ def evaluate_outcome(summary: dict[str, Any], spec: OutcomeSpec) -> list[CheckRe
     if "error_rate_max" in thresholds:
         limit = relaxed_ceiling(thresholds["error_rate_max"], maximum=1.0, tolerance=spec.tolerance)
         value = summary.get("error_rate")
-        results.append(
-            CheckResult(
-                "sustained_error_rate",
-                value is not None and value <= limit,
-                reason="service_unhealthy",
-                detail={"value": value, "limit": limit, "failures": summary.get("failures")},
-            )
+        detail = {"value": value, "limit": limit, "failures": summary.get("failures")}
+        passed = _within_rate(
+            point_ok=value is not None and value <= limit,
+            misses=int(summary.get("failures") or 0),
+            trials=offered,
+            tolerated=limit,
+            significance=spec.significance,
+            detail=detail,
         )
+        results.append(CheckResult("sustained_error_rate", passed, reason="service_unhealthy", detail=detail))
     if "goodput_min_ratio" in thresholds:
         limit = relaxed_floor(thresholds["goodput_min_ratio"], tolerance=spec.tolerance)
         value = _scheduled_goodput(summary)
-        results.append(
-            CheckResult(
-                "sustained_correct_goodput",
-                value is not None and value >= limit,
-                reason="service_unhealthy",
-                detail={
-                    "value": value,
-                    "limit": limit,
-                    "good": summary.get("good"),
-                    "dropped": summary.get("dropped", 0),
-                },
-            )
+        scheduled = offered + int(summary.get("dropped") or 0)
+        detail = {"value": value, "limit": limit, "good": summary.get("good"), "dropped": summary.get("dropped", 0)}
+        # Goodput counts a drop and an incorrect answer as the same kind of
+        # miss, so the test's trials are every scheduled arrival and the
+        # tolerated miss rate is the complement of the goodput floor.
+        passed = _within_rate(
+            point_ok=value is not None and value >= limit,
+            misses=scheduled - int(summary.get("good") or 0),
+            trials=scheduled,
+            tolerated=1.0 - limit,
+            significance=spec.significance,
+            detail=detail,
         )
+        results.append(CheckResult("sustained_correct_goodput", passed, reason="service_unhealthy", detail=detail))
 
     by_driver = summary.get("by_driver") or {}
     for driver, limits in sorted((thresholds.get("by_driver") or {}).items()):
         stats = by_driver.get(driver) or {}
-        detail: dict[str, Any] = {"offered": stats.get("offered", 0)}
-        passed = bool(stats.get("offered"))
-        if passed and "goodput_min_ratio" in limits:
+        offered_d = int(stats.get("offered") or 0)
+        detail: dict[str, Any] = {"offered": offered_d}
+        # A driver that sent nothing is evidence only when the caller says the
+        # healthy baseline offered enough of it that absence would be
+        # surprising. Otherwise the window simply did not sample it, and no
+        # evidence is not a failure.
+        passed = bool(offered_d) or not limits.get("require_traffic", True)
+        if not offered_d:
+            detail["evidence"] = {"reason": "no arrivals", "decisive": limits.get("require_traffic", True)}
+        if offered_d and "goodput_min_ratio" in limits:
             floor = relaxed_floor(limits["goodput_min_ratio"], tolerance=spec.tolerance)
             value = _scheduled_goodput(stats)
-            detail["goodput"] = {"value": value, "limit": floor, "dropped": stats.get("dropped", 0)}
-            passed = passed and value is not None and value >= floor
-        if passed and "error_rate_max" in limits:
+            scheduled = offered_d + int(stats.get("dropped") or 0)
+            goodput_detail = {"value": value, "limit": floor, "dropped": stats.get("dropped", 0)}
+            detail["goodput"] = goodput_detail
+            passed = _within_rate(
+                point_ok=value is not None and value >= floor,
+                misses=scheduled - int(stats.get("good") or 0),
+                trials=scheduled,
+                tolerated=1.0 - floor,
+                significance=spec.significance,
+                detail=goodput_detail,
+            )
+        if passed and offered_d and "error_rate_max" in limits:
             ceiling = relaxed_ceiling(limits["error_rate_max"], maximum=1.0, tolerance=spec.tolerance)
             value = stats.get("error_rate")
-            detail["error_rate"] = {"value": value, "limit": ceiling}
-            passed = (value if value is not None else 1.0) <= ceiling
+            error_detail = {"value": value, "limit": ceiling}
+            detail["error_rate"] = error_detail
+            passed = _within_rate(
+                point_ok=(value if value is not None else 1.0) <= ceiling,
+                misses=int(stats.get("failures") or 0),
+                trials=offered_d,
+                tolerated=ceiling,
+                significance=spec.significance,
+                detail=error_detail,
+            )
         results.append(CheckResult(f"driver_{driver}_within_limits", passed, reason="service_unhealthy", detail=detail))
 
     if spec.gate_latency:
@@ -191,6 +225,31 @@ def _scheduled_goodput(stats: dict[str, Any]) -> float | None:
     """Correct responses divided by all recorded arrivals, including drops."""
     scheduled = int(stats.get("offered") or 0) + int(stats.get("dropped") or 0)
     return int(stats.get("good") or 0) / scheduled if scheduled else None
+
+
+def _within_rate(
+    *,
+    point_ok: bool,
+    misses: int,
+    trials: int,
+    tolerated: float,
+    significance: float | None,
+    detail: dict[str, Any],
+) -> bool:
+    """Is the observed miss count within a tolerated miss rate?
+
+    *point_ok* is the point-estimate verdict, which is what the native
+    incident contracts are calibrated against and what this returns unless a
+    *significance* is set. With one, the verdict becomes a one-sided test: the
+    window must rule out the null that the true miss rate is at most
+    *tolerated* before the check fails. The detail keeps the p-value and what
+    this sample could have detected, so a passing check says which it was.
+    """
+    if significance is None:
+        return point_ok
+    evidence = binomial_evidence(misses, trials, tolerated, significance)
+    detail["evidence"] = evidence
+    return not evidence["decisive"]
 
 
 def _latency_check(
