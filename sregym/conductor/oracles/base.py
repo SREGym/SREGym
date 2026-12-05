@@ -165,3 +165,22 @@ class Oracle(ABC):
     def evaluate(self, solution, trace, duration) -> dict:
         """Evaluate a solution."""
         pass
+
+    def evaluate_fault_readiness(self) -> dict:
+        """Confirm the injected fault is live, before the agent is let in.
+
+        Harbor gates the agent on this (``harbor/backend.py``): it must return
+        a verdict in the same shape as ``evaluate()``, failing while the fault
+        is present. Measuring is the only way most oracles can tell, so the
+        default *is* ``evaluate()`` -- which is sound because a mitigation
+        oracle's ``evaluate()`` is already required to be re-runnable: the
+        problem validator polls it until it fails, and Harbor polls it again
+        after the reference recovery until it passes.
+
+        Override this only to reach the same conclusion more cheaply, never to
+        weaken the gate. Anything an oracle must do exactly once, at the end of
+        the attempt, belongs in ``Problem.end_attempt()`` instead: an oracle
+        that stops the problem's background workload here, or in ``evaluate``,
+        hands the agent a cluster the problem does not describe.
+        """
+        return self.evaluate()

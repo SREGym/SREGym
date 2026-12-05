@@ -194,14 +194,22 @@ def test_conductor_session_uses_slo_proof_without_changing_the_grade(monkeypatch
 def test_conductor_session_falls_back_to_full_measurement_for_incomplete_gates(monkeypatch):
     oracle = SLOMitigationOracle.__new__(SLOMitigationOracle)
     oracle.min_rounds = 4
+    oracle.evaluate = lambda: {
+        "success": False,
+        "reason": "slo_incomplete_measurement",
+        "failure_class": "ambiguous",
+    }
     evidence = gates()
     evidence["impact"]["measurement_complete"] = False
+    graded = []
     value = session(
         SimpleNamespace(mitigation_oracle=oracle, gates=evidence),
-        lambda _: {"success": False, "reason": "slo_incomplete_measurement", "failure_class": "ambiguous"},
+        lambda _: graded.append("terminal") or oracle.evaluate(),
     )
     monkeypatch.setattr("sregym.harbor.backend.time.time", lambda: 1000)
     assert value.check_fault()["failure_class"] == "ambiguous"
+    # Measuring again is fine; ending the attempt to do it is not.
+    assert graded == []
 
 
 def test_conductor_session_uses_compound_readiness_but_grades_every_child():

@@ -222,8 +222,14 @@ class ConductorSession:
         return self.conductor._evaluate_mitigation("")
 
     def check_fault(self) -> dict:
-        """Readiness can prove a fault without repeating recovery-only waits."""
-        from sregym.conductor.oracles.compound import CompoundedOracle
+        """Readiness can prove a fault without repeating recovery-only waits.
+
+        Never ``grade()``: that is the terminal path, and it ends the attempt
+        (``Problem.end_attempt()``) before the agent has started it. Every
+        oracle answers ``evaluate_fault_readiness()`` instead -- the compound
+        oracle's own cheap composition, the base class's plain measurement for
+        the rest -- so no oracle is excluded by its exact type.
+        """
         from sregym.conductor.oracles.slo_oracle import SLOMitigationOracle
 
         problem = self.conductor.problem
@@ -237,9 +243,7 @@ class ConductorSession:
                     f"[HARBOR] Injection evidence confirms the fault: {evidence['detail']['readiness_evidence']}"
                 )
                 return evidence
-        if type(oracle) is CompoundedOracle:
-            return oracle.evaluate_fault_readiness()
-        return self.grade()
+        return oracle.evaluate_fault_readiness()
 
     def recover(self) -> None:
         problem = self.conductor.problem
