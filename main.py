@@ -36,7 +36,13 @@ from sregym.phases import read_ledger as read_phase_ledger
 from sregym.phases import results_columns as phase_results_columns
 from sregym.profile import PROFILES, get_profile, set_profile
 from sregym.results.resume import complete_resume_rows
-from sregym.run_artifacts import ArtifactFinalizationError, RunArtifacts, stabilize_run_csv_headers, write_json_artifact
+from sregym.run_artifacts import (
+    STAGING_DIRNAME,
+    ArtifactFinalizationError,
+    RunArtifacts,
+    stabilize_run_csv_headers,
+    write_json_artifact,
+)
 from sregym.service.container_runner import ContainerRunner, ExecInput, get_container_host_bind_address
 from sregym.service.internet_policy import EndpointRule, InternetPolicy
 from sregym.service.judge_runtime import JUDGE_BACKENDS, managed_judge_backend
@@ -636,7 +642,7 @@ def driver_loop(
                 run = RunArtifacts.create(
                     # Opaque artifacts must share the final output filesystem
                     # too: finalization publishes them with an atomic rename.
-                    staging_root=base_dir / ".runtime",
+                    staging_root=base_dir / STAGING_DIRNAME,
                     results_root=base_dir,
                     problem_id=pid,
                     agent=agent_to_run,
