@@ -325,7 +325,10 @@ def test_workload_restart_cannot_replace_the_measurement_window():
     problem.outcome_spec = lambda: OutcomeSpec(THRESHOLDS, soak_s=180, completion_timeout_s=60)
     result = ScenarioMitigationOracle(problem).evaluate()
     assert result["success"] is False
-    assert result["reason"] == "no_traffic_observed"
+    # Not "no traffic": the load generator sent plenty. Its clock went backwards
+    # across a restart, so the window cannot be measured.
+    assert result["reason"] == "workload_window_unusable"
+    assert result["failure_class"] == FailureClass.AMBIGUOUS
     assert workload.windows == []
 
 
@@ -363,4 +366,5 @@ def test_summary_error_returns_a_measurement_failure(monkeypatch):
     result = ScenarioMitigationOracle(problem).evaluate()
     assert result["success"] is False
     assert result["detail"]["failed_checks"] == ["workload_window_intact"]
+    assert result["reason"] == "workload_window_unusable"
     assert "ledger unavailable" in result["detail"]["checks"][-1]["detail"]["error"]

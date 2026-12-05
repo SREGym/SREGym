@@ -313,6 +313,14 @@ class ScenarioMitigationOracle(Oracle):
         "challenge_failed": FailureClass.AMBIGUOUS,
         # The load generator recorded nothing in the soak window.
         "no_traffic_observed": FailureClass.AMBIGUOUS,
+        # The soak ran, but its measurement window could not be established or
+        # read: the ledger read raised, the client's clock went backwards, or
+        # the episode never completed. Kept apart from ``no_traffic_observed``,
+        # which is a *measured* zero. The two send a reader after different
+        # things -- an empty ledger points at the workload or the service, an
+        # unreadable one at the load generator pod the agent may have removed --
+        # and a results table that spells both the same way loses that.
+        "workload_window_unusable": FailureClass.AMBIGUOUS,
     }
 
     # Healthy traffic measured before injection to calibrate the latency bands.
@@ -439,7 +447,9 @@ class ScenarioMitigationOracle(Oracle):
             summary = workload.summary(since, **options)
         except Exception as exc:
             results.append(
-                CheckResult("workload_window_intact", False, reason="no_traffic_observed", detail={"error": str(exc)})
+                CheckResult(
+                    "workload_window_intact", False, reason="workload_window_unusable", detail={"error": str(exc)}
+                )
             )
             return self._verdict(results)
         results.extend(evaluate_outcome(summary, spec))
