@@ -629,6 +629,18 @@ class StaleHostAliasesDNSPoisoningAstronomyShop(Problem):
                 raise RuntimeError("cart request did not drain")
             self._thread = None
 
+    def end_attempt(self):
+        """Drain customer traffic before the final grade, and only then.
+
+        The oracle used to do this as the first statement of its evaluation,
+        which made Harbor's pre-agent readiness check kill the traffic thread
+        for the whole session: ``status`` then never leaves ``running``, so the
+        ticket's documented ``acceptWrites=false`` pause protocol could not
+        complete and no unacknowledged trace ID could ever be recorded.
+        """
+        if self._prepared:
+            self.stop_traffic()
+
     def restart_callers(self):
         # Replace running Pods, including a paused edge's old ReplicaSet Pods.
         # Do not apply pending templates or otherwise finish an agent's repair.

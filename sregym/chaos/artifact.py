@@ -132,14 +132,25 @@ class FaultArtifact:
         return findings
 
     def workspace(self) -> FaultWorkspace:
-        """Copy the current artifact into a private workspace for one attempt."""
+        """Copy the current artifact into a private workspace for one attempt.
+
+        The copy holds ``mitigate.sh``, ``inject.sh`` and the private diagnosis
+        in ``fault.json``, and it lands outside the mode-700 directories that
+        seal the rest of the harness from the agent, which shares this
+        filesystem. Every mode is therefore set absolutely: ``mkdtemp`` opens
+        the workspace at 0700 but ``copytree`` ends with ``copystat(src, dst)``,
+        which stamps the source bundle's 0755 back onto it, and the root is
+        reused across attempts. The directory name is not derived from the
+        bundle, whose name is itself the fault mechanism.
+        """
         root = Path(os.environ.get("SREGYM_FAULT_WORKDIR") or Path(tempfile.gettempdir()) / "sregym-fault-work")
         root.mkdir(parents=True, exist_ok=True)
-        work = Path(tempfile.mkdtemp(prefix=f"{self.path.name}-", dir=root))
+        root.chmod(0o700)
+        work = Path(tempfile.mkdtemp(dir=root))
         try:
             shutil.copytree(self.path, work, dirs_exist_ok=True)
             for path in (work, *work.rglob("*")):
-                path.chmod(path.stat().st_mode | (0o700 if path.is_dir() else 0o600))
+                path.chmod(0o700 if path.is_dir() else 0o600)
         except BaseException:
             shutil.rmtree(work)
             raise

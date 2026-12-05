@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 
-from sregym.conductor.oracles.incident_arena import CheckResult
+from sregym.conductor.oracles.scenario import CheckResult
 from sregym.conductor.problems.apps.slack_spine.components import SlackLeg
 from sregym.service.apps.slack_spine.application import APP_ROLES
 from sregym.service.apps.slack_spine.configuration import POOL_CEILING, flatten
 
 
 class SlackScopeGuard(SlackLeg):
-    """Incident Arena's repair-scope, resource-ceiling and release checks.
+    """The repair-scope, resource-ceiling and release checks.
 
     * every role's live ``/admin/config`` is unchanged except keys a pool leg owns;
     * every application Deployment still runs the release image it started with;

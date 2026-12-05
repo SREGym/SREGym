@@ -8,6 +8,7 @@ import shlex
 import shutil
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +65,8 @@ class ConductorConfig:
     internet_policy: InternetPolicy = field(default_factory=InternetPolicy)
     k8s_proxy_listen_host: str = "127.0.0.1"
     k8s_proxy_listen_port: int = 16443
+    # Hostname written into the agent kubeconfig, e.g. a Compose service name.
+    k8s_proxy_advertise_host: str | None = None
     block_workload_creation: bool = False
     # Which stages this run should attempt. None means every stage the problem
     # supports, which is what an unset --stages leaves in place.
@@ -113,6 +116,7 @@ class Conductor:
             listen_port=self.config.k8s_proxy_listen_port,
             listen_host=self.config.k8s_proxy_listen_host,
             restrict_network_access=self.config.restrict_network_access,
+            advertise_host=self.config.k8s_proxy_advertise_host,
         )
         self._agent_kubeconfig_path: str | None = None
 
@@ -366,6 +370,23 @@ class Conductor:
             problem.diagnosis_oracle.load_diagnosis_checkpoint()
             self.logger.info("Diagnosis checkpoint loaded after fault injection.")
 
+    def _report_oracle_crash(self, stage: str, exc: BaseException, verdict: dict) -> None:
+        """Put a crashed oracle where nobody reading the run can miss it.
+
+        A crash classifies as ``oracle_raised`` -> HARNESS_ERROR, and that is
+        correct: our code broke, so there is no verdict about the agent. It also
+        means the trial is excluded from scoring rather than charged, which is
+        the right policy and exactly the wrong thing to be quiet about -- a
+        dropped trial is invisible in a passes/attempts figure, so an oracle that
+        crashes on a state the agent can reach can run for a whole calibration
+        without anyone noticing. The oracles write their findings to stdout, so
+        this goes next to them rather than only into the logger.
+        """
+        rule = "=" * 72
+        print(f"\n{rule}\nSREGYM BUG: the {stage} oracle raised {type(exc).__name__}: {exc}")
+        print(f"This trial cannot be scored ({verdict.get('reason')}) and is reported as an error, not as a failure.")
+        print(f"{traceback.format_exc().rstrip()}\n{rule}\n")
+
     def _evaluate_diagnosis(self, solution):
         """Evaluation logic for diagnosis stage."""
         problem = self.current_problem
@@ -376,6 +397,7 @@ class Conductor:
         except Exception as e:
             self.logger.exception("Diagnosis oracle raised; recording as failure to avoid a stuck stage.")
             r = {**Oracle.fail_from_exception(e), "error": f"{type(e).__name__}: {e}"}
+            self._report_oracle_crash("diagnosis", e, r)
         r["submission"] = solution
         self.logger.info(
             f"[EVAL] Diagnosis {'Succeed' if r.get('success') else 'Failed'}\n "
@@ -389,11 +411,21 @@ class Conductor:
         # Currently mitigation_oracle.evaluate() does not take the agent solution directly.
         self.logger.info("Start Eval for Mitigation", extra={"sol": solution})
         try:
+            # The attempt is over before it is graded. A problem whose incident
+            # keeps a background thread running stops it here, so the oracle
+            # only measures: Harbor evaluates the same oracle as its pre-agent
+            # readiness gate, where stopping anything hands the agent a cluster
+            # the problem does not describe. Inside the try so a workload that
+            # will not drain is classified exactly as it was when the oracle
+            # stopped it itself. getattr as everywhere else here: tests and
+            # adapters pass stand-in problems that are not Problem subclasses.
+            getattr(problem, "end_attempt", lambda: None)()
             r = problem.mitigation_oracle.evaluate()
         except Exception as e:
             self.logger.exception("Mitigation oracle raised; recording as failure to avoid a stuck stage.")
             # Keep the existing top-level error field for result consumers.
             r = {**Oracle.fail_from_exception(e), "error": f"{type(e).__name__}: {e}"}
+            self._report_oracle_crash("mitigation", e, r)
         self.logger.info(
             f"[EVAL] Mitigation {'Succeed' if r.get('success') else 'Failed'}\n "
             f"TTM: {time.time() - self.execution_start_time}"
@@ -750,7 +782,7 @@ class Conductor:
         self.app = self.problem.app
         self.detection_oracle = DetectionOracle(self.problem)
 
-        self.dependency_check(["kubectl", "helm", "docker"])
+        self.dependency_check(["kubectl", "helm"])
         self.logger.debug("Dependency check passed: kubectl, helm")
 
         self.logger.info(f"[Session Start] Problem ID: {self.problem_id}")
@@ -1067,6 +1099,19 @@ class Conductor:
         with self._submission_lock:
             return self.submission_stage, self._evaluating, self._submission_generation
 
+    @property
+    def awaiting_submission(self) -> bool:
+        """Whether a submission for the open stage would be accepted right now.
+
+        The stage name alone does not say this: the stage keeps its name while
+        the submission that arrived for it is graded, and after the attempt has
+        been closed. A harness deciding whether to re-prompt its agent needs
+        the difference, or it re-prompts an agent whose work is already under
+        its oracle.
+        """
+        with self._submission_lock:
+            return bool(self._accepting_submissions and self.waiting_for_agent and not self._evaluating)
+
     def unregister_pending_submission(self, stage: str, generation: int) -> None:
         """Stop tracking an API request after it is accepted or rejected."""
         with self._submission_lock:
@@ -1122,7 +1167,16 @@ class Conductor:
                 observed_future = future
                 stage_timeout = timeout
                 if timeout is not None and type(oracle_timeout) in (int, float) and math.isfinite(oracle_timeout):
-                    stage_timeout = max(timeout, oracle_timeout)
+                    # The oracle's declared budget is for the oracle; *timeout*
+                    # is the drain the stage needs around it. Granting the
+                    # larger of the two rather than their sum fires at the
+                    # oracle's own deadline with nothing left for the rest of
+                    # the stage, and an evaluation cut short drops the trial
+                    # instead of failing it -- usually a repaired one, since the
+                    # expensive path through an oracle is the one with something
+                    # to measure. Harbor sizes its grading budget the same way
+                    # (adapter.py: max(900, oracle + 300)).
+                    stage_timeout = timeout + max(oracle_timeout, 0.0)
                 deadline = loop.time() + stage_timeout if stage_timeout is not None else None
 
             if future is not None and future.done():

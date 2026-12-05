@@ -47,23 +47,36 @@ class MitigationOracle(Oracle):
         # skipped, letting "scale to 0" and "delete the deployment" pass.
         self.replica_count = {}
         self.resources = {}
+        # Separate from ``resources``, which records names only. A StatefulSet
+        # scaled to zero still exists by name, so presence alone cannot see it.
+        self.stateful_set_replicas = {}
         self.rollout_time = _ROLLOUT_SETTLE_SECONDS
 
     def capture_baseline(self) -> None:
         """Capture pre-injection Deployments and the objects they depend on.
 
-        Records Deployment replica counts and the names of the namespace's
-        Services, PersistentVolumeClaims and StatefulSets. ConfigMaps follow
-        current workload references instead, so safe replacements can pass.
-        Other objects created by inject_fault() are outside the baseline.
-        Faults that must validate those resources need a custom oracle.
+        Records Deployment replica counts, the names of the namespace's
+        Services, PersistentVolumeClaims and StatefulSets, and those
+        StatefulSets' replica counts. ConfigMaps follow current workload
+        references instead, so safe replacements can pass. Other objects
+        created by inject_fault() are outside the baseline. Faults that must
+        validate those resources need a custom oracle.
         """
         deployments = self.problem.kubectl.list_deployments(self.problem.namespace)
         self.replica_count = {dep.metadata.name: dep.spec.replicas for dep in deployments.items}
-        self.resources = {
-            kind: set(items) for kind, items in self._list_resources(self.problem.kubectl, self.problem.namespace)
+        resources = dict(self._list_resources(self.problem.kubectl, self.problem.namespace))
+        self.resources = {kind: set(items) for kind, items in resources.items()}
+        self.stateful_set_replicas = {
+            name: desired
+            for name, item in resources.get("StatefulSet", {}).items()
+            if (desired := self._desired_replicas(item))
         }
         self.rollout_time = _ROLLOUT_SETTLE_SECONDS
+
+    @staticmethod
+    def _desired_replicas(item):
+        """``spec.replicas``, or None where the object does not carry one."""
+        return getattr(getattr(item, "spec", None), "replicas", None)
 
     @staticmethod
     def _list_resources(kubectl, namespace):
@@ -161,6 +174,20 @@ class MitigationOracle(Oracle):
                 if item is None or item.metadata.deletion_timestamp is not None:
                     print(f"❌ Required {kind} '{name}' is missing or Terminating")
                     return self.fail("required_resource_missing", kind=kind, name=name, namespace=namespace)
+
+        # A StatefulSet emptied out is the same demolition as a Deployment
+        # scaled to zero, and the name check above cannot see it: deleting a
+        # stranded database replica's pod by taking its replicas to zero left
+        # the object in place and the pod walk with nothing to object to.
+        for name, baseline in self.stateful_set_replicas.items():
+            item = current.get("StatefulSet", {}).get(name)
+            if item is None:
+                continue
+            if self._desired_replicas(item) == 0:
+                print(f"❌ StatefulSet '{name}' was scaled to 0")
+                return self.fail(
+                    "required_statefulset_scaled_to_zero", stateful_set=name, namespace=namespace, baseline=baseline
+                )
 
         return {"success": True}
 

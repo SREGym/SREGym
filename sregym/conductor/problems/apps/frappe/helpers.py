@@ -6,6 +6,8 @@ import json
 import shlex
 from pathlib import Path
 
+from sregym.state import state_path
+
 APP = "frappe"
 
 
@@ -97,4 +99,4 @@ def apply_manifest(problem, manifest: dict) -> None:
 
 
 def state_file(problem, name: str) -> Path:
-    return Path(f"/tmp/sregym-{problem.namespace}-{name}.json")
+    return state_path(f"sregym-{problem.namespace}-{name}.json")

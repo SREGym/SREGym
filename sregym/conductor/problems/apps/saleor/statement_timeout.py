@@ -1,12 +1,12 @@
-"""Saleor incident ported from Incident Arena (task 006)."""
+"""Saleor checkout statement-timeout scenario."""
 
 from __future__ import annotations
 
 import json
 import re
 
-from sregym.conductor.oracles.incident_arena import CheckResult
-from sregym.conductor.problems.incident_arena import FaultLeg, IncidentArenaProblem
+from sregym.conductor.oracles.scenario import CheckResult
+from sregym.conductor.problems.scenario import FaultLeg, ScenarioProblem
 from sregym.service.apps.saleor.application import Saleor
 
 _TIMEOUT_MS = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|min|h)?\s*$")
@@ -24,7 +24,7 @@ def timeout_ms(value: str | None) -> float | None:
 
 
 def safe_statement_timeout(value: str | None, probe_ms: float = 750.0) -> bool:
-    """Incident Arena accepts 0 (disabled) or anything longer than its 750ms probe."""
+    """The task accepts 0 (disabled) or anything longer than its 750ms probe."""
     ms = timeout_ms(value)
     return ms is not None and (ms == 0 or ms > probe_ms)
 
@@ -202,8 +202,8 @@ class RoleScopedStatementTimeout(FaultLeg):
         )
 
 
-class SaleorCheckoutStatementTimeoutCanary(IncidentArenaProblem):
-    """Incident Arena 006: intermittent checkout timeouts aligned with traffic peaks."""
+class SaleorCheckoutStatementTimeoutCanary(ScenarioProblem):
+    """Adapted from Incident Arena task 006: intermittent checkout timeouts aligned with traffic peaks."""
 
     TASK = "006--saleor-spine--10-T1-statement-timeout-canary-c7dcd6d4"
     PROBLEM_ID = "saleor_checkout_statement_timeout_canary"

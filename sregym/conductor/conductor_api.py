@@ -239,7 +239,10 @@ async def get_status():
         raise HTTPException(status_code=400, detail="No problem has been started")
     stage, _, _ = conductor.submission_state()
     logger.debug(f"API returns Current stage: {stage}")
-    result = {"stage": stage}
+    # The stage name alone does not say whether this agent still owes a
+    # submission: it keeps its name while that submission is graded, and after
+    # the attempt is closed. A harness that re-prompts its agent needs both.
+    result = {"stage": stage, "awaiting_submission": conductor.awaiting_submission}
     deadline = conductor.agent_deadline_monotonic
     remaining = conductor.agent_timeout_seconds
     if deadline is not None:

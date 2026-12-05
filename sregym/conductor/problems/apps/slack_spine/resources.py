@@ -18,6 +18,7 @@ from sregym.conductor.problems.kubelet_eviction_threshold_misconfig import Kubel
 from sregym.generators.fault.inject_remote_os import RemoteOSFaultInjector
 from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector
 from sregym.generators.images import WORKLOAD_IMBALANCE_PROXY_IMAGE
+from sregym.state import state_path, write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -143,10 +144,10 @@ class KubeletEvictionThresholdMisconfigSlack(KubeletEvictionThresholdMisconfig):
 
     def _prepare_injection(self):
         super()._prepare_injection()
-        self._state_path().write_text(self.target_node)
+        write_state(self._state_path(), self.target_node)
 
     def _state_path(self) -> Path:
-        return Path(f"/tmp/sregym-{self.namespace}-eviction-node")
+        return state_path(f"sregym-{self.namespace}-eviction-node")
 
     @mark_fault_injected
     def recover_fault(self):

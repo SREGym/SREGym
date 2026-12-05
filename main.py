@@ -36,7 +36,13 @@ from sregym.phases import read_ledger as read_phase_ledger
 from sregym.phases import results_columns as phase_results_columns
 from sregym.profile import PROFILES, get_profile, set_profile
 from sregym.results.resume import complete_resume_rows
-from sregym.run_artifacts import ArtifactFinalizationError, RunArtifacts, stabilize_run_csv_headers, write_json_artifact
+from sregym.run_artifacts import (
+    STAGING_DIRNAME,
+    ArtifactFinalizationError,
+    RunArtifacts,
+    stabilize_run_csv_headers,
+    write_json_artifact,
+)
 from sregym.service.container_runner import ContainerRunner, ExecInput, get_container_host_bind_address
 from sregym.service.internet_policy import EndpointRule, InternetPolicy
 from sregym.service.judge_runtime import JUDGE_BACKENDS, managed_judge_backend
@@ -50,6 +56,11 @@ logger = logging.getLogger(__name__)
 _driver_results: list[dict] = []
 _driver_base_dir: Path | None = None
 _driver_error: BaseException | None = None
+# Seconds the stage needs around its oracle: finishing the evaluation, advancing
+# the stage and recording the result. The conductor adds it to whatever budget
+# the oracle itself declared (evaluation_timeout_seconds) rather than taking the
+# larger of the two, so an oracle that uses its whole budget is not cut short.
+# Harbor provisions its grading budget the same way (sregym/harbor/adapter.py).
 EVALUATION_DRAIN_TIMEOUT_SECONDS = 300
 # Seconds the agent process gets to exit and flush its logs before it is
 # reaped. Used by both the normal completion path and the timeout path.
@@ -631,7 +642,7 @@ def driver_loop(
                 run = RunArtifacts.create(
                     # Opaque artifacts must share the final output filesystem
                     # too: finalization publishes them with an atomic rename.
-                    staging_root=base_dir / ".runtime",
+                    staging_root=base_dir / STAGING_DIRNAME,
                     results_root=base_dir,
                     problem_id=pid,
                     agent=agent_to_run,

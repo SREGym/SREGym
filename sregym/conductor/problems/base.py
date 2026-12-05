@@ -41,6 +41,25 @@ class Problem(ABC):
 
         return f"[fault_spec] {meta} || {description.strip()}"
 
+    def end_attempt(self) -> None:  # noqa: B027 - optional lifecycle hook
+        """Stop this problem's background workload: the attempt is over.
+
+        The conductor calls this once, immediately before the terminal
+        mitigation grade, and never during a readiness check. A mitigation
+        oracle must not stop the workload itself, however much its measurement
+        wants a quiet cluster: the same ``evaluate()`` runs repeatedly and long
+        before the attempt ends -- as Harbor's pre-agent fault-readiness gate
+        (``harbor/backend.py``), in its post-recovery settle loop, and in the
+        problem validator's poll -- and a joined thread never comes back. The
+        oracles that did this killed the incident's own ongoing activity before
+        the agent was handed the cluster.
+
+        Stopping the workload again from ``recover_fault`` or ``cleanup``, as
+        every problem that owns such a thread already does, stays correct: this
+        hook ends the attempt, it does not tear the problem down, and it must
+        be idempotent.
+        """
+
     @abstractmethod
     def inject_fault(self) -> bool | None:
         pass

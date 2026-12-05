@@ -11,6 +11,7 @@ from sregym.conductor.problems.environment import configure_port, make_app
 from sregym.conductor.problems.mongo_storage_faults import FAULT_POD_NAMESPACE
 from sregym.service.apps.frappe.application import Frappe
 from sregym.service.apps.frappe.operations import site_database
+from sregym.state import write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -94,7 +95,7 @@ class SilentDataCorruptionFrappe(Problem):
             print(f"⚠️ bench backup failed: {exc}")
         node, path = self._volume_location()
         snapshot = f"{self.SNAPSHOT_ROOT}/{self.namespace}-{self.STS}"
-        state_file(self, "silent-corruption").write_text(json.dumps({"node": node, "path": path}))
+        write_state(state_file(self, "silent-corruption"), json.dumps({"node": node, "path": path}))
         self._scale(0)
         script = f"""set -e
 cd "/host{path}"

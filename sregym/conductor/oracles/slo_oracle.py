@@ -96,7 +96,14 @@ class SLOMitigationOracle(Oracle):
             return self.fail("protected_component_modified", **detail)
         if verdict.rounds < self.min_rounds:
             return self.fail("slo_no_rounds", **detail)
-        if not verdict.measurement_complete:
+        # An incomplete window that is decisively violated through to its last round is
+        # still evidence of the violation: see ``violation_outlives_the_gaps``. Harbor's
+        # readiness gate already read such a window that way (``slo_measurement_evidence``
+        # in sregym/harbor/backend.py); grading threw the same evidence away and reported
+        # "cannot tell", which is unscored, so the problem could not fail an agent that
+        # repaired nothing. Readiness keeps its own, looser rule: "is the fault there" and
+        # "is the model to blame" are different questions.
+        if not verdict.measurement_complete and not verdict.violation_outlives_the_gaps:
             print(f"[❌] SLO measurement incomplete: {verdict.coverage}")
             return self.fail("slo_incomplete_measurement", **detail)
         if not verdict.healthy:

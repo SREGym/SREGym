@@ -121,6 +121,8 @@ SREGym can be run on an emulated cluster using [kind](https://kind.sigs.k8s.io/)
 
 For an experimental Docker-in-Docker environment with a private cluster per run,
 including parallel problem execution, see the [DinD guide](./docker/dind/README.md).
+To run SREGym problems as [Harbor](https://harborframework.com) tasks on top of it,
+see [Running SREGym on Harbor](./docs/harbor.md).
 
 **Note:** If you run into pod crashes or "too many open files" errors, see the [kind README](./kind/README.md) for required host kernel settings and troubleshooting.
 
@@ -174,9 +176,9 @@ Or start with SREGym-Lite:
 uv run main.py --suite sregym-lite --agent stratus --model gpt-5
 ```
 
-Or run the SREGym-Lite faults on Frappe, Saleor and Slack Spine (see [the ported suite](./docs/SREGym-Lite-IA.md)):
+Or run the SREGym-Lite faults on Frappe, Saleor and Slack Spine (see [the ported suite](./docs/SREGym-Lite-Ported.md)):
 ```bash
-uv run main.py --suite sregym-lite-ia --agent stratus --model gpt-5
+uv run main.py --suite sregym-lite-ported --agent stratus --model gpt-5
 ```
 
 Use `--judge-model` to override the judge model separately (defaults to `--model`):
@@ -445,5 +447,10 @@ We are grateful to the generous support from
 * Anthropic ([AI for Science Program](https://www.anthropic.com/news/ai-for-science-program))
 * [Cohere Labs Catalyst Grant](https://cohere.com/research/grants)
 
+The Frappe, Saleor and Slack Spine applications and five of their problems are
+adapted from [Incident Arena](https://github.com/abundant-ai/incident-arena)
+(Apache-2.0), with SREGym fixes; see [the scenario guide](docs/scenario-problems.md).
+
 ## License
-Licensed under the [MIT](LICENSE.txt) license.
+Licensed under the [MIT](LICENSE.txt) license. Third-party components keep their
+own licenses (see the `LICENSE-*` and `NOTICE` files next to them).
