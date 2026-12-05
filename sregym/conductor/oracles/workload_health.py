@@ -15,6 +15,24 @@ class LoadgenHealthOracle(Oracle):
     This is the application-health half of every ported 1.2 problem, so what
     it can and cannot decide is worth stating plainly.
 
+    **It grades correctness, and only coarsely grades speed.** Error rate and
+    goodput are what it measures well. The latency band is derived from the
+    healthy baseline but is bounded below by an absolute band, because the
+    baseline is captured while the application is still warming: across 44
+    paired windows in the 1.2 calibration logs the accepted healthy baseline
+    p99 ranged from 36 ms to 10.5 s, while the graded windows clustered at
+    32-152 ms. A band read straight off such a baseline would be meaningless
+    in both directions.
+
+    **A latency-shaped fault can still pass it.** On
+    ``workload_imbalance_slack_spine`` the graded window's p99 was *lower*
+    than the healthy baseline's in all three attempts where the injected
+    9-18x CPU skew was still present (33.0 ms against a 39.8 ms baseline at
+    an 18.6x skew). The skew does not reach client latency at this load, so
+    no band, however tight, would catch it. That problem needs its own
+    oracle to grade the skew; this gate is not a substitute, and tightening
+    the band further would only fail healthy clusters.
+
     **Rate bands are graded as evidence, not as point estimates.** See
     ``oracles/sampling.py``: a check fails only when the window rules out the
     null that the true rate sits at the band. A driver offering six requests
@@ -38,6 +56,11 @@ class LoadgenHealthOracle(Oracle):
     # across every rate check the window grades rather than spent per check,
     # so thirteen drivers do not get thirteen chances to be unlucky.
     FAMILY_ALPHA = 0.01
+    # Headroom over the healthy p99 before a window counts as slow. Measured
+    # on the 44 paired (baseline, graded) windows in the 1.2 calibration logs:
+    # the largest healthy window-to-window p99 ratio was 2.48, so 4.0 clears
+    # the observed maximum by 60%, and none of the 44 would fail this band.
+    LATENCY_HEADROOM = 4.0
     # The band a clean baseline produces, and the one a baseline candidate is
     # held to. Error rate zero, so the bands collapse to ABS_CEILING.
     HEALTHY_REFERENCE = {"error_rate": 0.0}
@@ -78,10 +101,19 @@ class LoadgenHealthOracle(Oracle):
         ceiling = min(cls.MAX_CEILING, max(cls.ABS_CEILING, cls.BASELINE_FACTOR * error_rate + cls.SLACK))
         return {"error_rate_max": ceiling, "goodput_min_ratio": 1.0 - ceiling}
 
-    @staticmethod
-    def _latency_bands(stats: dict) -> dict:
+    @classmethod
+    def _latency_bands(cls, stats: dict) -> dict:
+        """Per-phase p99 ceilings for a window, from the healthy baseline.
+
+        ``max(1000 ms, 2 x healthy)`` on its own is inert for a fast
+        application: against a 40 ms baseline the band is the 1000 ms floor,
+        so p99 would have to grow 25x to fail. Capping the band at
+        ``LATENCY_HEADROOM x healthy`` makes it track the application that
+        was measured. The cap can only lower a band, never raise one, so the
+        gate is never weaker here than it was.
+        """
         return {
-            kind: max(1000.0, 2.0 * value["p_ms"])
+            kind: min(max(1000.0, 2.0 * value["p_ms"]), cls.LATENCY_HEADROOM * value["p_ms"])
             for kind, value in (stats.get("latency") or {}).items()
             if value.get("n") and value.get("p_ms") is not None
         }

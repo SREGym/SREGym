@@ -251,6 +251,35 @@ def test_every_driver_losing_one_request_still_fails(slack):
     assert oracle.evaluate()["success"] is False
 
 
+def test_a_slow_window_fails_a_band_the_old_floor_let_through(slack, monkeypatch):
+    """A 500 ms p99 against a 41 ms healthy baseline is a regression."""
+    oracle, workload = slack
+    workload.summary.return_value = window(latency_ms=500.0)
+    assert oracle.evaluate()["success"] is False
+
+    # The control: the pre-fix band floored every phase at 1000 ms, so the
+    # identical window passed. Removing the cap restores that behaviour.
+    workload.status.side_effect = [{"episode_id": "one", "latest_sent_s": p} for p in [200, 230, 350, 410]]
+    monkeypatch.setattr(common.LoadgenHealthOracle, "LATENCY_HEADROOM", float("inf"))
+    assert oracle.evaluate()["success"] is True
+
+
+def test_a_noisy_but_fast_window_passes(slack):
+    """The worst healthy window-to-window p99 ratio measured in 1.2: 41 ms to 101.5 ms."""
+    oracle, workload = slack
+    workload.summary.return_value = window(latency_ms=101.5)
+    assert oracle.evaluate()["success"] is True
+
+
+def test_the_latency_band_tracks_the_baseline_and_never_loosens():
+    """Derived from the healthy p99, and never above the band it replaced."""
+    for healthy in (41.0, 86.0, 250.0, 500.0, 4134.0):
+        stats = {"latency": {"peak": {"n": 1986, "p_ms": healthy}}}
+        band = common.LoadgenHealthOracle._latency_bands(stats)["peak"]
+        assert band <= max(1000.0, 2.0 * healthy)
+        assert band <= 4.0 * healthy
+
+
 def test_a_baseline_candidate_is_held_to_the_gates_own_bands(slack):
     """A sick window must not be accepted as the healthy reference.
 
