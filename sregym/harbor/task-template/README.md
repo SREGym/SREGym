@@ -5,11 +5,13 @@ An incident in the **{{app_name}}** application, from
 The agent gets `kubectl` access to a running Kubernetes cluster where a fault
 has been injected. It must find the root cause and mitigate it.
 
-The reward is 1.0 when the problem's mitigation oracle finds the application
-healthy again after the agent stops, and 0.0 when it finds a failure it can
-attribute to the agent. When the oracle cannot tell, or the cluster or SREGym
-itself broke, the trial is unscored: no reward is written and Harbor records an
-error instead.
+The reward is 1.0 when the problem's mitigation oracle finds the application in
+the state it requires after the agent stops, and 0.0 when it finds a failure it
+can attribute to the agent. For some problems the required state is a healthy
+application; for others the application stays healthy throughout and the oracle
+grades what the incident left undone. When the oracle cannot tell, or the
+cluster or SREGym itself broke, the trial is unscored: no reward is written and
+Harbor records an error instead.
 
 ## Runtime
 

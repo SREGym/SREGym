@@ -30,7 +30,7 @@ from clients.codex.codex_agent import (  # noqa: E402
     use_bedrock_provider,
 )
 from clients.harness.problem_id import resolve_problem_id  # noqa: E402
-from clients.harness.stages import mitigation_workflow  # noqa: E402
+from clients.harness.stages import GRADING_CONTRACT, ROOT_CAUSE_RULE, mitigation_workflow  # noqa: E402
 from clients.jev.config import MODEL_ENV as JEV_MODEL_ENV
 from clients.jev.config import get_instructions as jev_instructions  # noqa: E402
 
@@ -205,8 +205,8 @@ TASK 2: MITIGATION
 - Implement a fix to resolve the problem autonomously (do not ask for confirmation)
 - After applying the fix, YOU MUST submit with an empty string to trigger validation
 - The submission is REQUIRED - do not exit without submitting
-- Your mitigation is evaluated on whether the application is healthy after your changes
-- Your fix is also evaluated on whether it addresses the root cause, not just the symptoms
+- {ROOT_CAUSE_RULE}
+- After you submit, your mitigation is graded. {GRADING_CONTRACT}
 
 {submission_instruction}
 """.rstrip("\n")

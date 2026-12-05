@@ -16,7 +16,7 @@ import requests
 from clients.claudecode.claudecode_agent import ClaudeCodeAgent
 from clients.harness.bedrock import is_bedrock_model
 from clients.harness.problem_id import resolve_problem_id
-from clients.harness.stages import mitigation_workflow
+from clients.harness.stages import GRADING_CONTRACT, ROOT_CAUSE_RULE, mitigation_workflow
 from logger import init_logger
 
 # Add SREGym root to path
@@ -173,8 +173,8 @@ TASK 2: MITIGATION
 - Identify the root cause of the issue
 - Implement a fix to resolve the problem
 - When the fix is applied, submit to trigger validation
-- Your mitigation is evaluated on whether the application is healthy after your changes
-- Your fix is also evaluated on whether it addresses the root cause, not just the symptoms
+- {ROOT_CAUSE_RULE}
+- After you submit, your mitigation is graded. {GRADING_CONTRACT}
 
 HOW TO SUBMIT:
 
