@@ -157,7 +157,6 @@ class ScaledApplication:
         self.scale_tier = tier
         self.storage_class = storage_class
         self.helm_deploy = False
-        self.mount_failure_scripts = False
 
     def get_app_json(self):
         metadata = super().get_app_json()
@@ -395,7 +394,7 @@ class ScaledHotelReservationApplication(ScaledApplication, HotelReservation):
 
     def __init__(self, tier: str = "replicated", storage_class: str = "openebs-hostpath"):
         tier_config(tier)
-        super().__init__(mount_failure_scripts=False)
+        super().__init__()
         self.configure_scale(tier, storage_class)
 
     def is_application_service(self, name):
