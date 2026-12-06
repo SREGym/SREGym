@@ -93,3 +93,22 @@ def test_observability_collectors_use_the_shared_hidden_namespaces():
     assert re.search(expression, 'key="khaos/pg-lock-holder"')
     assert not re.search(expression, 'key="astronomy-shop/checkout"')
     assert not re.search(expression, 'key="team-khaos/frontend"')
+
+
+def test_verbatim_scrape_config_carries_no_comment_about_the_harness():
+    """``extraScrapeConfigs`` is injected as raw text, so its comments reach the agent.
+
+    The chart renders ``serverFiles`` through ``toYaml``, which drops comments,
+    but ``extraScrapeConfigs`` goes through ``tpl ... | indent`` verbatim. Every
+    comment in it lands in the ``prometheus-server`` ConfigMap, which the agent
+    can read with ``kubectl get cm -n observe``.
+    """
+    from sregym.chaos.artifact import SUSPICIOUS
+
+    root = Path(__file__).resolve().parents[2]
+    values = yaml.safe_load((root / "sregym/observer/prometheus/prometheus/values.yaml").read_text())
+    comments = [line.strip() for line in values["extraScrapeConfigs"].splitlines() if line.strip().startswith("#")]
+
+    assert comments, "the scrape config has no comments, so this test proves nothing"
+    assert not [line for line in comments if SUSPICIOUS.search(line)]
+    assert not [line for line in comments if "not a real service" in line]

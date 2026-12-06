@@ -35,14 +35,14 @@ def _submit_sync(ans: str, stage: str | None) -> dict[str, str]:
 
 @mcp.tool(name="submit")
 async def submit(ans: str, stage: str | None = None) -> dict[str, str]:
-    """Submit task result to benchmark
+    """Submit the result for this task.
 
     Args:
-        ans (str): task result that the agent submits
-        stage (str | None): the stage the answer is for, when the agent names one
+        ans (str): the result to submit
+        stage (str | None): the stage the answer is for, when one is named
 
     Returns:
-        dict[str]: http response code and response text of benchmark submission server
+        dict[str]: HTTP status and response body from the submission endpoint
     """
     # requests.post blocks for up to its 310s timeout while the conductor
     # grades the answer. FastMCP calls a sync tool function inline on the

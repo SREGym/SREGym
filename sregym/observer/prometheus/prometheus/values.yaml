@@ -1288,7 +1288,6 @@ extraScrapeConfigs: |
         regex: 'unknown_service:(.+)_process'
         target_label: service_name
         replacement: '$1'
-      # Drop wlgen metrics — not a real service
       - source_labels: [service_name]
         regex: 'unknown_service:wlgen_proc'
         action: drop
@@ -1318,8 +1317,7 @@ extraScrapeConfigs: |
           - basic-tidb.tidb-cluster.svc.cluster.local:10080
           - basic-pd.tidb-cluster.svc.cluster.local:2379
   # ---- Frappe, Saleor and Slack Spine ----
-  # The charts' own Prometheus is not deployed under SREGym; these jobs scrape the
-  # same targets it did. Targets of a namespace that is not deployed are simply down.
+  # Targets of a namespace that is not deployed are simply down.
   - job_name: 'incident-arena-slack-spine-app'
     scrape_interval: 15s
     static_configs:
