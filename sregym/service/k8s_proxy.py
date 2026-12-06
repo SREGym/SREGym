@@ -785,7 +785,7 @@ class KubernetesAPIProxy:
                     return
 
                 if restrict_network_access and _is_cluster_egress_control_mutation(path, method):
-                    self.send_error(403, "Forbidden: cluster outbound policy changes are disabled in filtered mode")
+                    self.send_error(403, "Forbidden: cluster outbound policy changes are disabled")
                     return
 
                 if _is_node_proxy_request(path):
@@ -1106,9 +1106,13 @@ class KubernetesAPIProxy:
         self.server = _TLSThreadingHTTPServer((self.listen_host, self.listen_port), FilteringProxyHandler, tls_context)
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
-        logger.info(f"Kubernetes API filtering proxy started on {self.listen_host}:{self.listen_port}")
-        logger.info(f"Hidden namespaces: {self.hidden_namespaces}")
-        logger.info(f"Hidden labels: {self.hidden_labels}")
+        # The agent reads this process's log stream: the MCP server runs in the
+        # visible ``sregym`` namespace and its ServiceAccount grants pods/log.
+        # Announcing the proxy's filter configuration there told the agent it
+        # was inside a benchmark, so the lifecycle names only an ordinary API
+        # proxy and never what it hides. Callers that want the configuration
+        # already hold ``hidden_namespaces`` and ``hidden_labels``.
+        logger.info(f"Kubernetes API proxy started on {self.listen_host}:{self.listen_port}")
 
     def stop(self):
         """Stop the proxy server."""
@@ -1116,7 +1120,7 @@ class KubernetesAPIProxy:
             self.server.shutdown()
             self.server = None
             self.server_thread = None
-            logger.info("Kubernetes API filtering proxy stopped")
+            logger.info("Kubernetes API proxy stopped")
 
         # Cleanup temp files
         for temp_file in self._temp_files:
