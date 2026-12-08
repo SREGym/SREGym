@@ -1,8 +1,10 @@
 """Shared rules for the Kubernetes and observability data shown to agents."""
 
+import base64
+import binascii
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 HIDDEN_NAMESPACES: set[str] = {"chaos-mesh", "khaos"}
 HIDDEN_OBJECT_PATTERN = rf"(^|[^a-z0-9-])({'|'.join(sorted(HIDDEN_NAMESPACES))})/"
@@ -45,6 +47,34 @@ def is_helm_release_secret(resource: dict) -> bool:
     return resource.get("type") == HELM_RELEASE_SECRET_TYPE or name.startswith(HELM_RELEASE_SECRET_NAME_PREFIX)
 
 
+def _data_values(resource: dict) -> Iterator[str]:
+    """Yield each value of a ConfigMap or Secret data map, base64 decoded where it is."""
+    for field in ("data", "stringData"):
+        data = resource.get(field)
+        if not isinstance(data, dict):
+            continue
+        for value in data.values():
+            if not isinstance(value, str):
+                continue
+            yield value
+            try:
+                yield base64.b64decode(value, validate=True).decode("utf-8", "ignore")
+            except (binascii.Error, ValueError):
+                continue
+
+
+def is_collector_configuration(resource: dict) -> bool:
+    """Identify config objects that would show the agent the harness's own filter rules.
+
+    Prometheus and promtail keep their scrape and relabel rules in a ConfigMap
+    or Secret in ``observe``, which the agent can read. Those rules name the
+    namespaces hidden from it and the action taken on them, which says far more
+    than the metrics and log lines they drop. Matching on content rather than on
+    a list of object names keeps a collector added later from reopening this.
+    """
+    return any(mentions_chaos_mesh(text) or names_hidden_object(text) for text in _data_values(resource))
+
+
 def is_chaos_event(resource: dict, hidden_namespaces: set[str]) -> bool:
     # Kubernetes omits kind from items in an EventList, including watch events.
     if resource.get("kind") != "Event" and "involvedObject" not in resource and "regarding" not in resource:
@@ -80,6 +110,7 @@ def is_hidden_resource(
         metadata.get("namespace") in hidden_namespaces
         or has_hidden_label
         or is_helm_release_secret(resource)
+        or is_collector_configuration(resource)
         or is_chaos_event(resource, hidden_namespaces)
         or is_hidden_workload_event(resource, is_hidden_reference)
         or (not metadata.get("namespace") and mentions_chaos_mesh(str(metadata.get("name", ""))))

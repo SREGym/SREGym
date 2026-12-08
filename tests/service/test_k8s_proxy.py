@@ -1,3 +1,4 @@
+import base64
 import copy
 import http.client
 import json
@@ -1351,3 +1352,70 @@ def test_an_egress_denial_reads_like_ordinary_cluster_policy(proxy):
     assert "cluster outbound policy changes are disabled" in text
     for secret in ("filtered", "filtering", "chaos", "benchmark", "inject", "fault"):
         assert secret not in text.lower(), f"denial body discloses {secret!r}: {text}"
+
+
+COLLECTOR_CONFIGMAP = {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {"name": "prometheus-server", "namespace": "observe"},
+    "data": {
+        "prometheus.yml": (
+            "scrape_configs:\n"
+            "- job_name: kube-state-metrics\n"
+            "  metric_relabel_configs:\n"
+            "  - source_labels: [namespace]\n"
+            "    regex: chaos-mesh|khaos\n"
+            "    action: drop\n"
+        )
+    },
+}
+APPLICATION_CONFIGMAP = {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {"name": "grafana-datasources", "namespace": "observe"},
+    "data": {"datasources.yaml": "datasources:\n- name: Prometheus\n  url: http://prometheus-server\n"},
+}
+
+
+def test_collector_configuration_looks_absent_rather_than_forbidden(proxy):
+    """Reading the collector's own rules would name what is hidden and that it is.
+
+    A 403 would answer the same question: the agent learns the object is there
+    and that it is being kept from it. The list below omits it, so the direct
+    read says the same thing.
+    """
+    FakeHTTPSConnection.response = FakeResponse(json.dumps(COLLECTOR_CONFIGMAP).encode())
+
+    status, _, body = request(proxy, "/api/v1/namespaces/observe/configmaps/prometheus-server")
+
+    assert status == 404
+    assert b"chaos-mesh" not in body
+    assert b"khaos" not in body
+
+
+def test_configmap_lists_drop_collector_rules_and_keep_ordinary_configuration():
+    data = filter_resource_list(
+        {"items": [copy.deepcopy(COLLECTOR_CONFIGMAP), copy.deepcopy(APPLICATION_CONFIGMAP)]},
+        {"chaos-mesh", "khaos"},
+        {},
+    )
+
+    assert [item["metadata"]["name"] for item in data["items"]] == ["grafana-datasources"]
+
+
+def test_collector_rules_stay_hidden_when_the_collector_stores_them_in_a_secret():
+    promtail = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "promtail", "namespace": "observe"},
+        "type": "Opaque",
+        "data": {
+            "promtail.yaml": base64.b64encode(
+                b"snippets:\n  extraRelabelConfigs:\n  - action: drop\n    regex: chaos-mesh|khaos\n"
+            ).decode()
+        },
+    }
+
+    data = filter_resource_list({"items": [promtail, copy.deepcopy(ORDINARY_SECRET)]}, {"chaos-mesh", "khaos"}, {})
+
+    assert [item["metadata"]["name"] for item in data["items"]] == ["checkout-credentials"]

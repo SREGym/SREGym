@@ -49,6 +49,7 @@ from sregym.service.agent_visibility_policy import (
     filter_namespace_list,
     filter_openapi_document,
     filter_resource_list,
+    is_collector_configuration,
     is_hidden_api_group,
     is_hidden_cluster_resource,
     is_hidden_resource,
@@ -1038,8 +1039,16 @@ class KubernetesAPIProxy:
                                     return
                                 response_body = json.dumps(data).encode()
                             elif filter_type is None and self._is_hidden_resource(data):
-                                # Block direct access to individual hidden resources
-                                if data.get("kind") == "Event" or "involvedObject" in data or "regarding" in data:
+                                # Block direct access to individual hidden resources.
+                                # An object merely missing from list responses answers
+                                # as missing here too: a 403 on a guessed name would
+                                # confirm it exists and that something withholds it.
+                                if (
+                                    data.get("kind") == "Event"
+                                    or "involvedObject" in data
+                                    or "regarding" in data
+                                    or is_collector_configuration(data)
+                                ):
                                     self.send_error(404, "Not Found")
                                 else:
                                     self.send_error(403, "Forbidden: Access to this resource is not allowed")
