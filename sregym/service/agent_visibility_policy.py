@@ -7,6 +7,10 @@ import re
 from collections.abc import Callable, Iterator
 
 HIDDEN_NAMESPACES: set[str] = {"chaos-mesh", "khaos"}
+# Where harness-owned workloads run. Anything the agent must not meet belongs
+# here rather than beside the application, because the rules below hide the
+# whole namespace and nothing else has to remember the object.
+HIDDEN_WORKLOAD_NAMESPACE = "khaos"
 HIDDEN_OBJECT_PATTERN = rf"(^|[^a-z0-9-])({'|'.join(sorted(HIDDEN_NAMESPACES))})/"
 HIDDEN_LABELS: dict[str, set[str]] = {
     "app": {"load-generator", "locust-fetcher"},
