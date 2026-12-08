@@ -17,7 +17,6 @@ from sregym.generators.fault.source_overlay import (
     remove_source_file_overlay,
 )
 from sregym.generators.images import HOTEL_GEO_MISCONFIG_IMAGE
-from sregym.service.agent_visibility_policy import HIDDEN_WORKLOAD_NAMESPACE
 from sregym.service.apps.hotel_reservation import HOTEL_RESERVATION_APPLICATION_IMAGE
 from sregym.service.kafka_health import KafkaHealthCheck, broker_memory_failure
 from sregym.service.kubectl import KubeCtl
@@ -26,9 +25,9 @@ from sregym.service.runtime_images import KAFKA_CLIENT_IMAGE, REDIS_CLIENT_IMAGE
 FEATURE_FLAG_EXPERIMENTAL_ROUTING_IMAGE = HOTEL_RESERVATION_APPLICATION_IMAGE
 KAFKA_OOM_TIMEOUT_SECONDS = 600
 KAFKA_OOM_POLL_SECONDS = 5
-# The writer that fills the cache runs in the hidden namespace. Beside the
-# application, a Job named after what it is doing to the cache hands the agent
-# the diagnosis instead of the symptom.
+# The Job is the incident's cause and the agent has to find and stop it, so it
+# stays beside the application. Only its name changes: one that states the fault
+# and the component it targets made `kubectl get jobs` the whole diagnosis.
 VALKEY_MEMORY_WRITER_JOB = "cache-key-writer"
 
 
@@ -270,7 +269,7 @@ class ApplicationFaultInjector(FaultInjector):
             import time
 
             def flood_redis():
-                client = redis.Redis(host=CACHE_HOST, port=6379)
+                client = redis.Redis(host='valkey-cart', port=6379)
                 while True:
                     try:
                         payload = 'x' * 1000000
@@ -289,10 +288,6 @@ class ApplicationFaultInjector(FaultInjector):
                 t.join()
         """
         ).strip()
-        # The Job runs outside the application namespace, so the cache has to be
-        # addressed by its fully qualified name.
-        cache_host = f"valkey-cart.{self.namespace}.svc.cluster.local"
-        script = f"CACHE_HOST = {cache_host!r}\n{script}"
 
         encoded_script = base64.b64encode(script.encode()).decode()
 
@@ -301,7 +296,7 @@ class ApplicationFaultInjector(FaultInjector):
             "kind": "Job",
             "metadata": {
                 "name": VALKEY_MEMORY_WRITER_JOB,
-                "namespace": HIDDEN_WORKLOAD_NAMESPACE,
+                "namespace": self.namespace,
             },
             "spec": {
                 "template": {
@@ -323,9 +318,8 @@ class ApplicationFaultInjector(FaultInjector):
             },
         }
 
-        self.kubectl.create_namespace_if_not_exist(HIDDEN_WORKLOAD_NAMESPACE)
         batch_v1 = client.BatchV1Api()
-        batch_v1.create_namespaced_job(namespace=HIDDEN_WORKLOAD_NAMESPACE, body=job_spec)
+        batch_v1.create_namespaced_job(namespace=self.namespace, body=job_spec)
         print("Valkey memory flood job submitted.")
 
     def recover_valkey_memory_disruption(self):
@@ -334,7 +328,7 @@ class ApplicationFaultInjector(FaultInjector):
         try:
             batch_v1.delete_namespaced_job(
                 name=VALKEY_MEMORY_WRITER_JOB,
-                namespace=HIDDEN_WORKLOAD_NAMESPACE,
+                namespace=self.namespace,
                 propagation_policy="Foreground",
             )
             print("Job deleted.")
