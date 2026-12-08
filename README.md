@@ -58,7 +58,8 @@ SREGym is used by researchers and engineers at organizations including:
 
 <p align="center">
   <a href="https://bluebox.ai/#gh-light-mode-only"><img src="assets/who-uses/light/bluebox.png" alt="Bluebox" height="40"></a><a href="https://bluebox.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/bluebox.png" alt="Bluebox" height="40"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://sphinx.ai/#gh-light-mode-only"><img src="assets/who-uses/light/sphinx.png" alt="Sphinx" height="40"></a><a href="https://sphinx.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/sphinx.png" alt="Sphinx" height="40"></a>
+  <a href="https://sphinx.ai/#gh-light-mode-only"><img src="assets/who-uses/light/sphinx.png" alt="Sphinx" height="40"></a><a href="https://sphinx.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/sphinx.png" alt="Sphinx" height="40"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.harness.io/#gh-light-mode-only"><img src="assets/who-uses/light/harness.png" alt="Harness" height="34"></a><a href="https://www.harness.io/#gh-dark-mode-only"><img src="assets/who-uses/dark/harness.png" alt="Harness" height="34"></a>
 </p>
 
 <p align="center">

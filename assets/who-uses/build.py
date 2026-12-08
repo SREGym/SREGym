@@ -183,6 +183,7 @@ def build(theme):
             HEIGHT,
             centered_logo("sphinx.svg", 200, 60, replacements=() if dark else (("#EEE7E3", ink),)),
         ),
+        "harness": (HEIGHT, centered_logo(f"harness-{theme}.svg", 210, 46)),
         "washington": (HEIGHT, washington_logo(dark, ink, muted)),
         "illinois": (
             HEIGHT,
