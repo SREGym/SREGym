@@ -43,5 +43,6 @@
   "light/sphinx.png": "Rendered from logos/sphinx.svg with #1F2328 lettering for light backgrounds",
   "dark/sphinx.png": "Rendered from logos/sphinx.svg with its original #EEE7E3 fill",
   "harness-light.svg": "https://www.harness.io/ (inline header wordmark)",
-  "harness-dark.svg": "https://cdn.prod.website-files.com/69e786e187c925d08ee02b90/69e786e187c925d08ee05fe0_harness%20main%20white%20logo.svg (official footer wordmark)"
+  "harness-dark.svg": "https://cdn.prod.website-files.com/69e786e187c925d08ee02b90/69e786e187c925d08ee05fe0_harness%20main%20white%20logo.svg (official footer wordmark)",
+  "coreweave.svg": "https://www.coreweave.com/ (inline header logo; blue symbol preserved and currentColor resolved for each theme)"
 }
