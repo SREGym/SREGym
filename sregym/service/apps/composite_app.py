@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 from sregym.service.apps.base import Application
+from sregym.service.kubectl import ContainerPlatformError
 
 
 class CompositeApp:
@@ -26,9 +27,10 @@ class CompositeApp:
         """Run one method on every app in parallel and raise if any of them failed.
 
         Every app runs to completion first, so one failure does not leave the
-        others half-done. The first failure (in app order) is raised with its
-        own type, so callers that check the exception type still work; the
-        other failures are attached to it as notes.
+        others half-done. One failure is raised with its own type, so callers
+        that check the exception type still work; the other failures are
+        attached to it as notes. A ContainerPlatformError is raised first if
+        there is one, otherwise the first failure in app order.
         """
 
         def run(app):
@@ -41,6 +43,9 @@ class CompositeApp:
         failures = [(app, future.exception()) for app, future in zip(apps, futures, strict=True) if future.exception()]
         if not failures:
             return
+        # main.py skips deploy retries only for ContainerPlatformError, so it goes first.
+        # The sort is stable, so otherwise the first app in order still wins.
+        failures.sort(key=lambda failure: not isinstance(failure[1], ContainerPlatformError))
 
         _, first = failures[0]
         first.add_note(f"[CompositeApp] {method_name}() failed for {len(failures)} of {len(apps)} apps")
