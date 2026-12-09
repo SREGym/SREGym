@@ -179,6 +179,15 @@ def build(theme):
             ),
         ),
         "bluebox": (HEIGHT, centered_logo(f"bluebox-{theme}.svg", 180, 55)),
+        "sphinx": (
+            HEIGHT,
+            centered_logo("sphinx.svg", 200, 60, replacements=() if dark else (("#EEE7E3", ink),)),
+        ),
+        "harness": (HEIGHT, centered_logo(f"harness-{theme}.svg", 210, 46)),
+        "coreweave": (
+            HEIGHT,
+            centered_logo("coreweave.svg", 210, 49, replacements=(("currentColor", ink),)),
+        ),
         "washington": (HEIGHT, washington_logo(dark, ink, muted)),
         "illinois": (
             HEIGHT,
