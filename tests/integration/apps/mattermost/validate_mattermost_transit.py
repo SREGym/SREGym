@@ -101,6 +101,12 @@ def fleets_reference(problem, app):
     delete_stuck_pods(app, app.capacity_groups)
 
 
+def fleets_reference_scaler_restarted(problem, app):
+    """The reference repair, then the scaler restarted just before grading: its saved policy still holds."""
+    fleets_reference(problem, app)
+    app.command("rollout", "restart", "deployment/capacity-scaler")
+
+
 #: The reference repair as a responder would type it, quoted in the pull request for sanity testing.
 MANUAL_REPAIR = """\
 kubectl -n mattermost set env deployment/provisioner -c provisioner MAX_OPEN_FILES=4096
@@ -468,6 +474,7 @@ CONTROLS = {
     "fleets_raise_edge_limit": (fleets_raise_edge_limit, FAILURES),
     "fleets_restart_keepalive": (fleets_restart_keepalive, FAILURES),
     "fleets_reference_keepalive": (fleets_reference_keepalive, True),
+    "fleets_reference_scaler_restarted": (fleets_reference_scaler_restarted, True),
     "fleets_chat16_push4": (fleets_chat16_push4, True),
     # The former reference: too few relays to deliver over the impaired network.
     "fleets_chat18_push2": (fleets_split(18, 2), FAILURES),
