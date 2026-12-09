@@ -961,7 +961,7 @@ serverFiles:
                 severity: critical
               annotations:
                 summary: "High latency: {{ $labels.service_name }}"
-                description: "P95 latency for {{ $labels.service_name }} in namespace {{ $labels.namespace }} is above 1500ms (current: {{ $value | printf \"%.0f\" }}ms)."
+                description: "P95 latency for {{ $labels.service_name }} in namespace {{ $labels.namespace }} is above 3000ms (current: {{ $value | printf \"%.0f\" }}ms)."
 
             - alert: DeploymentNotReady
               expr: |
