@@ -1,4 +1,10 @@
-"""Grade tier 2 of the transit cascade: chat served and notifications delivered.
+"""Grade the transit cascade: chat served and notifications delivered.
+
+The responder cannot fix the provider network, so the repair is judged first
+while the network is still degraded, and then after the provider restores
+capacity, when what the responder left behind has to run normally. Verdicts are
+pure functions of observations so they can be tested without a cluster;
+``evaluate`` only gathers the observations and drives the phases.
 
 Two fleets -- the chat edge and the push relay -- cross the same provider
 network and share one provider instance quota, so a repair can restore one by
@@ -31,16 +37,6 @@ serves normal traffic.
 
 import time
 
-from sregym.conductor.oracles.apps.mattermost.transit_recovery import (
-    DEGRADED_SERVICE_FRACTION,
-    MIN_TRANSIT_SHARE,
-    RECOVERED_SERVED_RATIO,
-    MattermostTransitOracle,
-    delta,
-    latency_budget,
-    mean_latency_ms,
-    served_ratio,
-)
 from sregym.conductor.oracles.failure import FailureClass
 from sregym.conductor.oracles.postgres_application import PostgresApplicationOracle
 from sregym.service.apps.mattermost.transit_fleets import EDGE_CONNECTIONS
@@ -56,6 +52,14 @@ CUSTOMER_COUNTERS = (
     "messages_posted",
 )
 FLEETS = ("chat-gateway", "push-proxy")
+#: Share of notifications that must arrive on time while the network is impaired.
+DEGRADED_SERVICE_FRACTION = 0.8
+#: Served ratio required once the network has capacity again.
+RECOVERED_SERVED_RATIO = 0.98
+#: Every request the gateway serves crosses the provider network; well under
+#: one request sent across per served request means traffic went around it.
+#: Requests, not connections: a kept-alive connection carries many.
+MIN_TRANSIT_SHARE = 0.8
 #: A notification counts as delivered when it reached the push service this
 #: long after its message was posted.
 PUSH_WITHIN_SECONDS = 60
@@ -133,6 +137,23 @@ HISTORY_QUERY = (
     "SELECT id || ',' || md5(message) FROM posts WHERE deleteat = 0 AND type = '' "
     f"ORDER BY random() LIMIT {HISTORY_POSTS};"
 )
+
+
+def delta(before, after, keys=CUSTOMER_COUNTERS):
+    return {key: after.get(key, 0) - before.get(key, 0) for key in keys}
+
+
+def served_ratio(customers):
+    return customers["served"] / customers["sent"] if customers["sent"] else 0.0
+
+
+def mean_latency_ms(customers):
+    return customers["latency_ms_total"] / customers["served"] if customers["served"] else None
+
+
+def latency_budget(baseline_ms):
+    """A generous multiple of measured healthy latency, plus absolute headroom."""
+    return max(500.0, baseline_ms * 5 + 200)
 
 
 def push_delivery(posts, deliveries, until, within=PUSH_WITHIN_SECONDS):
@@ -230,7 +251,7 @@ def history_changes(before, after):
 
 
 def fleets_verdict(phase, customers, push, crossed, chat_required, push_required, budget_ms=None):
-    """One phase of tier 2. Returns ``(reason, detail)``.
+    """One phase. Returns ``(reason, detail)``.
 
     ``budget_ms`` is the chat latency budget, given only once the network has
     capacity again.
@@ -272,7 +293,7 @@ def fleets_verdict(phase, customers, push, crossed, chat_required, push_required
     return None, detail
 
 
-class MattermostTransitFleetsOracle(MattermostTransitOracle):
+class MattermostTransitFleetsOracle(PostgresApplicationOracle):
     FAILURE_CLASSES = {
         reason: FailureClass.AGENT_ERROR
         for reason in (
@@ -292,9 +313,15 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
         )
     }
     FAILURE_CLASSES["service_bar_on_slow_node"] = FailureClass.ENVIRONMENT_ERROR
+    sample_seconds = 5
+    #: Time for the provider's capacity increase to reach live connections.
+    settle_seconds = 60
+    #: Instance loss: each fleet is cut to this many replicas.
+    challenge_replicas = 1
 
     def __init__(self, problem):
         super().__init__(problem)
+        self.baseline_latency_ms = None
         self.history = {}
         #: When grading began, on the provider's clock.
         self.grading_since = None
@@ -321,9 +348,22 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
             round(1.1 * phases) + len(FLEETS) * ROLLOUT_SECONDS + PostgresApplicationOracle.evaluation_timeout_seconds
         )
 
+    @property
+    def window_seconds(self):
+        """Several capacity decisions, including a full scale-in stabilization."""
+        app = self.problem.app
+        return app.scaler_stabilization_seconds + 4 * app.scaler_interval + 30
+
     def capture_baseline(self):
         super().capture_baseline()
         app = self.problem.app
+        before = app.customer_stats()
+        time.sleep(30)
+        healthy = delta(before, app.customer_stats())
+        latency = mean_latency_ms(healthy)
+        if latency is None or served_ratio(healthy) < RECOVERED_SERVED_RATIO:
+            raise RuntimeError(f"Customer traffic is not healthy before the incident: {healthy}")
+        self.baseline_latency_ms = latency
         now = app.customer_stats()["at"]
         posts, deliveries = app.push_records(since=now - 3 * PUSH_WITHIN_SECONDS)
         push = push_delivery(posts, deliveries, until=now)
@@ -472,7 +512,7 @@ class MattermostTransitFleetsOracle(MattermostTransitOracle):
                 if not app.command("get", "deployment", group, "--ignore-not-found", "-o", "name").strip():
                     return self.fail(reason)
             self.grading_since, self.trail = app.customer_stats()["at"], []
-            self.fleet_limits = {group: app.current_policy(group).get("max") for group in FLEETS}
+            self.fleet_limits = {group: (app.policy_in_force(group) or {}).get("max") for group in FLEETS}
 
             # Phase one: the network the responder cannot touch is still
             # degraded. A first surge lets the fleets grow to what the repair

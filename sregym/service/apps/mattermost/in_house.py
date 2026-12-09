@@ -74,14 +74,9 @@ def write_context(image, root=CONTEXTS):
 
 
 def all_images():
-    """Tier 1b's and tier 2's images; tier 1 ships its programs in pod specs."""
-    from sregym.service.apps.mattermost.transit_cascade import transit_application
+    from sregym.service.apps.mattermost.transit_fleets import MattermostTransitFleetsApplication
 
-    images = {}
-    for tier in ("1b", "2"):
-        for image in transit_application(tier).in_house_images():
-            images[image.name] = image
-    return list(images.values())
+    return MattermostTransitFleetsApplication().in_house_images()
 
 
 if __name__ == "__main__":

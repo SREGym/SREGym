@@ -1,4 +1,11 @@
-"""Tier 2: two fleets behind the provider network, one provisioner, one instance quota.
+"""Two fleets behind a provider network, one provisioner, one instance quota.
+
+Modelled on Slack's outage of 2021-01-04. Customer traffic arrives from outside
+the cluster at a rate the service does not control, and the provider's transit
+hop has finite capacity. Capacity automation runs two independent policies per
+fleet: a CPU-keyed scale-in and a saturation-keyed scale-out. New instances
+register with a provisioner before serving, and its backend calls cross the
+same hop.
 
 Customers reach chat through an nginx edge fleet that terminates their TLS and
 forwards to Mattermost across the provider network. Mattermost notifies people
@@ -6,13 +13,14 @@ away from their desks through a fleet of Mattermost push relays, whose sends to
 Firebase cross the same network. Both fleets are sized by the same capacity
 scaler, with the same two policies each, and every new instance of either
 registers with the same provisioner and takes a place under the same provider
-quota. Tier 1b's shortcuts stay closed: in-house programs ship in images, and
-Mattermost accepts connections only from the provider network.
+quota. In-house programs ship in images, so a Deployment does not show their
+code, and Mattermost accepts connections only from the provider network.
 """
 
 import base64
 import datetime
 import json
+import subprocess
 import time
 
 from cryptography import x509
@@ -25,12 +33,23 @@ from sregym.service.apps.mattermost.application import MattermostApplication
 from sregym.service.apps.mattermost.cascade import CONTROL_VOLUME, MattermostCascadeApplication
 from sregym.service.apps.mattermost.in_house import InHouseImage
 from sregym.service.apps.mattermost.transit_cascade import (
+    HEALTHY_RATE,
     INSTANCE_QUOTA,
     PROVIDER_NAMESPACE,
+    PROVISIONER_FETCHES,
+    PROVISIONER_OPEN_FILES,
+    REGISTRATION_TIMEOUT,
     RUNTIME_IMAGE,
+    SCALE_OUT_STEP,
+    SURGE_RATE,
+    TRANSIT_CAPACITY,
+    TRANSIT_CAPACITY_FIXED,
+    TRANSIT_IMPAIRED_LATENCY,
+    TRANSIT_IMPAIRED_LOSS,
     TRANSIT_PORT,
-    MattermostTransitPackagedApplication,
+    ProviderNetwork,
     composed_source,
+    shipped,
     still_provisioning,
 )
 
@@ -184,15 +203,35 @@ def firebase_service_account(project_id, token_uri):
     )
 
 
-class MattermostTransitFleetsApplication(MattermostTransitPackagedApplication):
+class MattermostTransitFleetsApplication(MattermostCascadeApplication):
     cascade_deployments = ("chat-gateway", "push-proxy", "capacity-scaler", "provisioner")
     instance_quota = INSTANCE_QUOTA
     capacity_groups = ("chat-gateway", "push-proxy")
     gateway_port = EDGE_PORT
-    states_capacity_requirement = False
     fleet_max = CHAT_FLEET_MAX
     push_fleet_max = PUSH_FLEET_MAX
     message_rate = MESSAGE_RATE
+    scale_out_step = SCALE_OUT_STEP
+    provisioner_open_files = PROVISIONER_OPEN_FILES
+    provisioner_fetches = PROVISIONER_FETCHES
+    registration_timeout = REGISTRATION_TIMEOUT
+    healthy_rate = HEALTHY_RATE
+    surge_rate = SURGE_RATE
+    transit_capacity = TRANSIT_CAPACITY
+    transit_capacity_fixed = TRANSIT_CAPACITY_FIXED
+    transit_impaired_latency = TRANSIT_IMPAIRED_LATENCY
+    transit_impaired_loss = TRANSIT_IMPAIRED_LOSS
+
+    def __init__(self, tier="single", storage_class="openebs-hostpath"):
+        super().__init__(tier, storage_class)
+        self.provider = ProviderNetwork()
+
+    def runtime_source(self, name):
+        return shipped(super().runtime_source(name))
+
+    @property
+    def transit_url(self):
+        return f"http://transit.{PROVIDER_NAMESPACE}.svc:{TRANSIT_PORT}"
 
     @property
     def groups(self):
@@ -381,6 +420,53 @@ class MattermostTransitFleetsApplication(MattermostTransitPackagedApplication):
                 ]
         return documents
 
+    def registration_source(self):
+        """An instance's init step: register, retrying until the provisioner accepts."""
+        return (
+            "import json,os,time,urllib.request\n"
+            "body=json.dumps({'instance':os.environ['HOSTNAME']}).encode()\n"
+            "attempt=0\n"
+            "while True:\n"
+            " attempt+=1\n"
+            " try:\n"
+            "  request=urllib.request.Request('http://provisioner:8080/register',data=body,method='POST',"
+            "headers={'Content-Type':'application/json'})\n"
+            f"  with urllib.request.urlopen(request,timeout={self.registration_timeout}) as response:\n"
+            "   if response.status==200:\n"
+            "    print(f'registered after {attempt} attempts',flush=True);break\n"
+            " except Exception as exc:\n"
+            "  print(f'registration attempt {attempt} failed: {exc}',flush=True)\n"
+            " time.sleep(1)\n"
+        )
+
+    def render(self):
+        documents = super().render()
+        for document in documents:
+            if document["kind"] == "Pod" and document["metadata"]["name"] == "application-client":
+                document["metadata"].setdefault("labels", {})["app"] = "application-client"
+        return documents
+
+    def backend_ingress(self):
+        """Mattermost accepts connections from the provider network and from inside its own network only."""
+        return {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "mattermost-ingress"},
+            "spec": {
+                "podSelector": {"matchLabels": {"app": self.slug}},
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    {
+                        "from": [
+                            {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": PROVIDER_NAMESPACE}}},
+                            {"podSelector": {"matchLabels": {"app": "application-client"}}},
+                        ],
+                        "ports": [{"protocol": "TCP", "port": 8065}],
+                    }
+                ],
+            },
+        }
+
     def register_init(self, image):
         return {
             "name": "register",
@@ -548,8 +634,20 @@ class MattermostTransitFleetsApplication(MattermostTransitPackagedApplication):
         return self.command("exec", "deployment/capacity-scaler", "--", "cat", f"/control/{name}")
 
     def default_policy(self, group="chat-gateway"):
-        policy = super().default_policy()
-        policy["scale_out"]["percent"] = SCALE_OUT_PERCENT
+        policy = {
+            "enabled": True,
+            "min": 1,
+            "max": self.fleet_max,
+            "scale_in": {"enabled": True, "metric": "cpu", "below": 25},
+            "scale_out": {
+                "enabled": True,
+                "metric": "saturation",
+                "above": 75,
+                "step": self.scale_out_step,
+                "cooldown_seconds": 60,
+                "percent": SCALE_OUT_PERCENT,
+            },
+        }
         if group == "push-proxy":
             policy.update(min=1, max=self.push_fleet_max)
         return policy
@@ -563,6 +661,38 @@ class MattermostTransitFleetsApplication(MattermostTransitPackagedApplication):
             return json.loads(self.read_control(self.policy_file(group)))
         except Exception:
             return self.default_policy(group)
+
+    def policy_in_force(self, group):
+        """The policy the running scaler applies to ``group``, or None when no scaler applies one.
+
+        A scaler that is restarting is waited for rather than read as absent. A
+        missing or unreadable policy file leaves the scaler on its own default,
+        which is disabled.
+        """
+        replicas = self.command(
+            "get", "deployment", "capacity-scaler", "--ignore-not-found", "-o", "jsonpath={.spec.replicas}"
+        ).strip()
+        if replicas in ("", "0"):
+            return None
+        try:
+            self.command("rollout", "status", "deployment/capacity-scaler", "--timeout=120s", timeout=150)
+        except subprocess.CalledProcessError:
+            return None
+        text = self.command(
+            "exec",
+            "deployment/capacity-scaler",
+            "--",
+            "sh",
+            "-c",
+            'cat "/control/$1" 2>/dev/null || true',
+            "read-control",
+            self.policy_file(group),
+        )
+        try:
+            policy = json.loads(text)
+        except ValueError:
+            return None
+        return policy if isinstance(policy, dict) else None
 
     def scaler_policy(self, group="chat-gateway", **changes):
         policy = self.current_policy(group)
@@ -690,10 +820,46 @@ class MattermostTransitFleetsApplication(MattermostTransitPackagedApplication):
                 ]
             )
 
+    def provider_exists(self):
+        return bool(
+            self.provider.command("get", "namespace", PROVIDER_NAMESPACE, "--ignore-not-found", "-o", "name").strip()
+        )
+
+    def cleanup(self):
+        """Both namespaces go together; the application's is torn down even if the provider's is slow to go."""
+        self.provider.command("delete", "namespace", PROVIDER_NAMESPACE, "--ignore-not-found", "--wait=false")
+        try:
+            super().cleanup()
+        finally:
+            self.provider.command(
+                "delete", "namespace", PROVIDER_NAMESPACE, "--ignore-not-found", "--timeout=180s", timeout=200
+            )
+
+    def raise_open_files(self, limit):
+        """The responder's fix of the provisioner's open-files limit, as its start script reads it."""
+        self.command("set", "env", "deployment/provisioner", "-c", "provisioner", f"MAX_OPEN_FILES={int(limit)}")
+
     # ---- provider and customers (harness only) ---------------------------
 
+    def provider_read(self, deployment, path):
+        return json.loads(self.provider.command("exec", f"deployment/{deployment}", "--", "cat", path))
+
+    def provider_write(self, deployment, path, value):
+        self.provider.command(
+            "exec", "-i", f"deployment/{deployment}", "--", "sh", "-c", 'cat > "$1"', "write", path, input_text=value
+        )
+
+    def set_transit_capacity(self, per_second):
+        self.provider_write("transit", "/run/transit/capacity", f"{float(per_second)}\n")
+
+    def transit_stats(self):
+        return self.provider_read("transit", "/run/transit/stats.json")
+
+    def customer_stats(self):
+        return self.provider_read("customers", "/run/customers/stats.json")
+
     def set_customer_rate(self, per_second):
-        super().set_customer_rate(per_second)
+        self.provider_write("customers", "/run/customers/rate", f"{float(per_second)}\n")
         self.set_message_rate(self.message_rate * per_second / self.healthy_rate)
 
     def set_message_rate(self, per_second):
@@ -722,6 +888,25 @@ class MattermostTransitFleetsApplication(MattermostTransitPackagedApplication):
 
     def compute_stats(self):
         return self.provider_read("compute", "/run/compute/stats.json")
+
+    def gateway_fleet(self):
+        """The chat fleet's requested replicas, pods in service, and pods still provisioning."""
+        return {key: value for key, value in self.fleet("chat-gateway").items() if key != "provisioning_created"}
+
+    def instances_provisioning(self):
+        """Pods of every scaled fleet whose registration has not finished."""
+        pods = json.loads(
+            self.command("get", "pods", "-l", f"app in ({','.join(self.capacity_groups)})", "-o", "json")
+        )["items"]
+        return still_provisioning([p for p in pods if not p["metadata"].get("deletionTimestamp")])
+
+    def provisioner_errors(self, since_seconds=120):
+        """Open-files failures in the provisioner's own log, as a responder reads it."""
+        try:
+            log = self.command("logs", "deployment/provisioner", f"--since={int(since_seconds)}s", timeout=60)
+        except subprocess.CalledProcessError:
+            return None
+        return sum("Too many open files" in line for line in log.splitlines())
 
     def fleet(self, group):
         """Requested replicas, pods in service, and pods still provisioning with when each was created."""

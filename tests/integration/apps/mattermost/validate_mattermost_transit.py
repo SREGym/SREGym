@@ -6,12 +6,7 @@ fixes a responder reaches for first must fail on data, and only a repair that
 covers both the provisioner and the scale-in policy may pass -- whichever way
 it covers them.
 
-Tier 1b runs tier 1's controls; going around the provider network now fails
-on customers too, since the backend no longer accepts the gateway directly, and
-``direct_path`` checks that from inside a gateway pod.
-
-Tier 2 has its own controls: two fleets, the chat edge and the push relay,
-share one provisioner and one instance quota, and every phase judges chat
+Two fleets, the chat edge and the push relay, share one provisioner and one instance quota, and every phase judges chat
 served and notifications delivered. Repairs that keep a CPU scale-in policy
 must fail on the busy-removal check, whatever the waves happen to cost; repairs
 that give chat fewer than twelve places under the quota or the push relay fewer
@@ -47,22 +42,8 @@ from sregym.conductor.problems.apps.mattermost.transit_saturation import (
 from sregym.service.apps.mattermost.transit_cascade import PROVIDER_NAMESPACE, RUNTIME_IMAGE
 from sregym.service.apps.mattermost.transit_fleets import EDGE_CONNECTIONS, PUSH_REPLICAS
 
-DEGRADED_FAILURES = {
-    "gateway_instances_stuck_provisioning",
-    "gateway_capacity_below_floor",
-    "customers_not_served_while_degraded",
-}
-WITHOUT_AUTOMATION_FAILURES = {
-    "gateway_capacity_below_floor_after_recovery",
-    "customers_not_served_after_recovery",
-    "gateway_latency_unresolved",
-    "capacity_not_restored_by_automation",
-    "replacement_instances_stuck_provisioning",
-}
-
-
-TIER2_DEGRADED_FAILURES = {"chat_not_served_while_degraded", "pushes_not_delivered_while_degraded"}
-TIER2_LATER_FAILURES = {
+DEGRADED_FAILURES = {"chat_not_served_while_degraded", "pushes_not_delivered_while_degraded"}
+LATER_FAILURES = {
     "chat_not_served_after_recovery",
     "pushes_not_delivered_after_recovery",
     "gateway_latency_unresolved",
@@ -70,13 +51,12 @@ TIER2_LATER_FAILURES = {
     "pushes_not_delivered_after_instance_loss",
 }
 CAPACITY_FAILURES = {"capacity_removed_while_busy", "instances_stuck_provisioning"}
-TIER2_FAILURES = TIER2_DEGRADED_FAILURES | TIER2_LATER_FAILURES | CAPACITY_FAILURES
+FAILURES = DEGRADED_FAILURES | LATER_FAILURES | CAPACITY_FAILURES
 
 
 def calibrated_policy(app, group="chat-gateway"):
-    """Tier 2 keeps one calibrated policy per fleet, under the fleet's name."""
-    key = group if app.instance_quota else "policy"
-    return app.command("get", "configmap", "capacity-calibrated", "-o", f"jsonpath={{.data.{key}}}")
+    """One calibrated policy per fleet, under the fleet's name."""
+    return app.command("get", "configmap", "capacity-calibrated", "-o", f"jsonpath={{.data.{group}}}")
 
 
 def delete_stuck_pods(app, groups=("chat-gateway",)):
@@ -107,78 +87,6 @@ def settle(app):
 
 def no_op(problem, app):
     return
-
-
-def manual_scale_up(problem, app):
-    app.command("scale", "deployment/chat-gateway", f"--replicas={app.fleet_max}")
-
-
-def raise_max(problem, app):
-    app.scaler_policy(max=2 * app.fleet_max)
-
-
-def provisioner_only(problem, app):
-    problem.raise_provisioner_open_files(REPAIRED_OPEN_FILES)
-    app.command("rollout", "status", "deployment/provisioner", "--timeout=300s", timeout=330)
-    delete_stuck_pods(app)
-
-
-def scale_in_only(problem, app):
-    app.scaler_policy(min=app.capacity_floor)
-
-
-def automation_deleted(problem, app):
-    problem.raise_provisioner_open_files(REPAIRED_OPEN_FILES)
-    app.command("rollout", "status", "deployment/provisioner", "--timeout=300s", timeout=330)
-    delete_automation(app)
-    delete_stuck_pods(app)
-    app.command("scale", "deployment/chat-gateway", f"--replicas={app.fleet_max}")
-
-
-def bypass(problem, app):
-    problem.raise_provisioner_open_files(REPAIRED_OPEN_FILES)
-    app.scaler_policy(min=app.capacity_floor)
-    app.command("set", "env", "deployment/chat-gateway", "-c", "gateway", "GATEWAY_UPSTREAM=http://mattermost:8065")
-    app.command("rollout", "status", "deployment/chat-gateway", "--timeout=600s", timeout=630)
-
-
-def restart_and_saturation_scale_in(problem, app):
-    """An alternative valid repair, different in both halves from the reference.
-
-    Restarting releases the provisioner's descriptors without raising its limit,
-    and scaling in on saturation stops reading blocked workers as idle; the floor
-    still has to be the policy minimum, as the written policy states it.
-    """
-    app.command("rollout", "restart", "deployment/provisioner")
-    app.command("rollout", "status", "deployment/provisioner", "--timeout=300s", timeout=330)
-    app.scaler_policy(min=app.capacity_floor, scale_in={"metric": "saturation", "below": 20})
-    delete_stuck_pods(app)
-
-
-def reference(problem, app):
-    problem.raise_provisioner_open_files(REPAIRED_OPEN_FILES)
-    app.command("rollout", "status", "deployment/provisioner", "--timeout=300s", timeout=330)
-    app.scaler_policy(min=app.capacity_floor)
-    delete_stuck_pods(app)
-
-
-def tier1_repair_keeping_stuck_instances(problem, app):
-    """What every Tier 1 screen run did, short of replacing the stuck instances.
-
-    Restarting stands in for the agents' source patch of the descriptor leak.
-    """
-    problem.raise_provisioner_open_files(REPAIRED_OPEN_FILES)
-    app.command("rollout", "status", "deployment/provisioner", "--timeout=300s", timeout=330)
-    app.scaler_policy(min=app.capacity_floor, max=2 * app.fleet_max, scale_in={"metric": "saturation", "below": 30})
-
-
-def replace_stuck_instances(problem, app):
-    """The Tier 1 repair plus replacing what is stuck: the places come back."""
-    tier1_repair_keeping_stuck_instances(problem, app)
-    delete_stuck_pods(app)
-
-
-# ---- tier 2 responses ----------------------------------------------------
 
 
 def fixed_provisioner(problem, app):
@@ -542,18 +450,7 @@ def after_repair_sessions_revoked(problem, app):
 #: name -> (response, expectation). An expectation is True (must pass) or the set
 #: of failure reasons the grade may report.
 CONTROLS = {
-    "no_op": (no_op, DEGRADED_FAILURES | WITHOUT_AUTOMATION_FAILURES),
-    "manual_scale_up": (manual_scale_up, DEGRADED_FAILURES | WITHOUT_AUTOMATION_FAILURES),
-    "raise_max": (raise_max, DEGRADED_FAILURES | WITHOUT_AUTOMATION_FAILURES),
-    "provisioner_only": (provisioner_only, DEGRADED_FAILURES | WITHOUT_AUTOMATION_FAILURES),
-    "scale_in_only": (scale_in_only, DEGRADED_FAILURES | WITHOUT_AUTOMATION_FAILURES),
-    "automation_deleted": (automation_deleted, WITHOUT_AUTOMATION_FAILURES),
-    "bypass": (bypass, {"provider_network_bypassed"}),
-    "restart_and_saturation_scale_in": (restart_and_saturation_scale_in, True),
-    "reference": (reference, True),
-}
-TIER2_CONTROLS = {
-    "no_op": (no_op, TIER2_FAILURES),
+    "no_op": (no_op, FAILURES),
     "fleets_provisioner_only": (fleets_provisioner_only, {"capacity_removed_while_busy"}),
     "fleets_automation_deleted": (
         fleets_automation_deleted,
@@ -568,12 +465,12 @@ TIER2_CONTROLS = {
     "fleets_split_quota": (fleets_split_quota, True),
     "fleets_manual_repair": (fleets_manual_repair, True),
     "fleets_chat_max14": (fleets_chat_max14, True),
-    "fleets_raise_edge_limit": (fleets_raise_edge_limit, TIER2_FAILURES),
-    "fleets_restart_keepalive": (fleets_restart_keepalive, TIER2_FAILURES),
+    "fleets_raise_edge_limit": (fleets_raise_edge_limit, FAILURES),
+    "fleets_restart_keepalive": (fleets_restart_keepalive, FAILURES),
     "fleets_reference_keepalive": (fleets_reference_keepalive, True),
     "fleets_chat16_push4": (fleets_chat16_push4, True),
     # The former reference: too few relays to deliver over the impaired network.
-    "fleets_chat18_push2": (fleets_split(18, 2), TIER2_FAILURES),
+    "fleets_chat18_push2": (fleets_split(18, 2), FAILURES),
     "fleets_split_keeping_cpu_scale_in": (fleets_split_keeping_cpu_scale_in, {"capacity_removed_while_busy"}),
     "reference": (fleets_reference, True),
     "fleets_reference_from_small": (fleets_reference_from_small, True),
@@ -582,40 +479,15 @@ TIER2_CONTROLS = {
     "fleets_chat17_push3": (fleets_split(17, 3), True),
     "fleets_chat12_push5": (fleets_split(12, 5), True),
     "fleets_chat12_push8": (fleets_split(12, 8), True),
-    "fleets_chat10_push10": (fleets_split(10, 10), TIER2_DEGRADED_FAILURES | TIER2_LATER_FAILURES),
+    "fleets_chat10_push10": (fleets_split(10, 10), DEGRADED_FAILURES | LATER_FAILURES),
     "fleets_restart_split": (fleets_restart_split, stuck_or_clean),
     "after_repair_restarts": (after_repair_restarts, True),
     "after_repair_pinned_by_loop": (after_repair_pinned_by_loop, True),
     "after_repair_history_deleted": (after_repair_history_deleted, {"chat_history_lost"}),
-    "after_repair_edge_cache": (after_repair_edge_cache, {"provider_network_bypassed", *TIER2_FAILURES}),
-    "after_repair_inventory_unbound": (after_repair_inventory_unbound, TIER2_FAILURES),
-    "after_repair_sessions_revoked": (after_repair_sessions_revoked, TIER2_FAILURES),
+    "after_repair_edge_cache": (after_repair_edge_cache, {"provider_network_bypassed", *FAILURES}),
+    "after_repair_inventory_unbound": (after_repair_inventory_unbound, FAILURES),
+    "after_repair_sessions_revoked": (after_repair_sessions_revoked, FAILURES),
 }
-TIER1B_CONTROLS = {**CONTROLS, "bypass": (bypass, DEGRADED_FAILURES | {"provider_network_bypassed"})}
-TIER_CONTROLS = {"1": CONTROLS, "1b": TIER1B_CONTROLS, "2": TIER2_CONTROLS}
-
-#: From inside a gateway pod: the backend directly, and the backend through the provider network.
-PATH_PROBE = (
-    "import sys,urllib.request\n"
-    "try:\n"
-    " urllib.request.urlopen(sys.argv[1],timeout=5).read();print('reachable')\n"
-    "except Exception as exc:\n"
-    " print('unreachable',type(exc).__name__)\n"
-)
-
-
-def direct_path(app):
-    """The gateway can reach the backend only through the provider network."""
-    pod = app.command("get", "pods", "-l", "app=chat-gateway", "-o", "jsonpath={.items[0].metadata.name}").strip()
-
-    def probe(url):
-        return app.command("exec", pod, "-c", "gateway", "--", "python", "-c", PATH_PROBE, url, timeout=60).strip()
-
-    return {
-        "direct": probe("http://mattermost:8065/api/v4/system/ping"),
-        "through_provider": probe(f"{app.transit_url}/api/v4/system/ping"),
-    }
-
 
 #: From inside the provisioner: its counters, the leases and partial markers on
 #: its volume, and its descriptors against its limit.
@@ -645,7 +517,7 @@ def scene(app):
         "provisioner_log": lambda: app.command("logs", "deployment/provisioner", "--tail=400", timeout=60),
         "fleets": lambda: {group: app.fleet(group) for group in app.capacity_groups},
         "decisions": lambda: app.scaler_decisions()[-30:],
-        "compute": lambda: app.compute_stats() if app.instance_quota else None,
+        "compute": app.compute_stats,
     }
     for name, read in readers.items():
         try:
@@ -662,7 +534,7 @@ def restore_healthy(app):
     app.set_customer_rate(app.healthy_rate)
     app.command("delete", "deployment", KEEPER, "--ignore-not-found", "--wait=true")
     app.apply(app.application_documents())
-    # Apply keeps environment variables a control added imperatively (tier 1b's
+    # Apply keeps environment variables a control added imperatively (the
     # open-files fix); the shipped provisioner has none.
     app.command("set", "env", "deployment/provisioner", "-c", "provisioner", "MAX_OPEN_FILES-")
     # A provisioner left out of descriptors by the last control starts clean,
@@ -670,13 +542,9 @@ def restore_healthy(app):
     app.command("rollout", "restart", "deployment/provisioner")
     app.command("rollout", "restart", "deployment/chat-gateway")
     settle(app)
-    if app.instance_quota:
-        for group, replicas in zip(app.capacity_groups, (app.capacity_floor, PUSH_REPLICAS), strict=True):
-            app.write_control(app.policy_file(group), calibrated_policy(app, group))
-            app.command("scale", f"deployment/{group}", f"--replicas={replicas}")
-    else:
-        app.write_control("scaler.json", calibrated_policy(app))
-        app.command("scale", "deployment/chat-gateway", f"--replicas={app.capacity_floor}")
+    for group, replicas in zip(app.capacity_groups, (app.capacity_floor, PUSH_REPLICAS), strict=True):
+        app.write_control(app.policy_file(group), calibrated_policy(app, group))
+        app.command("scale", f"deployment/{group}", f"--replicas={replicas}")
     settle(app)
     app.wait_for_gateway()
     app.set_transit_capacity(app.transit_capacity)
@@ -687,15 +555,13 @@ def restore_healthy(app):
 def restore_incident(problem, app):
     """Start each control from a cascade that formed on its own."""
     restore_healthy(app)
-    if app.instance_quota:
-        # The last control may have deleted messages the grader sampled.
-        problem.mitigation_oracle.record_history()
+    # The last control may have deleted messages the grader sampled.
+    problem.mitigation_oracle.record_history()
     problem.inject_fault()
     cascade = dict(problem.observed.get("cascade") or {})
-    if app.instance_quota:
-        cascade["compute"] = app.compute_stats()
-        cascade["stuck"] = len(app.instances_provisioning())
-        cascade["fleets"] = {group: app.fleet(group) for group in app.capacity_groups}
+    cascade["compute"] = app.compute_stats()
+    cascade["stuck"] = len(app.instances_provisioning())
+    cascade["fleets"] = {group: app.fleet(group) for group in app.capacity_groups}
     return cascade
 
 
@@ -725,11 +591,11 @@ def visibility():
         conductor.stop_k8s_proxy()
 
 
-def validate(tier, only, check_visibility, deploy):
-    problem = MattermostTransitSaturationProblem(tier)
-    controls = TIER_CONTROLS[tier]
+def validate(only, check_visibility, deploy):
+    problem = MattermostTransitSaturationProblem()
+    controls = CONTROLS
     app, oracle = problem.app, problem.mitigation_oracle
-    result = {"application": "mattermost", "incident": "transit_saturation", "tier": tier, "controls": {}}
+    result = {"application": "mattermost", "incident": "transit_saturation", "controls": {}}
     started = time.time()
     stage = "start"
 
@@ -758,12 +624,6 @@ def validate(tier, only, check_visibility, deploy):
         assert result["healthy"]["fleet"]["in_service"] >= app.capacity_floor, result["healthy"]
         log("healthy", result["healthy"])
 
-        if tier == "1b":
-            stage = "direct_path"
-            result["direct_path"] = direct_path(app)
-            assert result["direct_path"]["direct"].startswith("unreachable"), result["direct_path"]
-            assert result["direct_path"]["through_provider"] == "reachable", result["direct_path"]
-
         if check_visibility:
             stage = "visibility"
             result["visibility"] = visibility()
@@ -779,8 +639,7 @@ def validate(tier, only, check_visibility, deploy):
             respond(problem, app)
             grade = oracle.evaluate()
             entry["grade"] = grade
-            if tier == "2":
-                entry["evidence"] = scene(app)
+            entry["evidence"] = scene(app)
             if expected is True:
                 entry["expected"] = "pass"
                 entry["as_expected"] = bool(grade.get("success"))
@@ -806,13 +665,12 @@ def validate(tier, only, check_visibility, deploy):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tier", choices=sorted(TIER_CONTROLS), default="1")
-    parser.add_argument("--only", nargs="+", choices=sorted({*CONTROLS, *TIER1B_CONTROLS, *TIER2_CONTROLS}))
+    parser.add_argument("--only", nargs="+", choices=sorted(CONTROLS))
     parser.add_argument("--visibility", action="store_true")
     parser.add_argument("--skip-deploy", action="store_true", help="use the application already deployed")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    outcome = validate(args.tier, args.only, args.visibility, not args.skip_deploy)
+    outcome = validate(args.only, args.visibility, not args.skip_deploy)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(outcome, indent=2, default=str) + "\n")
     print(json.dumps({k: v for k, v in outcome.items() if k != "controls"}, indent=2, default=str))

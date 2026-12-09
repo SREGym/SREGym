@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from sregym.service.apps.mattermost.runtime import transit
-from sregym.service.apps.mattermost.transit_cascade import transit_application
+from sregym.service.apps.mattermost.transit_fleets import MattermostTransitFleetsApplication
 
 pytestmark = pytest.mark.usefixtures("offline_kubectl")
 
@@ -101,9 +101,8 @@ def test_a_lost_request_resets_the_kept_alive_connection(impaired, monkeypatch):
     assert reset == [sink]
 
 
-@pytest.mark.parametrize("tier", ["1", "1b", "2"])
-def test_chat_crosses_the_provider_per_request_in_every_tier(tier):
-    app = transit_application(tier)
+def test_chat_crosses_the_provider_per_request():
+    app = MattermostTransitFleetsApplication()
     hop = next(
         d for d in app.provider_documents() if d.get("kind") == "Deployment" and d["metadata"]["name"] == "transit"
     )

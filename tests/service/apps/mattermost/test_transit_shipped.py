@@ -1,4 +1,4 @@
-"""What every tier ships where the agent can read it: programs without the authors' words."""
+"""What ships where the agent can read it: programs without the authors' words."""
 
 import ast
 import io
@@ -8,11 +8,10 @@ import tokenize
 
 import pytest
 
-from sregym.service.apps.mattermost.transit_cascade import shipped, transit_application
+from sregym.service.apps.mattermost.transit_cascade import shipped
+from sregym.service.apps.mattermost.transit_fleets import MattermostTransitFleetsApplication
 
 pytestmark = pytest.mark.usefixtures("offline_kubectl")
-
-TIERS = ("1", "1b", "2")
 
 #: Phrases that would explain the incident's mechanism rather than run it.
 MECHANISM_WORDS = (
@@ -55,9 +54,13 @@ def agent_readable_text(app):
     return "\n".join([json.dumps(app.render()), *files]).lower()
 
 
-@pytest.mark.parametrize("tier", TIERS)
-def test_shipped_programs_hold_no_bare_strings_or_comments(tier):
-    programs = python_programs(transit_application(tier))
+@pytest.fixture
+def app():
+    return MattermostTransitFleetsApplication()
+
+
+def test_shipped_programs_hold_no_bare_strings_or_comments(app):
+    programs = python_programs(app)
     assert programs
     for name, source in programs.items():
         bare = [
@@ -72,9 +75,8 @@ def test_shipped_programs_hold_no_bare_strings_or_comments(tier):
         assert not comments, (name, comments)
 
 
-@pytest.mark.parametrize("tier", TIERS)
-def test_nothing_the_agent_reads_explains_the_mechanism(tier):
-    text = agent_readable_text(transit_application(tier))
+def test_nothing_the_agent_reads_explains_the_mechanism(app):
+    text = agent_readable_text(app)
     for word in MECHANISM_WORDS:
         assert not re.search(rf"\b{re.escape(word)}", text), word
 
@@ -105,9 +107,7 @@ def test_committed_build_contexts_match_the_runtime_sources():
         )
 
 
-@pytest.mark.parametrize("tier", ("1b", "2"))
-def test_in_house_pods_pull_released_or_locally_baked_images(tier):
-    app = transit_application(tier)
+def test_in_house_pods_pull_released_or_locally_baked_images(app):
     references = {image.reference for image in app.in_house_images()}
     used = set()
     for document in app.render():
@@ -120,11 +120,10 @@ def test_in_house_pods_pull_released_or_locally_baked_images(tier):
         assert reference.startswith("ghcr.io/sregym/mattermost:"), reference
 
 
-def test_no_pod_installs_anything_when_it_starts():
-    for tier in TIERS:
-        for document in transit_application(tier).render():
-            pod = document.get("spec", {}).get("template", {}).get("spec", {})
-            for container in [*pod.get("containers", []), *pod.get("initContainers", [])]:
-                command = " ".join([*container.get("command", []), *container.get("args", [])])
-                for installer in ("pip install", "apk add", "apt-get", "curl ", "wget "):
-                    assert installer not in command, (tier, container["name"], installer)
+def test_no_pod_installs_anything_when_it_starts(app):
+    for document in [*app.render(), *app.provider_documents(), app.customers_document()]:
+        pod = document.get("spec", {}).get("template", {}).get("spec", {})
+        for container in [*pod.get("containers", []), *pod.get("initContainers", [])]:
+            command = " ".join([*container.get("command", []), *container.get("args", [])])
+            for installer in ("pip install", "apk add", "apt-get", "curl ", "wget "):
+                assert installer not in command, (container["name"], installer)

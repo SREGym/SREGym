@@ -1,4 +1,4 @@
-"""Tier 2 grading: chat served and notifications delivered, both, in every phase.
+"""Grading: chat served and notifications delivered, both, in every phase.
 
 Two fleets share the provider network and its instance quota, so a repair that
 restores one by starving the other fails. Notifications are judged per direct
@@ -16,7 +16,6 @@ from sregym.conductor.oracles.apps.mattermost.transit_fleets_recovery import (
     fleets_verdict,
     push_delivery,
 )
-from sregym.conductor.oracles.apps.mattermost.transit_recovery import MattermostTransitOracle
 from sregym.conductor.oracles.failure import FailureClass
 from sregym.conductor.oracles.postgres_application import PostgresApplicationOracle
 
@@ -171,13 +170,6 @@ def test_every_reason_is_an_agent_error():
     assert "gateway_capacity_below_floor" not in classes
 
 
-def test_tier_2_grades_with_the_fleets_oracle():
-    from sregym.conductor.problems.apps.mattermost import transit_saturation
-
-    assert transit_saturation.mitigation_oracle_class("2") is MattermostTransitFleetsOracle
-    assert transit_saturation.mitigation_oracle_class("1b") is MattermostTransitOracle
-
-
 # ---- evaluate ----------------------------------------------------------
 
 
@@ -189,11 +181,9 @@ class FleetsWorld:
     transit_impaired_latency = 1.2
     fleet_max = 20
     instance_quota = 20
-    gateway_workers = 8
     surge_rate = 140
     healthy_rate = 60
     message_rate = 5
-    states_capacity_requirement = False
 
     def __init__(self, world):
         self.world = world
@@ -273,7 +263,7 @@ class FleetsWorld:
     def scaler_decisions(self):
         return []
 
-    def current_policy(self, group):
+    def policy_in_force(self, group):
         return {"max": self.world.get("limits", {}).get(group, self.fleet_max)}
 
     def sql(self, statement):

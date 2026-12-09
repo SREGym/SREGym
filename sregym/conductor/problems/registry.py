@@ -219,7 +219,7 @@ class ProblemRegistry:
             "gitea_mysql_regional_failover_small": lambda: GiteaMySQLRegionalFailoverProblem(scale_tier="small"),
             "gitea_mysql_regional_failover_large": lambda: GiteaMySQLRegionalFailoverProblem(scale_tier="large"),
             "stripe_feature_config_single": lambda: StripeFeatureConfigProblem(scale_tier="single"),
-            "mattermost_transit_saturation_tier2": lambda: MattermostTransitSaturationProblem(scale_tier="2"),
+            "mattermost_transit_saturation_tier2": MattermostTransitSaturationProblem,
             "workspace_gateway_cascade_single": lambda: WorkspaceGatewayCascadeProblem(scale_tier="single"),
             "workspace_gateway_cascade_replicated": lambda: WorkspaceGatewayCascadeProblem(scale_tier="replicated"),
             # ==================== OPENTELEMETRY FAULT INJECTOR ====================

@@ -296,16 +296,11 @@ group "mattermost-fleets" {
   targets = ["mattermost-instance-bootstrap", "mattermost-provisioner", "mattermost-capacity-scaler", "mattermost-push-proxy"]
 }
 
-// gateway, gateway-provisioner and gateway-scaler serve tier 1b of the same
-// incident, which is not registered; build them by target name when needed.
 target "mattermost-in-house" {
   inherits = ["_common"]
   name = "mattermost-${image}"
   matrix = {
-    image = [
-      "instance-bootstrap", "provisioner", "capacity-scaler", "push-proxy",
-      "gateway", "gateway-provisioner", "gateway-scaler",
-    ]
+    image = ["instance-bootstrap", "provisioner", "capacity-scaler", "push-proxy"]
   }
   context = "docker/apps/mattermost/${image}"
   tags = ["${REGISTRY}/mattermost:${IMAGE_TAG}-${image}"]
