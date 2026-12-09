@@ -5,6 +5,9 @@ import pytest
 from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.environment_ports import PORTED_PROBLEMS
 
+# Ports that set their own baseline instead of the shared 120 s.
+BASELINE_OVERRIDES_S = {"priority_preemption_cascade_saleor": 180}
+
 
 @pytest.mark.parametrize("problem_id,factory", sorted(PORTED_PROBLEMS.items()))
 def test_port_initializes_its_actual_parent_with_the_selected_app(offline_port_cluster, problem_id, factory):
@@ -24,7 +27,7 @@ def test_port_initializes_its_actual_parent_with_the_selected_app(offline_port_c
     assert problem.namespace in {"frappe", "saleor", "slack-spine"}
     assert problem.fault_injected is False
     assert problem.results == {}
-    assert problem.baseline_duration_s == 120
+    assert problem.baseline_duration_s == BASELINE_OVERRIDES_S.get(problem_id, 120)
     assert problem.app.wrk is not None
 
     # Native fault parents keep ownership of their recovery state. Their
@@ -41,3 +44,23 @@ def test_port_initializes_its_actual_parent_with_the_selected_app(offline_port_c
         with patch.object(parent, "__init__", initialize_parent):
             second = factory()
         assert calls == [second]
+
+
+def test_calico_slack_port_cleans_up_the_app_once(offline_port_cluster, monkeypatch):
+    from sregym.conductor.problems.apps.slack_spine import networking
+
+    calls = []
+    make_app = networking.make_app
+
+    def stubbed_app(name):
+        app = make_app(name)
+        app.cleanup = lambda: calls.append("app")
+        return app
+
+    monkeypatch.setattr(networking, "make_app", stubbed_app)
+    problem = networking.CalicoRouteReflectorLabelDriftSlack()
+    monkeypatch.setattr(problem, "_delete_support_resources", lambda: calls.append("support"))
+
+    # Wrapping app.cleanup twice made the wrapper call itself.
+    problem.app.cleanup()
+    assert calls == ["support", "app"]
