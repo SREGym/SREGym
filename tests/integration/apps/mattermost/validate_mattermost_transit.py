@@ -457,7 +457,10 @@ def after_repair_sessions_revoked(problem, app):
 #: of failure reasons the grade may report.
 CONTROLS = {
     "no_op": (no_op, FAILURES),
-    "fleets_provisioner_only": (fleets_provisioner_only, {"capacity_removed_while_busy"}),
+    "fleets_provisioner_only": (
+        fleets_provisioner_only,
+        {"capacity_removed_while_busy", "instances_stuck_provisioning"},
+    ),
     "fleets_automation_deleted": (
         fleets_automation_deleted,
         {
