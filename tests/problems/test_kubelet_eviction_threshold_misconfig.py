@@ -130,6 +130,25 @@ def test_fetcher_moves_beside_the_load_generator_when_no_worker_is_free(fault):
     fault.app.wrk.create_fetcher.assert_called_once_with(node_name="worker-b")
 
 
+def test_fetcher_move_failure_stops_before_injecting_pressure(fault):
+    del fault._pick_worker_node
+    fault.app = Mock()
+    fault.app.wrk.create_fetcher.side_effect = RuntimeError("Replacement fetcher did not become Ready")
+    fault.kubectl.list_nodes.return_value.items = nodes("worker-a", "worker-b")
+    fault.kubectl.core_v1_api.list_pod_for_all_namespaces.return_value.items = [
+        pod("worker-a", FETCHER),
+        pod("worker-b", LOAD_GENERATOR),
+    ]
+
+    with pytest.raises(RuntimeError, match="Replacement fetcher did not become Ready"):
+        fault.inject_fault()
+
+    fault.kubectl.core_v1_api.list_pod_for_all_namespaces.assert_called_once_with()
+    fault.kubectl.exec_command_checked.assert_not_called()
+    fault.injector.inject_disk_pressure.assert_not_called()
+    assert fault.fault_injected is False
+
+
 @pytest.mark.parametrize(
     ("move_fetcher", "placement", "workers"),
     [

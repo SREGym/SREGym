@@ -7,6 +7,7 @@ from datetime import datetime
 
 import yaml
 from kubernetes import client, config, stream
+from urllib3.exceptions import HTTPError
 
 from sregym.generators.workload.base import WorkloadEntry
 from sregym.generators.workload.stream import STREAM_WORKLOAD_EPS, StreamWorkloadManager
@@ -16,6 +17,9 @@ from sregym.service.kubectl import KubeCtl
 logger = logging.getLogger("all.infra.workload")
 logger.propagate = True
 logger.setLevel(logging.DEBUG)
+
+_FETCHER_MOVE_TIMEOUT_SECONDS = 120
+_FETCHER_POLL_INTERVAL_SECONDS = 5
 
 
 class LocustWorkloadManager(StreamWorkloadManager):
@@ -56,19 +60,13 @@ class LocustWorkloadManager(StreamWorkloadManager):
                 return
 
     def create_fetcher(self, node_name: str | None = None):
-        self.remove_fetcher()
-
-        wrk_job_yaml = BASE_DIR / "generators" / "workload" / "locust-fetcher-template.yaml"
-        with open(wrk_job_yaml) as f:
-            job_template = yaml.safe_load(f)
-        envs = job_template["spec"]["containers"][0]["env"]
-        for i, env in enumerate(envs):
-            if env["name"] == "LOCUST_URL":
-                envs[i]["value"] = f"http://{self.locust_url}"
-                break
+        """Start the fetcher normally, or require a successful move to a specified node."""
         if node_name is not None:
-            job_template["spec"]["nodeName"] = node_name
+            self._move_fetcher(node_name)
+            return
 
+        self.remove_fetcher()
+        job_template = self._fetcher_manifest()
         try:
             self.core_v1_api.create_namespaced_pod(
                 namespace=self.namespace,
@@ -89,6 +87,75 @@ class LocustWorkloadManager(StreamWorkloadManager):
         except client.exceptions.ApiException as e:
             print(f"Error creating pod: {e}")
             return
+
+    def _fetcher_manifest(self) -> dict:
+        path = BASE_DIR / "generators" / "workload" / "locust-fetcher-template.yaml"
+        with path.open() as f:
+            manifest = yaml.safe_load(f)
+        for env in manifest["spec"]["containers"][0]["env"]:
+            if env["name"] == "LOCUST_URL":
+                env["value"] = f"http://{self.locust_url}"
+                break
+        return manifest
+
+    def _move_fetcher(self, node_name: str) -> None:
+        """Replace the fetcher and return only when the new pod is Ready on node_name."""
+        manifest = self._fetcher_manifest()
+        manifest["spec"]["nodeName"] = node_name
+        name = manifest["metadata"]["name"]
+        deadline = time.monotonic() + _FETCHER_MOVE_TIMEOUT_SECONDS
+        action = "delete the old pod"
+
+        with self.kubectl._polling_core_v1_api() as api:
+
+            def pod_args():
+                return {
+                    "name": name,
+                    "namespace": self.namespace,
+                    "_request_timeout": KubeCtl._wait_request_timeout(deadline),
+                }
+
+            def wait_for_poll():
+                time.sleep(min(_FETCHER_POLL_INTERVAL_SECONDS, max(0, deadline - time.monotonic())))
+
+            try:
+                try:
+                    api.delete_namespaced_pod(
+                        **pod_args(),
+                        body=client.V1DeleteOptions(grace_period_seconds=0, propagation_policy="Background"),
+                    )
+                except client.exceptions.ApiException as exc:
+                    if exc.status != 404:
+                        raise
+                else:
+                    action = "wait for the old pod to disappear"
+                    while True:
+                        try:
+                            api.read_namespaced_pod_status(**pod_args())
+                        except client.exceptions.ApiException as exc:
+                            if exc.status == 404:
+                                break
+                            raise
+                        wait_for_poll()
+
+                action = "create the replacement pod"
+                created = api.create_namespaced_pod(
+                    namespace=self.namespace, body=manifest, _request_timeout=KubeCtl._wait_request_timeout(deadline)
+                )
+                action = "wait for the replacement pod to become Ready"
+                while True:
+                    pod = api.read_namespaced_pod_status(**pod_args())
+                    if pod.metadata.uid != created.metadata.uid or pod.metadata.deletion_timestamp is not None:
+                        raise ValueError("the replacement pod was deleted or replaced")
+                    if pod.spec.node_name != node_name:
+                        raise ValueError(f"the replacement pod is on {pod.spec.node_name!r}")
+                    if any(c.type == "Ready" and c.status == "True" for c in (pod.status.conditions or [])):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("Kubernetes wait deadline reached")
+                        return
+                    wait_for_poll()
+            except (client.exceptions.ApiException, HTTPError, TimeoutError, ValueError) as exc:
+                raise RuntimeError(f"Cannot move {self.namespace}/{name} to {node_name}: {action}: {exc}") from exc
 
     def _parse_log(self, log_lines: list[dict]) -> WorkloadEntry:
         if "Running Locust on round #" not in log_lines[0]["content"]:
