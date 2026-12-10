@@ -320,13 +320,19 @@ def build_sregym_meta(run_dir: Path, info: RunPathInfo) -> dict[str, Any]:
     return meta
 
 
-def convert_run(run_dir: Path | str) -> Trajectory | None:
+def convert_run(run_dir: Path | str, info: RunPathInfo | None = None) -> Trajectory | None:
     """Convert one canonical run directory into a validated ATIF trajectory.
+
+    ``info`` overrides parsing the identity out of ``run_dir``'s path. An
+    attempt whose artifact finalization failed never reaches ``run_<n>`` and
+    keeps its artifacts at a staging path that carries no identity, so its
+    caller supplies the batch/tool/problem/run the results CSV recorded.
 
     Returns ``None`` if the tool is unknown or no convertible session exists.
     """
     run_dir = Path(run_dir)
-    info = parse_run_path(run_dir)
+    if info is None:
+        info = parse_run_path(run_dir)
 
     # The run directory is named by the agent the suite launched, which for
     # CloudThinker is the lane (`cloudthinker_rca`); the adapter is the client.

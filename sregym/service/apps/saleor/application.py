@@ -1,15 +1,15 @@
-"""Saleor e-commerce stack from Incident Arena (PostgreSQL + Valkey + RabbitMQ + Celery)."""
+"""Saleor e-commerce stack (PostgreSQL + Valkey + RabbitMQ + Celery)."""
 
 from __future__ import annotations
 
 import shlex
 from pathlib import Path
 
-from sregym.service.apps.components.incident_arena import IncidentArenaApplication
+from sregym.service.apps.components.chart_app import ChartApplication
 from sregym.service.apps.helpers import image_reference
 
 
-class Saleor(IncidentArenaApplication):
+class Saleor(ChartApplication):
     app_id = "saleor"
     metadata_file = Path(__file__).with_name("metadata.json")
     values_file = Path(__file__).with_name("values.yaml")

@@ -1,6 +1,6 @@
 import sregym.conductor.problems.readiness_probe_misconfiguration as readiness_problem_module
 from sregym.conductor.problems.readiness_probe_misconfiguration import ReadinessProbeMisconfiguration
-from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector
+from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector, manifest_backup
 
 
 class _Injector:
@@ -56,6 +56,6 @@ def test_recovery_restores_saved_manifest_when_deployment_is_missing():
 
     assert kubectl.commands == [
         "kubectl delete deployment user-service -n social-network --ignore-not-found=true",
-        "kubectl apply -f /tmp/user-service_modified.yaml -n social-network",
+        f"kubectl apply -f {manifest_backup('user-service')} -n social-network",
     ]
     assert kubectl.waited_namespaces == ["social-network"]

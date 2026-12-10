@@ -29,7 +29,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
-from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit, urlunsplit
 
 import urllib3
 import yaml
@@ -385,6 +385,110 @@ def _is_exec_or_attach_request(path: str) -> bool:
     return resource == "pods" and _object_subresource(path) in {"exec", "attach"}
 
 
+# Subresources that reach inside a running object instead of reading or
+# changing its API record. The response filters cannot police them: an exec,
+# attach or port-forward upgrade leaves HTTP at 101 and a log stream carries no
+# object, so a hidden object must be refused before the request is forwarded.
+REACH_IN_SUBRESOURCES = frozenset({"attach", "ephemeralcontainers", "exec", "log", "portforward", "proxy"})
+
+
+def _is_reach_in_subresource_request(path: str) -> bool:
+    """Return whether a request reaches into a named object through a subresource."""
+    _, name = _resource_request(path)
+    return bool(name) and _object_subresource(path) in REACH_IN_SUBRESOURCES
+
+
+MUTATING_METHODS = frozenset({"DELETE", "PATCH", "POST", "PUT"})
+
+
+def _is_object_mutation(path: str, method: str) -> bool:
+    """Return whether a request changes the Kubernetes object its path names.
+
+    A forwarded mutation has already taken effect by the time the response
+    filter inspects what came back, so the response path cannot refuse one.
+    """
+    _, name = _resource_request(path)
+    return method in MUTATING_METHODS and bool(name)
+
+
+def _is_collection_delete(path: str, method: str) -> bool:
+    """Return whether a request deletes every object a selector matches."""
+    resource, name = _resource_request(path)
+    return method == "DELETE" and bool(resource) and name is None
+
+
+def _is_event_object(resource: dict) -> bool:
+    """Kubernetes omits kind from Event items in lists, Tables and watch streams."""
+    return resource.get("kind") == "Event" or "involvedObject" in resource or "regarding" in resource
+
+
+def _visible_collection_path(path: str, hidden_labels: dict[str, set[str]]) -> str:
+    """Narrow a collection request to the objects an agent can already list.
+
+    A collection delete names no object, so refusing one because a hidden
+    member matched would tell the agent that the member exists. Excluding the
+    hidden labels instead leaves a hidden object as untouched, and as
+    unmentioned, as an absent one. ``notin`` also matches an object that
+    carries no such label at all, so nothing visible is excluded.
+    """
+    requirements = [
+        f"{key} notin ({','.join(sorted(values))})" for key, values in sorted(hidden_labels.items()) if values
+    ]
+    if not requirements:
+        return path
+    parsed = urlsplit(path)
+    query = parse_qsl(parsed.query, keep_blank_values=True)
+    selectors = [value for key, value in query if key == "labelSelector" and value]
+    remainder = [(key, value) for key, value in query if key != "labelSelector"]
+    remainder.append(("labelSelector", ",".join(selectors + requirements)))
+    return urlunsplit(parsed._replace(query=urlencode(remainder)))
+
+
+# Kubernetes generates these from a Service's selector and gives them no labels
+# of their own, so the visibility policy finds nothing to hide in them even when
+# every entry names a pod it hides. The Service itself can be visible on
+# purpose, so only the entries that name a hidden pod are removed.
+ENDPOINT_RESOURCES = frozenset({"endpoints", "endpointslices"})
+
+
+def _strip_hidden_endpoint_entries(
+    resource: dict, api_resource: str, is_hidden_target: Callable[[dict, str], bool]
+) -> None:
+    """Remove from one endpoint object the entries that name a hidden pod."""
+    namespace = (resource.get("metadata") or {}).get("namespace") or ""
+
+    def hidden(entry) -> bool:
+        return isinstance(entry, dict) and is_hidden_target(entry, namespace)
+
+    if api_resource == "endpointslices":
+        entries = resource.get("endpoints")
+        if isinstance(entries, list):
+            resource["endpoints"] = [entry for entry in entries if not hidden(entry)]
+        return
+
+    subsets = resource.get("subsets")
+    if not isinstance(subsets, list):
+        return
+    kept = []
+    for subset in subsets:
+        if not isinstance(subset, dict):
+            kept.append(subset)
+            continue
+        addresses = {
+            field: [entry for entry in subset[field] if not hidden(entry)]
+            for field in ("addresses", "notReadyAddresses")
+            if isinstance(subset.get(field), list)
+        }
+        subset.update(addresses)
+        # Kubernetes never reports a subset of ports with no address behind it.
+        if not addresses or any(addresses.values()):
+            kept.append(subset)
+    if kept:
+        resource["subsets"] = kept
+    elif subsets:
+        resource.pop("subsets", None)
+
+
 # Disable SSL warnings for self-signed certs
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -469,6 +573,9 @@ class KubernetesAPIProxy:
     # Paths used when running inside a Kubernetes pod
     _INCLUSTER_TOKEN_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/token"
     _INCLUSTER_CA_PATH = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+    # Name agents use to reach a non-loopback listener, such as a Compose
+    # service name. None uses Docker's host alias for SREGym's own agents.
+    advertise_host: str | None = None
 
     def __init__(
         self,
@@ -479,6 +586,7 @@ class KubernetesAPIProxy:
         block_workload_creation: bool = False,
         *,
         restrict_network_access: bool = False,
+        advertise_host: str | None = None,
     ):
         self.hidden_namespaces: set[str] = (
             hidden_namespaces if hidden_namespaces is not None else HIDDEN_NAMESPACES.copy()
@@ -486,6 +594,7 @@ class KubernetesAPIProxy:
         self.hidden_labels: dict[str, set[str]] = hidden_labels if hidden_labels is not None else HIDDEN_LABELS
         self.listen_port = listen_port
         self.listen_host = listen_host
+        self.advertise_host = advertise_host
         # Preserve the old keyword for callers outside the Conductor.
         self.restrict_network_access = restrict_network_access or block_workload_creation
         self.server: ThreadingHTTPServer | None = None
@@ -586,11 +695,13 @@ class KubernetesAPIProxy:
 
         dns_names = ["host.docker.internal", "localhost"]
         ip_names = [ip_address("127.0.0.1")]
-        if self.listen_host not in {"0.0.0.0", "::", ""}:
+        for host in (self.listen_host, self.advertise_host):
+            if not host or host in {"0.0.0.0", "::"}:
+                continue
             try:
-                ip_names.append(ip_address(self.listen_host))
+                ip_names.append(ip_address(host))
             except ValueError:
-                dns_names.append(self.listen_host.rstrip("."))
+                dns_names.append(host.rstrip("."))
 
         san_names: list[x509.GeneralName] = [x509.DNSName(name) for name in dict.fromkeys(dns_names)]
         san_names.extend(x509.IPAddress(address) for address in dict.fromkeys(ip_names))
@@ -705,12 +816,73 @@ class KubernetesAPIProxy:
                     self._reference_results[key] = hidden
                 return self._reference_results[key]
 
+            def _request_target(self, path: str) -> dict | None:
+                """Read the object a request names, once per request."""
+                object_path = _object_path(path)
+                if object_path not in self._target_objects:
+                    self._target_objects[object_path] = self._read_object(object_path)
+                return self._target_objects[object_path]
+
+            def _refused_hidden_target(self, path: str) -> bool:
+                """Refuse a request for an object the policy hides, before it is forwarded.
+
+                Returns whether a response has already been sent. A failed
+                policy read also sends one: the proxy must not forward a
+                request whose target it cannot judge.
+                """
+                try:
+                    target = self._request_target(path)
+                except Exception:
+                    logger.exception("Could not read the object a Kubernetes request names")
+                    self.send_error(502, "Bad Gateway: Could not read resource state")
+                    return True
+                if target is None or not self._is_hidden_resource(target):
+                    return False
+                # Give the refusal the response filter already gives this object.
+                if _is_event_object(target):
+                    self.send_error(404, "Not Found")
+                else:
+                    self.send_error(403, "Forbidden: Access to this resource is not allowed")
+                return True
+
+            def _is_hidden_endpoint_target(self, entry: dict, namespace: str) -> bool:
+                """Return whether an endpoint entry points at a pod the policy hides."""
+                target = entry.get("targetRef")
+                if not isinstance(target, dict) or target.get("kind") != "Pod":
+                    return False
+                return self._is_hidden_reference(
+                    {
+                        # Kubernetes writes this reference without an apiVersion,
+                        # and can omit the namespace the slice already carries.
+                        "apiVersion": target.get("apiVersion") or "v1",
+                        "kind": "Pod",
+                        "namespace": target.get("namespace") or namespace,
+                        "name": target.get("name"),
+                        "uid": target.get("uid"),
+                    }
+                )
+
+            def _hide_endpoint_targets(self, data: dict, path: str) -> dict:
+                """Remove endpoint entries that name a hidden pod, from any response shape."""
+                api_resource, _ = _resource_request(path)
+                if api_resource not in ENDPOINT_RESOURCES:
+                    return data
+                if isinstance(data.get("items"), list):
+                    objects = [item for item in data["items"] if isinstance(item, dict)]
+                elif isinstance(data.get("rows"), list):
+                    objects = [row["object"] for row in data["rows"] if isinstance(row.get("object"), dict)]
+                else:
+                    objects = [data]
+                for obj in objects:
+                    _strip_hidden_endpoint_entries(obj, api_resource, self._is_hidden_endpoint_target)
+                return data
+
             def _is_hidden_resource(self, obj: dict) -> bool:
                 hidden = is_hidden_resource(
                     obj, hidden_namespaces, hidden_labels, is_hidden_reference=self._is_hidden_reference
                 )
                 uid = (obj.get("metadata") or {}).get("uid")
-                if uid and obj.get("kind") != "Event" and "involvedObject" not in obj and "regarding" not in obj:
+                if uid and not _is_event_object(obj):
                     with reference_lock:
                         reference_visibility[uid] = hidden
                         reference_visibility.move_to_end(uid)
@@ -720,12 +892,12 @@ class KubernetesAPIProxy:
 
             def _validate_mutation(self, path, method, body, content_type):
                 resource, name = _resource_request(path)
-                if method not in {"POST", "PUT", "PATCH", "DELETE"}:
+                if method not in MUTATING_METHODS:
                     return None
                 if resource in WORKLOAD_RESOURCES and method != "DELETE" and body:
                     current = None
                     if restrict_network_access and name and method in {"PUT", "PATCH"}:
-                        current = self._read_object(_object_path(path))
+                        current = self._request_target(path)
                     return _inspect_workload_request(
                         path,
                         method,
@@ -740,7 +912,7 @@ class KubernetesAPIProxy:
                     and resource in CALICO_POLICY_RESOURCES
                 ):
                     return None
-                current = self._read_object(_object_path(path)) if name else None
+                current = self._request_target(path) if name else None
                 candidates = [current] if current else []
                 if method != "DELETE":
                     data = _decode_mutation(body or b"{}", content_type)
@@ -774,6 +946,7 @@ class KubernetesAPIProxy:
             def _proxy_request(self, method: str):
                 """Proxy request to upstream API and filter response."""
                 self._reference_results = {}
+                self._target_objects: dict[str, dict | None] = {}
                 path = self.path
 
                 if not is_valid_bearer_token(self.headers.get("Authorization"), agent_token):
@@ -796,17 +969,23 @@ class KubernetesAPIProxy:
                     self.send_error(403, "Forbidden: Proxying through a workload's status is not allowed")
                     return
 
-                if restrict_network_access and _is_exec_or_attach_request(path):
-                    _, name = _resource_request(path)
-                    target = self._read_object(_object_path(path)) if name else None
-                    if target and workload_network_settings("pods", target).get("hostNetwork"):
-                        self.send_error(403, "Forbidden: Cannot exec into a host-network pod")
-                        return
-
                 # Block direct access to hidden namespaces
                 if _is_hidden_namespace_request(path, hidden_namespaces):
                     self.send_error(404, "Not Found")
                     return
+
+                if _is_reach_in_subresource_request(path):
+                    if self._refused_hidden_target(path):
+                        return
+                    target = self._request_target(path)
+                    if (
+                        restrict_network_access
+                        and _is_exec_or_attach_request(path)
+                        and target
+                        and workload_network_settings("pods", target).get("hostNetwork")
+                    ):
+                        self.send_error(403, "Forbidden: Cannot exec into a host-network pod")
+                        return
 
                 # A Helm release Secret is benchmark source data, not runtime
                 # evidence. Block direct access before forwarding so an agent
@@ -862,6 +1041,16 @@ class KubernetesAPIProxy:
                 if workload_inspection == "unsupported":
                     self.send_error(415, "Unsupported Media Type: Workload request body cannot be inspected")
                     return
+
+                # Kubernetes applies a mutation before it answers, so the
+                # response filter's 403 arrives after the hidden object is
+                # already changed or gone. Decide visibility here instead,
+                # reusing the read the checks above may already have done.
+                if _is_object_mutation(path, method) and self._refused_hidden_target(path):
+                    return
+
+                if _is_collection_delete(path, method):
+                    path = _visible_collection_path(path, hidden_labels)
 
                 # Forward request to upstream
                 try:
@@ -964,7 +1153,7 @@ class KubernetesAPIProxy:
                                 return None
                             if self._is_hidden_resource(obj):
                                 return None
-                            event["object"] = sanitize_visible_resource(obj)
+                            event["object"] = self._hide_endpoint_targets(sanitize_visible_resource(obj), path)
                             return event
 
                         try:
@@ -1036,17 +1225,18 @@ class KubernetesAPIProxy:
                                     self.send_error(404, "Not Found")
                                     conn.close()
                                     return
-                                response_body = json.dumps(data).encode()
+                                response_body = json.dumps(self._hide_endpoint_targets(data, path)).encode()
                             elif filter_type is None and self._is_hidden_resource(data):
                                 # Block direct access to individual hidden resources
-                                if data.get("kind") == "Event" or "involvedObject" in data or "regarding" in data:
+                                if _is_event_object(data):
                                     self.send_error(404, "Not Found")
                                 else:
                                     self.send_error(403, "Forbidden: Access to this resource is not allowed")
                                 conn.close()
                                 return
                             else:
-                                response_body = json.dumps(sanitize_visible_resource(data)).encode()
+                                visible = self._hide_endpoint_targets(sanitize_visible_resource(data), path)
+                                response_body = json.dumps(visible).encode()
                         except json.JSONDecodeError:
                             if requires_json:
                                 self.send_error(502, "Bad Gateway: Kubernetes returned invalid JSON")
@@ -1130,6 +1320,11 @@ class KubernetesAPIProxy:
                 os.unlink(self._agent_kubeconfig_path)
             self._agent_kubeconfig_path = None
 
+    def _agent_server_host(self) -> str:
+        if self.advertise_host:
+            return self.advertise_host
+        return self.listen_host if self.listen_host in {"127.0.0.1", "::1", "localhost"} else "host.docker.internal"
+
     def generate_agent_kubeconfig(self, output_path: str | None = None) -> str:
         """
         Generate a kubeconfig file for agents that points to this proxy.
@@ -1148,9 +1343,7 @@ class KubernetesAPIProxy:
         # A non-loopback bind address is used for Docker agents. Use Docker's
         # stable host alias in their kubeconfig so the egress proxy can tunnel
         # this local HTTPS connection without inspecting or rewriting it.
-        server_host = (
-            self.listen_host if self.listen_host in {"127.0.0.1", "::1", "localhost"} else "host.docker.internal"
-        )
+        server_host = self._agent_server_host()
 
         kubeconfig = {
             "apiVersion": "v1",
@@ -1198,9 +1391,7 @@ class KubernetesAPIProxy:
 
     def get_proxy_url(self) -> str:
         """Get the URL of the proxy server."""
-        server_host = (
-            self.listen_host if self.listen_host in {"127.0.0.1", "::1", "localhost"} else "host.docker.internal"
-        )
+        server_host = self._agent_server_host()
         return f"https://{server_host}:{self.listen_port}"
 
 

@@ -30,6 +30,7 @@ from sregym.conductor.problems.psa_restricted_blocks_recreation import (
     PSARestrictedBlocksRecreation,
 )
 from sregym.service.apps.frappe.application import Frappe
+from sregym.state import write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -127,7 +128,7 @@ class ConfigMapDriftFrappe(Problem):
     def inject_fault(self):
         config = self._read_file(f"deploy/{self.faulty_service}")
         self.expected_keys = sorted(config)
-        state_file(self, "configmap-drift").write_text(json.dumps(self.expected_keys))
+        write_state(state_file(self, "configmap-drift"), json.dumps(self.expected_keys))
         drifted = {k: v for k, v in config.items() if k not in self.DROPPED_KEYS}
         apply_manifest(
             self,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sregym.conductor.oracles.incident_arena import CheckResult
+from sregym.conductor.oracles.scenario import CheckResult
 from sregym.conductor.problems.apps.frappe.faults import FrappeLeg, SiteGrantRevocation
 from sregym.service.apps.frappe.operations import (
     PROTECTED_GLOBALS,
@@ -14,7 +14,7 @@ from sregym.service.apps.frappe.operations import (
 
 
 class FrappeScopeGuard(FrappeLeg):
-    """Incident Arena's stable probes plus 'no worker scaling'.
+    """The task's stable probes plus 'no worker scaling'.
 
     Captured before injection; any protected MariaDB global or privilege row
     not owned by one of the problem's legs, the DocType table, and the replica

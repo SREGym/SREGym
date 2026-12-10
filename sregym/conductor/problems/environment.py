@@ -34,7 +34,7 @@ PROPAGATION_S = 60
 
 
 def make_app(app_name: str):
-    """Build an Incident Arena app with its continuous, fault-free load profile."""
+    """Build a chart app with its continuous, fault-free load profile."""
     if app_name not in LOAD_PROFILES:
         raise ValueError(f"Unsupported load profile: {app_name} (expected one of {sorted(LOAD_PROFILES)})")
     app = AppRegistry().get_app_instance(app_name)

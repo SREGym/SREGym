@@ -120,6 +120,29 @@ class Oracle(ABC):
         owners = getattr(pod.metadata, "owner_references", None) or []
         return pod.status.phase == "Succeeded" and any(getattr(owner, "kind", None) == "Job" for owner in owners)
 
+    @staticmethod
+    def is_unowned_pod(pod) -> bool:
+        """A pod nothing owns is not part of a workload any oracle grades.
+
+        Every workload a problem deploys creates its pods through a controller
+        -- Deployment, StatefulSet, DaemonSet, Job -- and a controller always
+        stamps its pods with an ownerReference. A pod with none was created by
+        hand. In a graded namespace that is the agent's ``kubectl run`` debug
+        shell, SREGym's own ``locust-fetcher`` and ``application-client``
+        helpers, or a probe pod an oracle left behind.
+
+        None of those is the application, and an unready one used to produce
+        ``pods_not_ready``, so an agent that left a debug pod behind -- an
+        ordinary thing to do while investigating -- failed the grade on its own
+        diagnostics.
+
+        Deliberately "no ownerReference at all" rather than "no *controller*
+        ownerReference": the narrower rule cannot accidentally exempt a pod that
+        something else manages, such as a static pod (owned by its Node) or one
+        an operator created directly.
+        """
+        return not (getattr(pod.metadata, "owner_references", None) or [])
+
     def pods_unready(self, pods, **detail) -> dict | None:
         """Return a verdict for the first unhealthy pod or container, else None.
 
@@ -131,6 +154,11 @@ class Oracle(ABC):
         place, which is the part that drifts: the same symptom reported as four
         different reasons would be worse than not reporting it.
 
+        Completed Job pods and pods nothing owns are skipped: the first is a
+        normal terminal state, the second is not a workload this grades. Every
+        other pod is graded, label-filtered sets included, because an
+        application pod always has a controller above it.
+
         Always ``pods_not_ready`` and therefore ambiguous. A pod that will not
         run may be the agent's collateral damage or a node that cannot host it,
         and nothing observable here separates those.
@@ -138,6 +166,9 @@ class Oracle(ABC):
         for pod in pods:
             pod_name = pod.metadata.name
             if self.is_completed_job_pod(pod):
+                continue
+            if self.is_unowned_pod(pod):
+                print(f"Ignoring pod {pod_name}: nothing owns it, so it is not part of a graded workload")
                 continue
             if pod.status.phase != "Running":
                 print(f"❌ Pod {pod_name} is in phase: {pod.status.phase}")
@@ -165,3 +196,22 @@ class Oracle(ABC):
     def evaluate(self, solution, trace, duration) -> dict:
         """Evaluate a solution."""
         pass
+
+    def evaluate_fault_readiness(self) -> dict:
+        """Confirm the injected fault is live, before the agent is let in.
+
+        Harbor gates the agent on this (``harbor/backend.py``): it must return
+        a verdict in the same shape as ``evaluate()``, failing while the fault
+        is present. Measuring is the only way most oracles can tell, so the
+        default *is* ``evaluate()`` -- which is sound because a mitigation
+        oracle's ``evaluate()`` is already required to be re-runnable: the
+        problem validator polls it until it fails, and Harbor polls it again
+        after the reference recovery until it passes.
+
+        Override this only to reach the same conclusion more cheaply, never to
+        weaken the gate. Anything an oracle must do exactly once, at the end of
+        the attempt, belongs in ``Problem.end_attempt()`` instead: an oracle
+        that stops the problem's background workload here, or in ``evaluate``,
+        hands the agent a cluster the problem does not describe.
+        """
+        return self.evaluate()

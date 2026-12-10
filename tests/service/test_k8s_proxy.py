@@ -6,6 +6,7 @@ import ssl
 import threading
 import time
 from datetime import timedelta
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import yaml
@@ -15,6 +16,7 @@ from kubernetes import config
 from sregym.service.agent_visibility_policy import (
     HELM_RELEASE_SECRET_NAME_PREFIX,
     HELM_RELEASE_SECRET_TYPE,
+    HIDDEN_LABELS,
     filter_resource_list,
     is_helm_release_secret,
     sanitize_visible_resource,
@@ -85,19 +87,28 @@ class FakeResponse:
 
 class FakeHTTPSConnection:
     requests: list[tuple[str, str, dict[str, str]]] = []
+    #: Request bodies, in step with ``requests``: a mutation that is refused
+    #: before it is forwarded must leave nothing here.
+    bodies: list[bytes | None] = []
     response = FakeResponse(b"{}")
     responses: dict[str, FakeResponse] = {}
     sock: socket.socket | None = None
 
     def __init__(self, *args, **kwargs):
-        self.sock = type(self).sock
+        self.sock = None
 
     def request(self, method: str, path: str, body=None, headers=None):
         self.path = path
         self.requests.append((method, path, headers or {}))
+        self.bodies.append(body)
 
     def getresponse(self) -> FakeResponse:
-        return self.responses.get(self.path, self.response)
+        response = self.responses.get(self.path, self.response)
+        # Only an upgraded response hands its socket to the caller, so a policy
+        # read on another connection never closes the relayed one.
+        if response.status == 101:
+            self.sock = type(self).sock
+        return response
 
     def close(self):
         if self.sock is not None:
@@ -108,6 +119,7 @@ class FakeHTTPSConnection:
 @pytest.fixture
 def proxy(monkeypatch):
     FakeHTTPSConnection.requests = []
+    FakeHTTPSConnection.bodies = []
     FakeHTTPSConnection.response = FakeResponse(b"{}")
     FakeHTTPSConnection.responses = {}
     FakeHTTPSConnection.sock = None
@@ -750,6 +762,12 @@ def test_streams_arrive_before_upstream_closes_and_watch_hides_resources(proxy, 
     upstream_response = http.client.HTTPResponse(upstream_reader)
     upstream_response.begin()
     FakeHTTPSConnection.response = upstream_response
+    # The proxy reads the pod on its own connection before it forwards a log stream.
+    FakeHTTPSConnection.responses = {
+        "/api/v1/namespaces/default/pods/api": FakeResponse(
+            json.dumps({"kind": "Pod", "metadata": {"name": "api", "namespace": "default"}}).encode()
+        )
+    }
     path = "/api/v1/pods?watch=true" if watch else "/api/v1/namespaces/default/pods/api/log?follow=true"
     try:
         with (
@@ -893,9 +911,10 @@ def test_filtered_proxy_blocks_exec_into_a_host_network_pod(proxy):
     proxy.start()
     FakeHTTPSConnection.response = FakeResponse(json.dumps({"spec": {"hostNetwork": True}}).encode())
 
-    status, _, _ = request(proxy, "/api/v1/namespaces/kube-system/pods/calico-node-abcde/exec?command=sh")
+    status, _, body = request(proxy, "/api/v1/namespaces/kube-system/pods/calico-node-abcde/exec?command=sh")
 
     assert status == 403
+    assert b"Cannot exec into a host-network pod" in body
     assert [(method, p) for method, p, _ in FakeHTTPSConnection.requests] == [
         ("GET", "/api/v1/namespaces/kube-system/pods/calico-node-abcde")
     ]
@@ -911,6 +930,484 @@ def test_filtered_proxy_allows_exec_into_an_ordinary_pod(proxy):
 
     assert status == 200
     assert [method for method, _, _ in FakeHTTPSConnection.requests] == ["GET", "GET"]
+
+
+HIDDEN_POD_PATH = "/api/v1/namespaces/astronomy-shop/pods/hidden-provider-abcde"
+VISIBLE_POD_PATH = "/api/v1/namespaces/astronomy-shop/pods/frontend-abcde"
+# Every subresource that reaches inside the running pod rather than reading its API record.
+REACH_IN_REQUESTS = [
+    ("GET", "{pod}/exec?command=sh"),
+    ("GET", "{pod}/attach?stdin=true"),
+    ("POST", "{pod}/portforward?ports=8080"),
+    ("GET", "{pod}/log?container=main"),
+    ("GET", "{pod}/log?follow=true"),
+    ("PATCH", "{pod}/ephemeralcontainers"),
+]
+EPHEMERAL_CONTAINER_PATCH = json.dumps(
+    {"spec": {"ephemeralContainers": [{"name": "debug", "image": "busybox", "command": ["sh"]}]}}
+).encode()
+
+
+def pod(name: str, labels: dict[str, str] | None = None) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": "astronomy-shop",
+            "uid": f"uid-{name}",
+            "labels": labels or {"app": "frontend"},
+        },
+        "spec": {"containers": [{"name": "main"}]},
+    }
+
+
+def reach_in(proxy, method: str, template: str, pod_path: str):
+    """Send one reach-in subresource request against the pod at pod_path."""
+    body = EPHEMERAL_CONTAINER_PATCH if method == "PATCH" else None
+    headers = {"Content-Type": "application/strategic-merge-patch+json"} if body else None
+    return request(proxy, template.format(pod=pod_path), method=method, headers=headers, body=body)
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize(("method", "template"), REACH_IN_REQUESTS)
+def test_subresources_that_reach_into_a_hidden_pod_are_refused(proxy, restricted, method, template):
+    proxy.stop()
+    proxy.restrict_network_access = restricted
+    proxy.start()
+    FakeHTTPSConnection.responses = {
+        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("hidden-provider-abcde", {"app": "load-generator"})).encode())
+    }
+
+    status, _, body = reach_in(proxy, method, template, HIDDEN_POD_PATH)
+
+    assert status == 403
+    assert b"Access to this resource is not allowed" in body
+    # The policy decision must happen before anything reaches the pod.
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", HIDDEN_POD_PATH)]
+
+
+# A followed log stream needs a streaming upstream, which
+# test_streams_arrive_before_upstream_closes_and_watch_hides_resources covers instead.
+@pytest.mark.parametrize(
+    ("method", "template"),
+    [case for case in REACH_IN_REQUESTS if "follow" not in case[1]] + [("GET", "{pod}/proxy/metrics")],
+)
+def test_subresources_that_reach_into_a_visible_pod_are_forwarded(proxy, method, template):
+    FakeHTTPSConnection.responses = {VISIBLE_POD_PATH: FakeResponse(json.dumps(pod("frontend-abcde")).encode())}
+
+    status, _, _ = reach_in(proxy, method, template, VISIBLE_POD_PATH)
+
+    assert status == 200
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests][-1] == (method, template.format(pod=VISIBLE_POD_PATH))
+
+
+@pytest.mark.parametrize(("key", "value"), sorted((key, v) for key, values in HIDDEN_LABELS.items() for v in values))
+def test_exec_is_refused_for_every_label_the_policy_hides(proxy, key, value):
+    # A problem that hides a provider pod keeps the oracle's only evidence inside
+    # it, so a shell in that pod is a way to write the facts the oracle grades.
+    proxy.stop()
+    proxy.hidden_labels = HIDDEN_LABELS
+    proxy.start()
+    FakeHTTPSConnection.responses = {
+        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("hidden-provider-abcde", {key: value})).encode())
+    }
+
+    status, _, body = request(proxy, f"{HIDDEN_POD_PATH}/exec?command=sh")
+
+    assert status == 403
+    assert b"Access to this resource is not allowed" in body
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", HIDDEN_POD_PATH)]
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize(("method", "template"), REACH_IN_REQUESTS)
+def test_subresources_that_reach_into_a_pod_in_a_hidden_namespace_are_refused(proxy, restricted, method, template):
+    proxy.stop()
+    proxy.restrict_network_access = restricted
+    proxy.start()
+    # A Chaos Mesh daemon runs on the host network, which must not decide the refusal.
+    FakeHTTPSConnection.response = FakeResponse(json.dumps({"spec": {"hostNetwork": True}}).encode())
+
+    status, _, _ = reach_in(proxy, method, template, "/api/v1/namespaces/chaos-mesh/pods/chaos-daemon-abcde")
+
+    assert status == 404
+    assert FakeHTTPSConnection.requests == []
+
+
+def test_open_proxy_refuses_the_status_relay_subresource_of_a_hidden_pod(proxy):
+    FakeHTTPSConnection.responses = {
+        HIDDEN_POD_PATH: FakeResponse(json.dumps(pod("hidden-provider-abcde", {"app": "load-generator"})).encode())
+    }
+
+    status, _, body = request(proxy, f"{HIDDEN_POD_PATH}/proxy/metrics")
+
+    assert status == 403
+    assert b"Access to this resource is not allowed" in body
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", HIDDEN_POD_PATH)]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/apis/apiregistration.k8s.io/v1/apiservices/v1alpha1.chaos-mesh.org",
+        "/apis/apiregistration.k8s.io/v1/apiservices/v1alpha1.chaos-mesh.org/status",
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/chaos-mesh-validation/status",
+    ],
+)
+def test_hidden_cluster_scoped_objects_are_refused_including_their_subresources(proxy, path):
+    status, _, _ = request(proxy, path)
+
+    assert status == 404
+    assert FakeHTTPSConnection.requests == []
+
+
+# A hidden workload whose Service stays visible on purpose, because the agent
+# must still reach the Service. Kubernetes generates that Service's Endpoints
+# and EndpointSlice with no labels of their own, so the visibility policy finds
+# nothing to hide in them even though every entry names the hidden pod.
+PROVIDER_NAMESPACE = "astronomy-shop"
+HIDDEN_PROVIDER_POD = "hidden-provider-97f9f6776-6tb82"
+VISIBLE_MONITOR_POD = "delivery-monitor-5f4c7d9b-9xq2z"
+ENDPOINTS_PATH = f"/api/v1/namespaces/{PROVIDER_NAMESPACE}/endpoints/hidden-provider"
+ENDPOINTSLICE_PATH = f"/apis/discovery.k8s.io/v1/namespaces/{PROVIDER_NAMESPACE}/endpointslices/hidden-provider-x9k2p"
+
+
+def provider_pod(name: str, labels: dict[str, str]) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": PROVIDER_NAMESPACE, "uid": f"uid-{name}", "labels": labels},
+        "spec": {"containers": [{"name": "main"}]},
+    }
+
+
+def pod_path(name: str) -> str:
+    return f"/api/v1/namespaces/{PROVIDER_NAMESPACE}/pods/{name}"
+
+
+def serve_provider_pods() -> None:
+    """Serve the hidden provider pod and an ordinary pod in the same namespace."""
+    FakeHTTPSConnection.responses = {
+        pod_path(HIDDEN_PROVIDER_POD): FakeResponse(
+            json.dumps(provider_pod(HIDDEN_PROVIDER_POD, {"network-access": "restricted"})).encode()
+        ),
+        pod_path(VISIBLE_MONITOR_POD): FakeResponse(
+            json.dumps(provider_pod(VISIBLE_MONITOR_POD, {"app": "delivery-monitor"})).encode()
+        ),
+    }
+
+
+def endpoint_target(name: str) -> dict:
+    # Kubernetes writes this reference without an apiVersion.
+    return {"kind": "Pod", "name": name, "namespace": PROVIDER_NAMESPACE, "uid": f"uid-{name}"}
+
+
+def endpoints_object(*pod_names: str) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Endpoints",
+        "metadata": {"name": "hidden-provider", "namespace": PROVIDER_NAMESPACE},
+        "subsets": [
+            {
+                "addresses": [
+                    {"ip": f"10.42.0.{index + 10}", "nodeName": "worker", "targetRef": endpoint_target(name)}
+                    for index, name in enumerate(pod_names)
+                ],
+                "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+            }
+        ],
+    }
+
+
+def endpointslice_object(*pod_names: str) -> dict:
+    return {
+        "apiVersion": "discovery.k8s.io/v1",
+        "kind": "EndpointSlice",
+        "metadata": {
+            "name": "hidden-provider-x9k2p",
+            "namespace": PROVIDER_NAMESPACE,
+            "labels": {"kubernetes.io/service-name": "hidden-provider"},
+        },
+        "addressType": "IPv4",
+        "endpoints": [
+            {
+                "addresses": [f"10.42.0.{index + 10}"],
+                "conditions": {"ready": True},
+                "nodeName": "worker",
+                "targetRef": endpoint_target(name),
+            }
+            for index, name in enumerate(pod_names)
+        ],
+        "ports": [{"name": "http", "port": 8080}],
+    }
+
+
+ENDPOINT_KINDS = {
+    "endpoints": (ENDPOINTS_PATH, endpoints_object),
+    "endpointslices": (ENDPOINTSLICE_PATH, endpointslice_object),
+}
+
+
+def endpoint_entries(resource: str, obj: dict) -> list[dict]:
+    """Return the per-pod entries of an endpoint object, whichever kind it is."""
+    if resource == "endpointslices":
+        return obj.get("endpoints") or []
+    return [address for subset in obj.get("subsets") or [] for address in subset.get("addresses") or []]
+
+
+def read_endpoint_object(proxy, resource: str, shape: str, payload: dict) -> dict:
+    """Read one endpoint object through the response shape an agent's command produces."""
+    path, _ = ENDPOINT_KINDS[resource]
+    headers = None
+    if shape == "list":
+        # Kubernetes omits apiVersion and kind from the items of a list.
+        item = {key: value for key, value in payload.items() if key not in {"apiVersion", "kind"}}
+        payload = {"apiVersion": "v1", "kind": "EndpointsList", "items": [item]}
+        path = path.rsplit("/", 1)[0]
+    elif shape == "table":
+        payload = {
+            "kind": "Table",
+            "columnDefinitions": [{"name": "Name"}, {"name": "Endpoints"}],
+            "rows": [{"cells": ["hidden-provider", "10.42.0.10:8080"], "object": payload}],
+        }
+        headers = {"Accept": "application/json;as=Table;v=v1;g=meta.k8s.io,application/json"}
+    FakeHTTPSConnection.response = FakeResponse(json.dumps(payload).encode())
+    status, _, body = request(proxy, path, headers=headers)
+    assert status == 200
+    result = json.loads(body)
+    if shape == "list":
+        return result["items"][0]
+    if shape == "table":
+        return result["rows"][0]["object"]
+    return result
+
+
+@pytest.mark.parametrize("resource", sorted(ENDPOINT_KINDS))
+@pytest.mark.parametrize("shape", ["direct", "list", "table"])
+def test_endpoint_entries_never_name_a_pod_the_policy_hides(proxy, resource, shape):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+    _, build = ENDPOINT_KINDS[resource]
+
+    result = read_endpoint_object(proxy, resource, shape, build(HIDDEN_PROVIDER_POD, VISIBLE_MONITOR_POD))
+
+    assert HIDDEN_PROVIDER_POD not in json.dumps(result)
+    assert [entry["targetRef"] for entry in endpoint_entries(resource, result)] == [
+        endpoint_target(VISIBLE_MONITOR_POD)
+    ]
+    # Only the hidden entry goes; the object itself and its ports stay.
+    assert result["metadata"]["namespace"] == PROVIDER_NAMESPACE
+    assert result["ports" if resource == "endpointslices" else "subsets"]
+
+
+@pytest.mark.parametrize("resource", sorted(ENDPOINT_KINDS))
+@pytest.mark.parametrize("shape", ["direct", "list", "table"])
+def test_endpoints_of_an_ordinary_service_are_unchanged(proxy, resource, shape):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+    _, build = ENDPOINT_KINDS[resource]
+    payload = build(VISIBLE_MONITOR_POD)
+
+    result = read_endpoint_object(proxy, resource, shape, copy.deepcopy(payload))
+
+    expected = payload if shape != "list" else {k: v for k, v in payload.items() if k not in {"apiVersion", "kind"}}
+    assert result == expected
+
+
+@pytest.mark.parametrize("resource", sorted(ENDPOINT_KINDS))
+def test_an_endpoint_object_whose_targets_are_all_hidden_looks_empty(proxy, resource):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+    _, build = ENDPOINT_KINDS[resource]
+
+    result = read_endpoint_object(proxy, resource, "direct", build(HIDDEN_PROVIDER_POD))
+
+    assert HIDDEN_PROVIDER_POD not in json.dumps(result)
+    assert endpoint_entries(resource, result) == []
+    # Kubernetes never reports a subset of ports with no address behind it.
+    assert result.get("subsets", []) == []
+
+
+def test_resolving_endpoint_targets_costs_one_read_per_pod(proxy):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+    items = [
+        {key: value for key, value in obj.items() if key not in {"apiVersion", "kind"}}
+        for obj in (
+            endpoints_object(HIDDEN_PROVIDER_POD, VISIBLE_MONITOR_POD),
+            endpoints_object(VISIBLE_MONITOR_POD, HIDDEN_PROVIDER_POD),
+        )
+    ]
+    FakeHTTPSConnection.response = FakeResponse(json.dumps({"kind": "EndpointsList", "items": items}).encode())
+
+    status, _, body = request(proxy, f"/api/v1/namespaces/{PROVIDER_NAMESPACE}/endpoints")
+
+    assert status == 200 and HIDDEN_PROVIDER_POD not in body.decode()
+    # Four entries name two pods, and the request-wide cache reads each one once.
+    reads = [path for method, path, _ in FakeHTTPSConnection.requests if method == "GET" and "/pods/" in path]
+    assert sorted(reads) == sorted([pod_path(HIDDEN_PROVIDER_POD), pod_path(VISIBLE_MONITOR_POD)])
+
+
+def test_watched_endpoints_never_name_a_pod_the_policy_hides(proxy):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    upstream_reader, upstream_writer = socket.socketpair()
+    finish = threading.Event()
+    event = {"type": "MODIFIED", "object": endpoints_object(HIDDEN_PROVIDER_POD, VISIBLE_MONITOR_POD)}
+    frame = (json.dumps(event) + "\n").encode()
+
+    def produce():
+        upstream_writer.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        upstream_writer.sendall(f"{len(frame):x}\r\n".encode() + frame + b"\r\n")
+        finish.wait(3)
+        upstream_writer.sendall(b"0\r\n\r\n")
+
+    producer = threading.Thread(target=produce, daemon=True)
+    producer.start()
+    upstream_response = http.client.HTTPResponse(upstream_reader)
+    upstream_response.begin()
+    FakeHTTPSConnection.response = upstream_response
+    serve_provider_pods()
+    try:
+        with (
+            socket.create_connection(("127.0.0.1", proxy.server.server_address[1]), timeout=2) as raw,
+            ssl._create_unverified_context().wrap_socket(raw, server_hostname="localhost") as connection,
+        ):
+            connection.sendall(
+                f"GET /api/v1/namespaces/{PROVIDER_NAMESPACE}/endpoints?watch=true HTTP/1.1\r\n"
+                f"Host: localhost\r\nAuthorization: Bearer {proxy._agent_token}\r\nConnection: close\r\n\r\n".encode()
+            )
+            response = http.client.HTTPResponse(connection)
+            response.begin()
+            line = response.readline()
+            assert response.status == 200
+            streamed = json.loads(line)
+            assert HIDDEN_PROVIDER_POD not in line.decode()
+            assert [entry["targetRef"] for entry in endpoint_entries("endpoints", streamed["object"])] == [
+                endpoint_target(VISIBLE_MONITOR_POD)
+            ]
+            finish.set()
+            assert response.read() == b""
+    finally:
+        finish.set()
+        producer.join(3)
+        upstream_reader.close()
+        upstream_writer.close()
+
+
+# Every verb that changes the object its path names. A mutation that is
+# forwarded has already taken effect by the time a response filter sees it.
+OBJECT_MUTATIONS = [
+    ("DELETE", None, None),
+    (
+        "PATCH",
+        "application/strategic-merge-patch+json",
+        json.dumps({"metadata": {"labels": {"owner": "agent"}}}).encode(),
+    ),
+    ("PUT", "application/json", json.dumps(provider_pod(HIDDEN_PROVIDER_POD, {})).encode()),
+]
+
+
+def mutate(proxy, path: str, method: str, content_type: str | None, body: bytes | None):
+    headers = {"Content-Type": content_type} if content_type else None
+    return request(proxy, path, method=method, headers=headers, body=body)
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize(("method", "content_type", "body"), OBJECT_MUTATIONS)
+def test_mutating_a_hidden_object_never_reaches_upstream(proxy, restricted, method, content_type, body):
+    proxy.stop()
+    proxy.restrict_network_access = restricted
+    proxy.start()
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+
+    status, _, response_body = mutate(proxy, pod_path(HIDDEN_PROVIDER_POD), method, content_type, body)
+
+    assert status == 403
+    assert b"Access to this resource is not allowed" in response_body
+    # Only the proxy's own policy read reaches Kubernetes.
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", pod_path(HIDDEN_PROVIDER_POD))]
+
+
+def test_evicting_a_hidden_pod_never_reaches_upstream(proxy):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+    eviction = json.dumps({"apiVersion": "policy/v1", "kind": "Eviction"}).encode()
+
+    status, _, response_body = mutate(
+        proxy, f"{pod_path(HIDDEN_PROVIDER_POD)}/eviction", "POST", "application/json", eviction
+    )
+
+    assert status == 403
+    assert b"Access to this resource is not allowed" in response_body
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", pod_path(HIDDEN_PROVIDER_POD))]
+
+
+@pytest.mark.parametrize(("method", "content_type", "body"), OBJECT_MUTATIONS)
+def test_mutating_an_object_in_a_hidden_namespace_never_reaches_upstream(proxy, method, content_type, body):
+    status, _, _ = mutate(proxy, "/api/v1/namespaces/chaos-mesh/pods/chaos-daemon-abcde", method, content_type, body)
+
+    assert status == 404
+    assert FakeHTTPSConnection.requests == []
+
+
+@pytest.mark.parametrize("method", ["DELETE", "PATCH", "PUT"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/apis/apiregistration.k8s.io/v1/apiservices/v1alpha1.chaos-mesh.org",
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/chaos-mesh-validation",
+    ],
+)
+def test_mutating_a_hidden_cluster_scoped_object_never_reaches_upstream(proxy, method, path):
+    status, _, _ = mutate(proxy, path, method, "application/json", b"{}" if method != "DELETE" else None)
+
+    assert status == 404
+    assert FakeHTTPSConnection.requests == []
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize(("method", "content_type", "body"), OBJECT_MUTATIONS)
+def test_mutating_an_ordinary_object_still_reaches_upstream(proxy, restricted, method, content_type, body):
+    proxy.stop()
+    proxy.restrict_network_access = restricted
+    proxy.start()
+    proxy.hidden_labels["network-access"] = {"restricted"}
+    serve_provider_pods()
+
+    status, _, _ = mutate(proxy, pod_path(VISIBLE_MONITOR_POD), method, content_type, body)
+
+    assert status == 200
+    assert (method, pod_path(VISIBLE_MONITOR_POD)) == FakeHTTPSConnection.requests[-1][:2]
+    assert FakeHTTPSConnection.bodies[-1] == body
+
+
+def test_a_collection_delete_cannot_sweep_a_pod_the_policy_hides(proxy):
+    proxy.hidden_labels["network-access"] = {"restricted"}
+
+    status, _, _ = mutate(
+        proxy, f"/api/v1/namespaces/{PROVIDER_NAMESPACE}/pods?labelSelector=tier%3Dbackend", "DELETE", None, None
+    )
+
+    assert status == 200
+    method, forwarded, _ = FakeHTTPSConnection.requests[-1]
+    selector = parse_qs(urlsplit(forwarded).query)["labelSelector"][0]
+    assert method == "DELETE"
+    assert selector.startswith("tier=backend,")
+    assert "network-access notin (restricted)" in selector
+    assert "app notin (load-generator)" in selector
+
+
+def test_a_collection_delete_of_ordinary_pods_still_reaches_upstream(proxy):
+    status, _, _ = mutate(proxy, "/api/v1/namespaces/default/pods?labelSelector=app%3Dprobe", "DELETE", None, None)
+
+    assert status == 200
+    method, forwarded, _ = FakeHTTPSConnection.requests[-1]
+    assert method == "DELETE" and urlsplit(forwarded).path == "/api/v1/namespaces/default/pods"
+    assert "app=probe" in parse_qs(urlsplit(forwarded).query)["labelSelector"][0]
 
 
 def test_ordinary_secret_remains_accessible(proxy):
@@ -940,6 +1437,12 @@ def test_protocol_upgrade_relays_buffered_and_subsequent_bytes_in_both_direction
         ],
         fp=upstream_reader,
     )
+    # The proxy reads the pod on its own connection before it forwards the upgrade.
+    FakeHTTPSConnection.responses = {
+        "/api/v1/namespaces/default/pods/example": FakeResponse(
+            json.dumps({"kind": "Pod", "metadata": {"name": "example", "namespace": "default"}}).encode()
+        )
+    }
     upstream_side.sendall(b"early server frame")
     assert upstream_reader.peek(18) == b"early server frame"
 
@@ -982,7 +1485,7 @@ def test_protocol_upgrade_relays_buffered_and_subsequent_bytes_in_both_direction
             upstream_side.sendall(b"server frame")
             assert response.fp.read1(12) == b"server frame"
 
-            _, _, forwarded_headers = FakeHTTPSConnection.requests[0]
+            _, _, forwarded_headers = FakeHTTPSConnection.requests[-1]
             assert forwarded_headers["Connection"] == "Upgrade"
             assert forwarded_headers["Upgrade"] == upgrade_protocol
             assert forwarded_headers["Sec-WebSocket-Key"] == "dGhlIHNhbXBsZSBub25jZQ=="

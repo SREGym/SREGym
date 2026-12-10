@@ -164,6 +164,26 @@ class WindowVerdict:
     def to_dict(self) -> dict:
         return asdict(self)
 
+    @property
+    def violation_outlives_the_gaps(self) -> bool:
+        """A decisive violation that the time we failed to measure cannot explain away.
+
+        A gap removes observations; it cannot invent failing ones. So an incomplete
+        window still proves a violation -- unless the gap is at the *end*, because a
+        repair that landed in that gap would look exactly like this. Everything
+        earlier is already covered by ``violated``, which needs the last measured
+        round, and three in five of all of them, to have missed the SLO.
+
+        Without this, a no-op left an application answering two thirds of its
+        requests with errors for five straight minutes, and the grade was
+        "cannot tell" because one interior gap ran 6 s against an allowance of 4.
+        """
+        if not self.violated:
+            return False
+        coverage = self.coverage or {}
+        trailing = coverage.get("trailing_gap_s")
+        return trailing is not None and trailing <= coverage.get("gap_allowance_s", 0.0)
+
 
 @dataclass
 class MeasurementWindow:

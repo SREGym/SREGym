@@ -156,6 +156,10 @@ def test_no_oracle_claims_a_harness_error_for_itself():
         "DataPlaneProgressOracle",
         # Slack Spine's index-lane port of DataPlaneProgressOracle; same table.
         "IndexLaneProgressOracle",
+        # The problem named no deployment to measure, so no check ran at all.
+        # Before it had a reason code this state crashed the oracle, which
+        # reached the same class by a worse route.
+        "ImbalanceMitigationOracle",
     }
     for name, table in _all_subclass_tables().items():
         if name in allowed:
@@ -293,9 +297,24 @@ class _Container:
         self.state = state or _State()
 
 
+class _Owner:
+    def __init__(self, kind="ReplicaSet", uid="rs"):
+        self.kind = kind
+        self.uid = uid
+        self.controller = True
+
+
 class _Pod:
-    def __init__(self, name, phase="Running", containers=()):
-        self.metadata = type("M", (), {"name": name})()
+    """An application pod, so owned by a controller.
+
+    Pods with no ownerReference are exempt from the readiness walk -- nothing
+    deploys them, so they are an agent's ``kubectl run`` shell or one of
+    SREGym's own helper pods. Tests for the walk itself need the graded shape.
+    """
+
+    def __init__(self, name, phase="Running", containers=(), owners=None):
+        owners = [_Owner()] if owners is None else owners
+        self.metadata = type("M", (), {"name": name, "owner_references": owners})()
         self.status = type("S", (), {"phase": phase, "container_statuses": list(containers)})()
 
 
@@ -365,6 +384,43 @@ def test_pods_with_no_container_statuses_do_not_crash(oracle):
     pod = _Pod("search-1")
     pod.status.container_statuses = None
     assert oracle.pods_unready([pod]) is None
+
+
+@pytest.mark.parametrize(
+    "pod",
+    [
+        _Pod("debug-shell", phase="Pending", owners=[]),
+        _Pod("debug-shell", phase="Failed", owners=[]),
+        _Pod("locust-fetcher", containers=[_Container("fetcher", ready=False)], owners=[]),
+    ],
+)
+def test_a_pod_nothing_owns_is_not_a_workload_this_grades(oracle, pod):
+    """An agent that leaves a ``kubectl run`` debug pod behind has done an
+    ordinary diagnostic thing, and used to fail the grade on it.
+
+    Every workload a problem deploys makes its pods through a controller, so a
+    pod with no ownerReference is the agent's own shell or one of SREGym's
+    helper pods. ``pods_not_ready`` is ambiguous, and an ambiguous verdict is
+    unscored, so this cost whole trials rather than points.
+    """
+    assert oracle.pods_unready([pod]) is None
+
+
+def test_a_broken_application_pod_still_fails_the_grade(oracle):
+    """Control: the exemption is about ownership, not about being broken.
+
+    Deployment, StatefulSet, DaemonSet and Job pods all carry an
+    ownerReference, so nothing the application runs is exempt here.
+    """
+    for kind in ("ReplicaSet", "StatefulSet", "DaemonSet", "Job"):
+        pod = _Pod("search-1", phase="Pending", owners=[_Owner(kind=kind)])
+        assert oracle.pods_unready([pod])["reason"] == "pods_not_ready"
+
+
+def test_an_unowned_pod_does_not_hide_a_broken_one_behind_it(oracle):
+    """Control: skipping is per pod, not a short circuit out of the walk."""
+    pods = [_Pod("debug-shell", phase="Failed", owners=[]), _Pod("search-1", phase="Pending")]
+    assert oracle.pods_unready(pods)["detail"]["pod"] == "search-1"
 
 
 # ----------------------------------------------------------------------------

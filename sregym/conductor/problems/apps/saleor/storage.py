@@ -18,6 +18,7 @@ from sregym.conductor.problems.apps.saleor.helpers import (
 )
 from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.environment import configure_port, make_app
+from sregym.state import write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -117,7 +118,7 @@ class LatentSectorErrorSaleor(Problem):
             timeout=600,
         )
         node, path = self._volume_location()
-        state_file(self, "latent-sector").write_text(json.dumps({"node": node, "path": path, "orders": orders}))
+        write_state(state_file(self, "latent-sector"), json.dumps({"node": node, "path": path, "orders": orders}))
         self._scale(0)
         script = f"""set -e
 cd "/host{path}"
