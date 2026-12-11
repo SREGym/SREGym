@@ -43,6 +43,7 @@ group "default" {
     "workspace-edge",
     "workspace-edge-releases",
     "workspace-mail",
+    "llm-model",
   ]
 }
 
@@ -81,6 +82,7 @@ group "publish" {
     "workspace-edge",
     "workspace-edge-releases",
     "workspace-mail",
+    "llm-model",
   ]
 }
 
@@ -143,6 +145,14 @@ group "train-ticket" {
     "train-ticket-alertsnitch-mysql",
     "train-ticket-deploy",
   ]
+}
+
+# The model llm_context_window_astronomy_shop serves, so pods need no internet
+# access to fetch it.
+target "llm-model" {
+  inherits = ["_common"]
+  context = "docker/apps/llm-model"
+  tags = ["${REGISTRY}/llm-model:${IMAGE_TAG}-qwen2.5-0.5b-instruct-q4_k_m"]
 }
 
 target "_common" {
