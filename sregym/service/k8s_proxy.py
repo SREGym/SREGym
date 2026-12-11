@@ -49,6 +49,7 @@ from sregym.service.agent_visibility_policy import (
     filter_namespace_list,
     filter_openapi_document,
     filter_resource_list,
+    is_collector_configuration,
     is_hidden_api_group,
     is_hidden_cluster_resource,
     is_hidden_resource,
@@ -785,7 +786,7 @@ class KubernetesAPIProxy:
                     return
 
                 if restrict_network_access and _is_cluster_egress_control_mutation(path, method):
-                    self.send_error(403, "Forbidden: cluster outbound policy changes are disabled in filtered mode")
+                    self.send_error(403, "Forbidden: cluster outbound policy changes are disabled")
                     return
 
                 if _is_node_proxy_request(path):
@@ -1038,8 +1039,16 @@ class KubernetesAPIProxy:
                                     return
                                 response_body = json.dumps(data).encode()
                             elif filter_type is None and self._is_hidden_resource(data):
-                                # Block direct access to individual hidden resources
-                                if data.get("kind") == "Event" or "involvedObject" in data or "regarding" in data:
+                                # Block direct access to individual hidden resources.
+                                # An object merely missing from list responses answers
+                                # as missing here too: a 403 on a guessed name would
+                                # confirm it exists and that something withholds it.
+                                if (
+                                    data.get("kind") == "Event"
+                                    or "involvedObject" in data
+                                    or "regarding" in data
+                                    or is_collector_configuration(data)
+                                ):
                                     self.send_error(404, "Not Found")
                                 else:
                                     self.send_error(403, "Forbidden: Access to this resource is not allowed")
@@ -1106,9 +1115,13 @@ class KubernetesAPIProxy:
         self.server = _TLSThreadingHTTPServer((self.listen_host, self.listen_port), FilteringProxyHandler, tls_context)
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
-        logger.info(f"Kubernetes API filtering proxy started on {self.listen_host}:{self.listen_port}")
-        logger.info(f"Hidden namespaces: {self.hidden_namespaces}")
-        logger.info(f"Hidden labels: {self.hidden_labels}")
+        # The agent reads this process's log stream: the MCP server runs in the
+        # visible ``sregym`` namespace and its ServiceAccount grants pods/log.
+        # Announcing the proxy's filter configuration there told the agent it
+        # was inside a benchmark, so the lifecycle names only an ordinary API
+        # proxy and never what it hides. Callers that want the configuration
+        # already hold ``hidden_namespaces`` and ``hidden_labels``.
+        logger.info(f"Kubernetes API proxy started on {self.listen_host}:{self.listen_port}")
 
     def stop(self):
         """Stop the proxy server."""
@@ -1116,7 +1129,7 @@ class KubernetesAPIProxy:
             self.server.shutdown()
             self.server = None
             self.server_thread = None
-            logger.info("Kubernetes API filtering proxy stopped")
+            logger.info("Kubernetes API proxy stopped")
 
         # Cleanup temp files
         for temp_file in self._temp_files:

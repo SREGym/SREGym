@@ -181,6 +181,11 @@ class Conductor:
         except BaseException:
             self.cluster_egress.stop()
             raise
+        # The proxy no longer announces what it hides, because the MCP server
+        # runs it where the agent can read its log. The Conductor's log is
+        # harness-side, so the detail belongs here instead.
+        self.logger.info(f"Proxy hides namespaces {sorted(self.k8s_proxy.hidden_namespaces)}")
+        self.logger.info(f"Proxy hides labels {self.k8s_proxy.hidden_labels}")
         self.logger.info(f"Agent kubeconfig generated at: {self._agent_kubeconfig_path}")
 
     def stop_k8s_proxy(self):

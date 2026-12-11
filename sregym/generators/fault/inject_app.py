@@ -25,6 +25,10 @@ from sregym.service.runtime_images import KAFKA_CLIENT_IMAGE, REDIS_CLIENT_IMAGE
 FEATURE_FLAG_EXPERIMENTAL_ROUTING_IMAGE = HOTEL_RESERVATION_APPLICATION_IMAGE
 KAFKA_OOM_TIMEOUT_SECONDS = 600
 KAFKA_OOM_POLL_SECONDS = 5
+# The Job is the incident's cause and the agent has to find and stop it, so it
+# stays beside the application. Only its name changes: one that states the fault
+# and the component it targets made `kubectl get jobs` the whole diagnosis.
+VALKEY_MEMORY_WRITER_JOB = "cache-key-writer"
 
 
 class ApplicationFaultInjector(FaultInjector):
@@ -291,7 +295,7 @@ class ApplicationFaultInjector(FaultInjector):
             "apiVersion": "batch/v1",
             "kind": "Job",
             "metadata": {
-                "name": "valkey-memory-flood",
+                "name": VALKEY_MEMORY_WRITER_JOB,
                 "namespace": self.namespace,
             },
             "spec": {
@@ -300,7 +304,7 @@ class ApplicationFaultInjector(FaultInjector):
                         "restartPolicy": "Never",
                         "containers": [
                             {
-                                "name": "flooder",
+                                "name": "writer",
                                 "image": REDIS_CLIENT_IMAGE,
                                 "command": [
                                     "python3",
@@ -323,7 +327,7 @@ class ApplicationFaultInjector(FaultInjector):
         batch_v1 = client.BatchV1Api()
         try:
             batch_v1.delete_namespaced_job(
-                name="valkey-memory-flood",
+                name=VALKEY_MEMORY_WRITER_JOB,
                 namespace=self.namespace,
                 propagation_policy="Foreground",
             )
