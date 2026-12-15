@@ -10,7 +10,13 @@ from sregym.conductor.problems.latent_recovery_triggered_cascading_failure_astro
 
 CATALOG = ["0PUK6V6EV0", "1YMWWN1N4O", "2ZYFJ3GM2N", "66VCHSJNUP", "OLJCESPC7Z"]
 SPECS = {
-    "recommendation": {"replicas": 3, "image": "demo:2.2.0-recommendation"},
+    "recommendation": {
+        "replicas": 3,
+        "image": "demo:2.2.0-recommendation",
+        "command": None,
+        "args": None,
+        "volume_mounts": ["/app/recommendation_server.py"],
+    },
     "product-catalog": {
         "replicas": 1,
         "image": "demo:2.2.0-product-catalog",
@@ -55,6 +61,7 @@ class FakeShop:
         self.answer = None
         self.unhealthy_windows = 0
         self.calls = []
+        self.listen_counts = []
 
     def guarded_specs(self):
         return {k: dict(v) for k, v in self.specs.items()}
@@ -77,6 +84,7 @@ class FakeShop:
         self.calls.append("release_client")
 
     def wait_until_listening(self, count, timeout_s):
+        self.listen_counts.append(count)
         if self.startup == "stalls" and self.restarted_at is not None:
             raise RuntimeError(f"fewer than {count} recommendation pods answering after {timeout_s:.0f}s")
         return 1.0
@@ -169,6 +177,39 @@ def test_scaling_recommendation_down_fails(clock):
     result = oracle_for(shop).evaluate()
     assert result["reason"] == "recommendation_scaled_down"
     assert "rollout_restart" not in shop.calls
+
+
+def test_rollback_to_stock_code_with_fewer_replicas_is_judged_on_restarts(clock):
+    shop = FakeShop(clock)
+    shop.specs["recommendation"].update(replicas=1, volume_mounts=[])
+    assert oracle_for(shop).evaluate()["success"]
+    assert set(shop.listen_counts) == {1}
+    assert "kill_all_pods" in shop.calls
+
+
+def test_rollback_to_stock_code_that_still_stalls_fails(clock):
+    shop = FakeShop(clock, startup="stalls")
+    shop.specs["recommendation"].update(replicas=1, volume_mounts=[])
+    assert oracle_for(shop).evaluate()["reason"] == "stalls_after_rollout_restart"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"image": "demo:custom-recommendation"},
+        {"command": ["python", "/opt/server.py"]},
+        {"args": ["--pool-size", "1"]},
+        {"volume_mounts": ["/app"]},
+        {"volume_mounts": ["/app/catalog_pool.py"]},
+        {"replicas": 0},
+    ],
+    ids=["image", "command", "args", "app_dir_mount", "other_app_file", "zero_replicas"],
+)
+def test_scaling_down_without_stock_code_fails(clock, change):
+    shop = FakeShop(clock)
+    shop.specs["recommendation"].update(replicas=1, volume_mounts=[])
+    shop.specs["recommendation"].update(change)
+    assert oracle_for(shop).evaluate()["reason"] == "recommendation_scaled_down"
 
 
 def test_scaling_recommendation_up_is_allowed(clock):

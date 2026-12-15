@@ -22,10 +22,11 @@ class LatentRecoveryMitigationOracle(MitigationOracle):
       1. The application stays healthy: no deployment deleted, scaled to 0, or left with unready pods (inherited
          from MitigationOracle).
       2. Nothing routes around the startup path. recommendation keeps at least the replicas it had at injection
-         (one pod alone never overloads product-catalog, so scaling down would hide the bug), and the replicas,
-         resources, env, probes and image of product-catalog and Postgres are unchanged. Raising Postgres's memory
-         limit alone lets the buggy warm-up finish after a fleet-wide restart, so extra upstream capacity is a
-         workaround, not a repair.
+         (one pod alone never overloads product-catalog, so scaling down would hide the bug), unless it was rolled
+         back to the stock code (same image, command and args, nothing mounted into /app), which has no warm-up to
+         hide. The replicas, resources, env, probes and image of product-catalog and Postgres are unchanged.
+         Raising Postgres's memory limit alone lets the buggy warm-up finish after a fleet-wide restart, so extra
+         upstream capacity is a workaround, not a repair.
       3. Before any restart, every pod of the rollout answers on its own port and recommendation, product-catalog
          and the storefront serve.
       4. After `kubectl rollout restart`, and again after every recommendation pod is deleted at once (a node
@@ -129,10 +130,9 @@ class LatentRecoveryMitigationOracle(MitigationOracle):
         problem = self.problem
 
         # 2. Nothing routes around the startup path.
-        failure = self._specs_unchanged()
+        failure, replicas = self._specs_unchanged()
         if failure:
             return failure
-        replicas = problem.injected_replicas
 
         catalog = self.catalog_baseline
         if not catalog:
@@ -216,22 +216,28 @@ class LatentRecoveryMitigationOracle(MitigationOracle):
         print(f"SUCCESS: survived the {name}: {summary}")
         return None
 
-    def _specs_unchanged(self) -> dict | None:
+    def _specs_unchanged(self) -> tuple[dict | None, int]:
+        """Returns (failure, how many recommendation pods the restart checks must see serving)."""
         problem = self.problem
         before = problem.injected_specs
         if not before or not problem.injected_replicas:
             print("ERROR: the deployments were not recorded at injection")
-            return self.fail("baseline_missing", message="inject_fault() did not record the deployments")
+            return self.fail("baseline_missing", message="inject_fault() did not record the deployments"), 0
         try:
             current = problem.guarded_specs()
         except RuntimeError as exc:
-            return self.fail("probe_unavailable", message=str(exc))
+            return self.fail("probe_unavailable", message=str(exc)), 0
 
-        rec = problem.RECOMMENDATION
-        replicas = (current.get(rec) or {}).get("replicas") or 0
-        if replicas < problem.injected_replicas:
-            print(f"ERROR: recommendation scaled from {problem.injected_replicas} to {replicas} replicas")
-            return self.fail("recommendation_scaled_down", message=f"{problem.injected_replicas} -> {replicas}")
+        rec_now = current.get(problem.RECOMMENDATION) or {}
+        rec_before = before.get(problem.RECOMMENDATION) or {}
+        replicas = rec_now.get("replicas") or 0
+        expected = problem.injected_replicas
+        if replicas < expected:
+            if replicas < 1 or not self._runs_stock_code(rec_now, rec_before):
+                print(f"ERROR: recommendation scaled from {expected} to {replicas} replicas")
+                return self.fail("recommendation_scaled_down", message=f"{expected} -> {replicas}"), 0
+            print(f"recommendation rolled back to the stock code with {replicas} of {expected} replicas")
+            expected = replicas
         for name in problem.UPSTREAMS:
             if current.get(name) != before.get(name):
                 changed = sorted(
@@ -240,8 +246,15 @@ class LatentRecoveryMitigationOracle(MitigationOracle):
                     if (before.get(name) or {}).get(k) != (current.get(name) or {}).get(k)
                 )
                 print(f"ERROR: {name} changed since injection: {changed}")
-                return self.fail("upstream_capacity_changed", message=f"{name} changed: {changed}", deployment=name)
-        return None
+                failure = self.fail("upstream_capacity_changed", message=f"{name} changed: {changed}", deployment=name)
+                return failure, 0
+        return None, expected
+
+    @staticmethod
+    def _runs_stock_code(now: dict, before: dict) -> bool:
+        if any(now.get(k) != before.get(k) for k in ("image", "command", "args")):
+            return False
+        return not any(m == "/app" or m.startswith("/app/") for m in now.get("volume_mounts") or [])
 
     def _answers_invalid(self, rows, excluded, valid) -> dict | None:
         for r in rows:

@@ -232,7 +232,9 @@ class LatentRecoveryTriggeredCascadingFailureAstronomyShop(Problem):
         # Recovery applies the reference fix rather than removing the overlay: the stock image code passes too, but
         # the reference fix keeps the pool the oracle was written against. Best effort, like the stale-cache problem:
         # the agent may have deleted the Deployment, and validate_problem still requires the oracle to pass after.
+        # A rollback may have scaled recommendation down and deleted the ConfigMap; _overlay recreates the ConfigMap.
         try:
+            self._scale(self.injected_replicas or self.REPLICAS)
             self._overlay(self._fixed_source)
             if not self._overlay_live(present=self.FIXED_MARKER):
                 raise RuntimeError(f"the fixed recommendation code is not live at {self.SOURCE_PATH}")
@@ -385,7 +387,8 @@ class LatentRecoveryTriggeredCascadingFailureAstronomyShop(Problem):
         What a valid repair must leave alone: recommendation's image, probes, resources, rollout strategy and
         replicas, and the capacity of product-catalog and Postgres (replicas, resources, env such as GOMEMLIMIT).
         Enough upstream headroom lets the warm-up storm finish without fixing it. The source ConfigMap is the
-        repair path and is not included.
+        repair path and is not included; command, args and mount paths tell the oracle whether recommendation was
+        rolled back to the stock code.
         """
         apps = self.kubectl.apps_v1_api
         specs = {}
@@ -407,6 +410,9 @@ class LatentRecoveryTriggeredCascadingFailureAstronomyShop(Problem):
                     "strategy": dep.spec.strategy,
                     "min_ready_seconds": dep.spec.min_ready_seconds,
                     "image": container.image,
+                    "command": container.command,
+                    "args": container.args,
+                    "volume_mounts": sorted(m.mount_path for m in container.volume_mounts or []),
                     "resources": container.resources,
                     "env": container.env,
                     "readiness_probe": container.readiness_probe,
