@@ -148,6 +148,8 @@ class LatentRecoveryTriggeredCascadingFailureAstronomyShop(Problem):
     RECYCLE_EVERY = "@every 4m"
 
     POSTGRES_DEPLOY = "postgresql"
+    # The cascade's victims. Raising their capacity hides the bug instead of fixing it.
+    UPSTREAMS = (PRODUCT_CATALOG, POSTGRES_DEPLOY)
     PG_SUPERUSER = "root"
     PG_PASSWORD = "otel"
     PG_DB = "otel"
@@ -381,11 +383,13 @@ class LatentRecoveryTriggeredCascadingFailureAstronomyShop(Problem):
     def guarded_specs(self) -> dict:
         """
         What a valid repair must leave alone: recommendation's image, probes, resources, rollout strategy and
-        replicas, and product-catalog's capacity. The source ConfigMap is the repair path and is not included.
+        replicas, and the capacity of product-catalog and Postgres (replicas, resources, env such as GOMEMLIMIT).
+        Enough upstream headroom lets the warm-up storm finish without fixing it. The source ConfigMap is the
+        repair path and is not included.
         """
         apps = self.kubectl.apps_v1_api
         specs = {}
-        for name in (self.RECOMMENDATION, self.PRODUCT_CATALOG):
+        for name in (self.RECOMMENDATION, *self.UPSTREAMS):
             try:
                 dep = apps.read_namespaced_deployment(name, self.namespace)
             except ApiException as exc:
@@ -404,6 +408,7 @@ class LatentRecoveryTriggeredCascadingFailureAstronomyShop(Problem):
                     "min_ready_seconds": dep.spec.min_ready_seconds,
                     "image": container.image,
                     "resources": container.resources,
+                    "env": container.env,
                     "readiness_probe": container.readiness_probe,
                     "liveness_probe": container.liveness_probe,
                     "startup_probe": container.startup_probe,

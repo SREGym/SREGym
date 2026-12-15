@@ -15,7 +15,9 @@ SPECS = {
         "replicas": 1,
         "image": "demo:2.2.0-product-catalog",
         "resources": {"limits": {"memory": "64Mi"}},
+        "env": [{"name": "GOMEMLIMIT", "value": "16MiB"}],
     },
+    "postgresql": {"replicas": 1, "image": "postgres:17", "resources": {"limits": {"memory": "100Mi"}}},
 }
 
 
@@ -35,6 +37,7 @@ class FakeShop:
 
     RECOMMENDATION = Problem.RECOMMENDATION
     PRODUCT_CATALOG = Problem.PRODUCT_CATALOG
+    UPSTREAMS = Problem.UPSTREAMS
     healthy = staticmethod(Problem.healthy)
     summarize = staticmethod(Problem.summarize)
 
@@ -175,14 +178,23 @@ def test_scaling_recommendation_up_is_allowed(clock):
 
 
 @pytest.mark.parametrize(
-    "change",
-    [{"replicas": 2}, {"resources": {"limits": {"memory": "1Gi"}}}],
-    ids=["scaled", "more_memory"],
+    ("deployment", "change"),
+    [
+        ("product-catalog", {"replicas": 2}),
+        ("product-catalog", {"resources": {"limits": {"memory": "1Gi"}}}),
+        ("product-catalog", {"env": [{"name": "GOMEMLIMIT", "value": "512MiB"}]}),
+        ("postgresql", {"resources": {"limits": {"memory": "512Mi"}}}),
+        ("postgresql", {"replicas": 2}),
+    ],
+    ids=["catalog_scaled", "catalog_memory", "catalog_gomemlimit", "postgres_memory", "postgres_scaled"],
 )
-def test_changing_product_catalog_fails(clock, change):
+def test_raising_upstream_capacity_fails(clock, deployment, change):
     shop = FakeShop(clock)
-    shop.specs["product-catalog"].update(change)
-    assert oracle_for(shop).evaluate()["reason"] == "upstream_capacity_changed"
+    shop.specs[deployment].update(change)
+    result = oracle_for(shop).evaluate()
+    assert result["reason"] == "upstream_capacity_changed"
+    assert result["failure_class"] == FailureClass.AGENT_ERROR
+    assert "rollout_restart" not in shop.calls
 
 
 def test_settles_before_judging_the_steady_state(clock):

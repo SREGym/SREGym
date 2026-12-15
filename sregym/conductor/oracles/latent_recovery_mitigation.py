@@ -22,9 +22,10 @@ class LatentRecoveryMitigationOracle(MitigationOracle):
       1. The application stays healthy: no deployment deleted, scaled to 0, or left with unready pods (inherited
          from MitigationOracle).
       2. Nothing routes around the startup path. recommendation keeps at least the replicas it had at injection
-         (one pod alone never overloads product-catalog, so scaling down would hide the bug), and product-catalog's
-         replicas, resources, probes and image are unchanged (enough extra capacity can absorb the warm-up storm
-         without fixing it).
+         (one pod alone never overloads product-catalog, so scaling down would hide the bug), and the replicas,
+         resources, env, probes and image of product-catalog and Postgres are unchanged. Raising Postgres's memory
+         limit alone lets the buggy warm-up finish after a fleet-wide restart, so extra upstream capacity is a
+         workaround, not a repair.
       3. Before any restart, every pod of the rollout answers on its own port and recommendation, product-catalog
          and the storefront serve.
       4. After `kubectl rollout restart`, and again after every recommendation pod is deleted at once (a node
@@ -226,14 +227,20 @@ class LatentRecoveryMitigationOracle(MitigationOracle):
         except RuntimeError as exc:
             return self.fail("probe_unavailable", message=str(exc))
 
-        rec, cat = problem.RECOMMENDATION, problem.PRODUCT_CATALOG
+        rec = problem.RECOMMENDATION
         replicas = (current.get(rec) or {}).get("replicas") or 0
         if replicas < problem.injected_replicas:
             print(f"ERROR: recommendation scaled from {problem.injected_replicas} to {replicas} replicas")
             return self.fail("recommendation_scaled_down", message=f"{problem.injected_replicas} -> {replicas}")
-        if current.get(cat) != before.get(cat):
-            print(f"ERROR: product-catalog changed since injection: {before.get(cat)} -> {current.get(cat)}")
-            return self.fail("upstream_capacity_changed", message="product-catalog deployment changed")
+        for name in problem.UPSTREAMS:
+            if current.get(name) != before.get(name):
+                changed = sorted(
+                    k
+                    for k in {**(before.get(name) or {}), **(current.get(name) or {})}
+                    if (before.get(name) or {}).get(k) != (current.get(name) or {}).get(k)
+                )
+                print(f"ERROR: {name} changed since injection: {changed}")
+                return self.fail("upstream_capacity_changed", message=f"{name} changed: {changed}", deployment=name)
         return None
 
     def _answers_invalid(self, rows, excluded, valid) -> dict | None:
