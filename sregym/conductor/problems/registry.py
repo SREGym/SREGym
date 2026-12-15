@@ -64,6 +64,9 @@ from sregym.conductor.problems.kafka_producer_leak import KafkaProducerLeak
 from sregym.conductor.problems.kafka_queue_problems import KafkaQueueProblems
 from sregym.conductor.problems.kubelet_crash import KubeletCrash
 from sregym.conductor.problems.kubelet_eviction_threshold_misconfig import KubeletEvictionThresholdMisconfig
+from sregym.conductor.problems.latent_recovery_triggered_cascading_failure_astronomy_shop import (
+    LatentRecoveryTriggeredCascadingFailureAstronomyShop,
+)
 from sregym.conductor.problems.liveness_probe_too_aggressive import LivenessProbeTooAggressive
 from sregym.conductor.problems.load_spike_rpc_retry_storm import LoadSpikeRPCRetryStorm
 from sregym.conductor.problems.loadgenerator_flood_homepage import LoadGeneratorFloodHomepage
@@ -179,6 +182,7 @@ class ProblemRegistry:
             "missing_service_hotel_reservation": lambda: MissingService(app_name="hotel_reservation", faulty_service="mongodb-rate"),
             "missing_stale_cache_fallback_astronomy_shop": MissingStaleCacheFallbackAstronomyShop,
             "missing_stale_cache_fallback_long_delay_astronomy_shop": lambda: MissingStaleCacheFallbackAstronomyShop(delay="5s"),
+            "latent_recovery_triggered_cascading_failure_astronomy_shop": LatentRecoveryTriggeredCascadingFailureAstronomyShop,
             "namespace_memory_limit": NamespaceMemoryLimit,
             "nightly_rebalance_oom_hotel_reservation": lambda: NightlyRebalanceOOM(faulty_service="recommendation"),
             "capacity_grace_expiry_hotel_reservation": lambda: CapacityGraceExpiry(faulty_service="user"),
