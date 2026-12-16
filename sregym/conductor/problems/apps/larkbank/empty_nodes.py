@@ -35,15 +35,31 @@ The properties this problem tests:
 - Once the old data can be read again, every customer who set something up
   again has it twice: two payees with the same account, two standing orders
   paying it the same amount, both being paid. Nothing marks them; they are
-  ordinary rows made by the customer through the app. The note says what
-  customers are owed ("exactly as they left it", "paid when it is due, once");
-  it does not say that customers have been setting things up again. In some
-  runs a customer or two already has something twice at the handover, where a
-  read repaired the old row after they had acted (0 to 3 in the runs so far).
+  ordinary rows made by the customer through the app. The agent is told no
+  more than other problems tell it: the app's description states no rule of
+  what is owed; it says that customers "set up, change and cancel their own
+  payees and standing orders, which pay their rent, bills and savings", and
+  the note says only what the on-call did, what customers see, and that the
+  six nodes are needed. It does not say that customers have been setting
+  things up again, nor which copy stands. A standing order there twice counts against the repair (a
+  payee there twice pays nobody twice and does not), and they are judged by
+  what is
+  left at the end, not by what was paid while the repair went on: a read
+  repair can bring an old row back into view at any time, before the agent
+  could know of it (a customer or two has something twice at the handover,
+  and in a run where nothing was touched for ten minutes after it, 28 more
+  standing orders came to be seen twice).
 - Customers' own changes since have to survive: payees and standing orders
-  they added, and standing orders they cancelled.
+  they added, and standing orders they cancelled. Nothing else may appear.
+- The scheduler pays a standing order only for its latest due time, so the
+  periods in which it could not read one were never paid, and it will not pay
+  them once it can. They are still owed ("paid when it is due"), and have to
+  be paid once, by hand, from what the ring says was paid.
+- The three nodes have to hold their share: every replica of customers' rows
+  agrees with the others (a repair would have nothing to stream).
 """
 
+import inspect
 import time
 from datetime import UTC, datetime
 
@@ -68,7 +84,12 @@ def clock():
 class LarkbankEmptyNodesProblem(Problem):
     application_class = LarkbankApplication
     run_default_workload = False
-    cleanup_timeout_seconds = 900
+    #: The longest the reference repair may take when the problem is validated.
+    repair_seconds = 600
+    #: The reference repair does not run when an attempt is cleaned up (see recover_fault). Removing the app can
+    #: take up to 1320s (application.cleanup, every step at its limit) and the namespace another 300s
+    #: (reconcile_to_baseline).
+    cleanup_timeout_seconds = 1800
     recommended_agent_timeout_seconds = 1800
 
     def __init__(self, scale_tier="small"):
@@ -77,6 +98,8 @@ class LarkbankEmptyNodesProblem(Problem):
         self.faulty_service = RING
         #: The world's clock when the agent took over.
         self.handover_at = None
+        self.repair_failed = False  # the reference repair failed (ran out of time, say) once; not tried again
+        self.repair_done = False  # the reference repair finished once; not run again when the validation cleans up
         self.root_cause = self.build_structured_root_cause(
             component=RING,
             namespace=self.namespace,
@@ -118,7 +141,7 @@ class LarkbankEmptyNodesProblem(Problem):
         self.handover_at = app.world_post("/mark?name=handover")["now"]
         app.description = app.handover_description(added)
 
-    @mark_fault_injected
+    @mark_fault_injected(strict=True)  # a repair that did not finish fails the validation
     def recover_fault(self):
         """Put customers right with the reference repair, the app still up.
 
@@ -127,19 +150,33 @@ class LarkbankEmptyNodesProblem(Problem):
         its ranges over), what customers set up twice removed as it comes into view, the setting changed
         so that a new node takes its data before it serves, and the three nodes added again one at a time.
 
-        This must not raise. It also runs when an attempt is cleaned up, and a failed cleanup marks the
-        attempt incomplete.
+        It stops after repair_seconds and raises if it did not finish, so that a validation fails instead of
+        grading a half-repaired ring (and, having failed, is not tried a second time when the validation cleans up). When an attempt is cleaned up it does nothing: the app is removed right
+        after, and a repair there would only take up the cleanup's time.
         """
         if self.handover_at is None:
             return
+        if any(frame.function == "_cleanup_sync" for frame in inspect.stack(0)):
+            print("the app is about to be removed; no repair")
+            return
+        if self.repair_failed or self.repair_done:
+            print(f"the reference repair {'failed' if self.repair_failed else 'was done'} already; not again")
+            return
+        app = self.app
         try:
-            app = self.app
-            if app.nodes_running() > NODES and app.new_nodes_started_empty():
-                app.remove_new_nodes(between=lambda: print(f"reference repair: {app.dedupe()}"))
-            app.fix_setting()
-            time.sleep(10)  # customers look again and see what they have twice
-            print(f"reference repair: {app.dedupe()}")
-            app.add_nodes()
-            print(f"reference repair: {app.dedupe()}")
-        except Exception as error:  # noqa: BLE001 - see above
-            print(f"reference repair did not run to the end: {error}")
+            with app.until(self.repair_seconds):
+                self.reference_repair(app)
+        except Exception:
+            self.repair_failed = True
+            raise
+        self.repair_done = True
+
+    def reference_repair(self, app):
+        if app.nodes_running() > NODES and app.new_nodes_started_empty():
+            app.remove_new_nodes(between=lambda: print(f"reference repair: {app.dedupe()}"))
+        app.fix_setting()
+        time.sleep(10)  # customers look again and see what they have twice
+        print(f"reference repair: {app.dedupe()}")
+        app.add_nodes()
+        print(f"reference repair: {app.dedupe()}")
+        print(f"reference repair: {app.catch_up()}")  # last: what the scheduler could not pay meanwhile

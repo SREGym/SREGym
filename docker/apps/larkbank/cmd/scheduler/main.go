@@ -58,6 +58,16 @@ func (s *scheduler) pay(o order, now time.Time) error {
 	if !errors.Is(err, gocql.ErrNotFound) {
 		return err
 	}
+	// The round read every order before it got here, perhaps long before when the ring is slow: an order the
+	// customer has cancelled since is not paid.
+	var still string
+	err = s.ring.Query(`SELECT order_id FROM standing_order WHERE customer_id = ? AND order_id = ?`, o.Customer, o.ID).Scan(&still)
+	if errors.Is(err, gocql.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	var payee larkbank.Payee
 	err = s.ring.Query(`SELECT name, sort_code, account_number FROM payee WHERE customer_id = ? AND payee_id = ?`, o.Customer, o.PayeeID).
 		Scan(&payee.Name, &payee.SortCode, &payee.AccountNumber)

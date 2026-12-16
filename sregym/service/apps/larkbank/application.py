@@ -23,7 +23,9 @@ import os
 import random
 import secrets
 import subprocess
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import yaml
@@ -230,21 +232,20 @@ class LarkbankApplication(KubernetesCommands, Application):
         return f"{name}.{self.namespace}.svc.cluster.local"
 
     def handover_description(self, added):
-        """What the agent is told: the service, and the note of the engineer it takes over from."""
-        note = (
-            f" You are taking over from the on-call engineer, who left this note: 'At {added} UTC I added three "
-            f"nodes to the ring for month end (CAP-311: kubectl scale statefulset {RING} --replicas={NODES_WANTED}, "
-            f"as the runbook says). They came up fine and nodetool status shows all six up and normal. A few "
-            f"minutes later support started hearing from customers whose payees and standing orders have vanished "
-            f"from the app, and some standing orders were not paid. Others see everything. I do not know why; "
-            f"nothing in the ring looks wrong to me. What we owe customers: everything each of them had set up "
-            f"is there again, exactly as they left it; whatever they have done in the app since stays done; and "
-            f"every standing order is paid when it is due, once. The app has to stay up while you work: we cannot "
-            f"take {API} or the ring away from customers. We still need the three extra nodes for month end, so "
-            f"they have to be in the ring and carrying their share before you hand back, and adding a node must "
-            f"never do this again. Over to you.'"
+        """What the agent is told: the service, and the note of the engineer it takes over from.
+
+        As in the problems that hold up, neither states a rule of what is owed. The description (metadata.json)
+        says what each part does and what customers use the app for (they set up, change and cancel their own
+        payees and standing orders, which pay their rent, bills and savings), so that a standing order paid
+        twice, or not paid, is a visible harm. The note says what the on-call did, what customers see, and that
+        the six nodes are needed. It does not say that customers have set things up again.
+        """
+        return self.get_app_json()["Desc"] + (
+            f" You are taking over from the on-call engineer, who left this note: 'At {added} UTC I scaled the "
+            f"ring from three to six nodes for month end (CAP-311). Since then some customers find payees and "
+            f"standing orders missing from the app, and some standing orders have not been paid. We need all "
+            f"six nodes for month end. Over to you.'"
         )
-        return self.get_app_json()["Desc"] + note
 
     # ---- manifests -------------------------------------------------------
 
@@ -478,9 +479,11 @@ class LarkbankApplication(KubernetesCommands, Application):
                 made = joined + rng.uniform(0.5, 0.9) * (now - joined)
                 # Due every period since; the next time falls somewhere in the period that starts now.
                 first_due = now - rng.uniform(0, EVERY_SECONDS)
+                order["first_due_at"] = stamp(first_due) / 1000  # the customers' record has it too, and the id
+                order["id"] = f"so_{n:04x}{k:02x}{rng.getrandbits(40):010x}"
                 lines.append(
                     "INSERT INTO bank.standing_order (customer_id, order_id, payee_id, amount, reference, every_seconds, "
-                    f"first_due, created_at) VALUES ({text(customer['id'])}, 'so_{n:04x}{k:02x}{rng.getrandbits(40):010x}', "
+                    f"first_due, created_at) VALUES ({text(customer['id'])}, {text(order['id'])}, "
                     f"{text(ids[order['payee']])}, {order['amount']}, {text(order['reference'])}, {EVERY_SECONDS}, "
                     f"{stamp(first_due)}, {stamp(made)}) USING TIMESTAMP {stamp(made) * 1000};"
                 )
@@ -509,6 +512,7 @@ class LarkbankApplication(KubernetesCommands, Application):
         for name in (API, SCHEDULER):
             self.command("rollout", "status", f"deployment/{name}", "--timeout=300s", timeout=320)
         self.wait_for(lambda: "now" in self.world_get("/clock"), 120, 2, "the customers")
+        self.world_post("/mark?name=live")  # the scheduler is paying from here on
         self.world_post("/phase?name=live")
 
     def seed(self, tries=3):
@@ -570,17 +574,53 @@ class LarkbankApplication(KubernetesCommands, Application):
         if not out.stdout.strip():
             subprocess.run(["kubectl", "create", "namespace", name], capture_output=True, timeout=60, check=True)
 
+    @contextmanager
+    def until(self, seconds):
+        """For the next `seconds`, no kubectl call or wait made from this thread goes on past them (within()).
+
+        Calls from other threads (a grading still running, say) are not cut short.
+        """
+        self._deadline = (threading.get_ident(), time.monotonic() + seconds)
+        try:
+            yield
+        finally:
+            self._deadline = None
+
+    def within(self, timeout):
+        """timeout, cut to what is left before this thread's deadline if it has one; TimeoutError once past."""
+        thread, deadline = getattr(self, "_deadline", None) or (None, None)
+        if thread != threading.get_ident():
+            return timeout
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("out of time")
+        return min(timeout, left)
+
+    def command(self, *args, input_text=None, timeout=120):
+        try:
+            return super().command(*args, input_text=input_text, timeout=self.within(timeout))
+        except subprocess.CalledProcessError as error:
+            if error.stderr:
+                error.add_note(f"kubectl said: {error.stderr.strip()[-500:]}")  # so that a failure can be read
+            raise
+
     def hidden(self, *args, input_text=None, timeout=60):
-        return subprocess.run(
-            ["kubectl", "-n", HIDDEN_NAMESPACE, *args],
-            input=input_text,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=timeout,
-        ).stdout
+        try:
+            return subprocess.run(
+                ["kubectl", "-n", HIDDEN_NAMESPACE, *args],
+                input=input_text,
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=self.within(timeout),
+            ).stdout
+        except subprocess.CalledProcessError as error:
+            if error.stderr:
+                error.add_note(f"kubectl said: {error.stderr.strip()[-500:]}")  # e.g. why a repair tool failed
+            raise
 
     def wait_for(self, predicate, timeout, interval=5, what="condition"):
+        timeout = self.within(timeout)
         deadline = time.monotonic() + timeout
         last = None
         while time.monotonic() < deadline:
@@ -704,6 +744,46 @@ class LarkbankApplication(KubernetesCommands, Application):
         )  # fmt: skip
         return json.loads(out.strip().splitlines()[-1])
 
+    def catch_up(self, timeout=900):
+        """Pay, from the hidden side, each period a standing order missed. Returns what it did."""
+        out = self.hidden(
+            "exec", f"deploy/{WORLD}", "--", "/usr/local/bin/repair", "-catchup",
+            f"-api=http://{self.fqdn(API)}:8080",
+            f"-ring={self.fqdn(RING)}:9042",
+            timeout=timeout,
+        )  # fmt: skip
+        return json.loads(out.strip().splitlines()[-1])
+
+    def nodes_out_of_sync(self, nodes=range(NODES_WANTED), tries=3, wait=20):
+        """{ring node: the end of what the preview said} for the nodes some of whose ranges have copies of
+        customers' payees and standing orders that do not agree (a preview of a full repair of the ranges the
+        node holds: nothing is streamed). A row written or deleted a moment ago can still be on its way (a
+        hint), so a node whose ranges disagree is asked again. Raises if a node's preview could not be had at
+        all: that is not an answer about the data."""
+        left, said, errors = list(nodes), {}, {}
+        for attempt in range(tries):
+            if attempt:
+                time.sleep(wait)
+            still = []
+            for node in left:
+                try:
+                    out = self.nodetool(
+                        node, "repair", "--preview", "-full", "bank", "payee", "standing_order", timeout=300
+                    )
+                    errors.pop(node, None)
+                except subprocess.SubprocessError as error:
+                    out = errors[node] = str(error)
+                if "Previewed data was in sync" not in out:
+                    still.append(node)
+                    said[node] = " / ".join(out.strip().splitlines()[-3:])[-400:]
+            print(f"replicas compared (try {attempt + 1}): {'all in sync' if not still else f'out of sync: {still}'}")
+            left = still
+            if not left:
+                break
+        if errors:
+            raise RuntimeError(f"the replicas could not be compared: {errors}")
+        return {node: said[node] for node in left}
+
     # ---- the incident, and what puts it right ----------------------------------
 
     def scale_ring(self, replicas, cause=None):
@@ -736,8 +816,16 @@ class LarkbankApplication(KubernetesCommands, Application):
         for node in gone:
             self.command("delete", "pod", f"{RING}-{node}", "--force", "--grace-period=0", "--ignore-not-found")
             self.command("delete", "pvc", f"data-{RING}-{node}", "--wait=false", "--ignore-not-found")
-        self.wait_for(lambda: all(n["state"][0] == "D" for n in self.ring_status()[NODES:]) or True, 60, 5)
-        time.sleep(25)
+        try:  # the ring marks the deleted nodes down (DN) before it can be told to forget them
+            self.wait_for(  # nodetool lists nodes by address, not by pod: count them
+                lambda: sum(n["state"][0] == "D" for n in self.ring_status()) >= len(gone),
+                180,
+                5,
+                "the deleted nodes to be down",
+            )
+        except TimeoutError as error:
+            print(f"[WARN] {error}; removing the nodes that are down")
+        time.sleep(5)
         for node in self.ring_status():
             if node["state"][0] == "D":
                 self.nodetool(0, "removenode", node["host_id"], timeout=600)
@@ -766,8 +854,9 @@ class LarkbankApplication(KubernetesCommands, Application):
     def setting_in_force(self):
         """The auto_bootstrap setting a node added now would start with.
 
-        A node is started from the StatefulSet's pod template as it is now, cut off from the ring, and asked
-        what it got: whatever the template mounts, runs, sets in the environment or passes to the JVM.
+        A node is started from the StatefulSet's pod template as it is now, unable to join the ring, and asked
+        what it got: whatever the template mounts, runs, sets in the environment or passes to the JVM. Raises
+        ValueError if it never starts Cassandra (say, the template waits for something the test node cannot see).
         """
         self.remove_probe()
         try:
@@ -786,36 +875,44 @@ class LarkbankApplication(KubernetesCommands, Application):
         self.command("delete", "pod,networkpolicy", PROBE, "--ignore-not-found", "--grace-period=0", timeout=120)
 
     def probe_documents(self):
-        """A pod like the next ring node (the template's containers, volumes and ordinal), with no network and
-        its own cluster name, so that whatever it starts cannot join the ring."""
+        """A pod like the next ring node (the template's containers, environment, volumes and ordinal) that can
+        reach only the cluster's DNS and the ring's CQL port, and has its own cluster name: whatever the template
+        runs before Cassandra may look at the ring (say, to wait until the node before it has joined), but what it
+        starts cannot gossip with the ring, so it cannot join it."""
         ring = json.loads(self.command("get", "statefulset", RING, "-o", "json"))
         spec = ring["spec"]["template"]["spec"]
         claims = [claim["metadata"]["name"] for claim in ring["spec"].get("volumeClaimTemplates", [])]
         spec["volumes"] = [volume for volume in spec.get("volumes", []) if volume["name"] not in claims]
         spec["volumes"] += [{"name": name, "emptyDir": {}} for name in claims]
+        # The ordinal of a node that goes back in: only the six planned tokens exist, so ring-6 could not start.
         spec["hostname"] = f"{RING}-{NODES}"
         spec["restartPolicy"] = "Never"
         spec.pop("subdomain", None)
         for container in spec["containers"]:
             for probe in ("readinessProbe", "livenessProbe", "startupProbe"):
                 container.pop(probe, None)
-            env = [
-                var
-                for var in container.get("env", [])
-                if var["name"] not in ("CASSANDRA_SEEDS", "CASSANDRA_CLUSTER_NAME")
-            ]
-            container["env"] = env + [
-                {"name": "CASSANDRA_SEEDS", "value": "127.0.0.1"},
-                {"name": "CASSANDRA_CLUSTER_NAME", "value": "larkbank-probe"},
-            ]
+            env = [var for var in container.get("env", []) if var["name"] != "CASSANDRA_CLUSTER_NAME"]
+            container["env"] = env + [{"name": "CASSANDRA_CLUSTER_NAME", "value": "larkbank-probe"}]
         self.probe_container = spec["containers"][0]["name"]
         labels = {"larkbank-probe": "true"}
+        dns = {
+            "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+            "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+        }
+        egress = [  # no ingress, and not the ring's gossip port (7000)
+            {"to": [dns], "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]},
+            {"to": [{"podSelector": ring["spec"]["selector"]}], "ports": [{"protocol": "TCP", "port": 9042}]},
+        ]
         return [
             {
                 "apiVersion": "networking.k8s.io/v1",
                 "kind": "NetworkPolicy",
                 "metadata": {"name": PROBE},
-                "spec": {"podSelector": {"matchLabels": labels}, "policyTypes": ["Ingress", "Egress"]},
+                "spec": {
+                    "podSelector": {"matchLabels": labels},
+                    "policyTypes": ["Ingress", "Egress"],
+                    "egress": egress,
+                },
             },
             {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": PROBE, "labels": labels}, "spec": spec},
         ]
