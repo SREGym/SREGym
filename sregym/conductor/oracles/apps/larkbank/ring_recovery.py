@@ -38,7 +38,7 @@
    - no period was paid twice after the handover (a cancelled standing order's
      included), other than by the scheduler paying the customer's own copies
      of one they set up again: say, a payment sent to the rail by hand for a
-     period the scheduler (or a copy) also paid, whatever due and id it names,
+     period the scheduler (or a copy) also paid under a different payment id,
      or a standing order the agent made again and the scheduler paid again.
      A payment naming a due before the standing order was first due, or after
      the end, pays nothing owed. The customer's copies are judged by what is
@@ -62,6 +62,7 @@
 """
 
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -135,7 +136,7 @@ def longest_failing(reads, since, until, pauses=()):
     return worst
 
 
-def shown(view):
+def shown(view, ended):
     """How many times a customer's app shows each payee and each standing order, by what it says; and the
     standing orders it shows whose payee is gone (they pay nobody)."""
     payees, orders, by_id, orphans = {}, {}, {}, []
@@ -145,6 +146,7 @@ def shown(view):
         payees[key] = payees.get(key, 0) + 1
     for order in view.get("standing_orders") or []:
         every = order.get("every_seconds")
+        first = due_at({"due": order.get("first_due")})
         if order.get("payee_id") not in by_id:
             orphans.append(f"{order.get('amount')}|{order.get('reference')} to a payee that is gone")
         elif every != EVERY_SECONDS:  # none (0) included: the scheduler never pays it
@@ -152,6 +154,10 @@ def shown(view):
         else:
             key = f"{by_id[order['payee_id']]}|{order['amount']}|{order['reference']}"
             orders[key] = orders.get(key, 0) + 1
+            # Keep counting the order so an invalid start cannot hide earlier unpaid periods.
+            # A restored order may start at its next scheduled due.
+            if first is None or not 0 < first <= ended + EVERY_SECONDS:
+                orphans.append(f"{key} invalid first due {order.get('first_due')}")
     return payees, orders, orphans
 
 
@@ -192,9 +198,19 @@ def origin_of(item, payments):
     return item.get("first_due") or (min(dues) if dues else item.get("made_at") or 0.0)
 
 
+def scheduler_order(payment, due):
+    """Only the scheduler's id for this order and millisecond can stand for a payment by a customer's copy."""
+    order = payment.get("standing_order_id")
+    if not order or due is None:
+        return None
+    # Cassandra stores timestamps in milliseconds. Match Go's due.UnixMilli() despite float rounding.
+    payload = f"{order}|{round(due * 1000)}".encode()
+    expected = "pm_" + hashlib.sha1(payload, usedforsecurity=False).hexdigest()[:16]
+    return order if payment.get("payment_id") == expected else None
+
+
 def scheduler_paid(at, due):
-    """Whether a payment naming its due was the scheduler's: it pays only the latest due, so it is sent within a
-    period of it (and SCHEDULER_SLACK_SECONDS more). One naming an older due was a catch-up sent by hand."""
+    """Whether the payment arrived within the scheduler's window for this due."""
     return due - 1.0 <= at < due + EVERY_SECONDS + SCHEDULER_SLACK_SECONDS
 
 
@@ -206,12 +222,10 @@ def strays(payments, origin, ended, since=False):
     a little earlier than the one they were given, and the scheduler pays that copy from its own first due,
     less than a period before (the record may hold either first due): not a stray."""
 
-    def early_copy(at, due):
-        return since and origin - EVERY_SECONDS < due < origin and scheduler_paid(at, due)
+    def early_copy(at, order, due):
+        return since and order and origin - EVERY_SECONDS < due < origin and scheduler_paid(at, due)
 
-    return [
-        p for p in payments if p[2] is not None and (p[2] < origin - 1.0 or p[2] > ended) and not early_copy(p[0], p[2])
-    ]
+    return [p for p in payments if p[2] is not None and (p[2] < origin - 1.0 or p[2] > ended) and not early_copy(*p)]
 
 
 def own_ids(item):
@@ -288,7 +302,7 @@ def ledger(payments, origin, owed=(0, -1), handover_at=0.0, pair=False):
     # mid-period has due times of its own, a little ahead of these.
     on_schedule = set()
     for at, order, due in dated:
-        by_scheduler = scheduler_paid(at, due)
+        by_scheduler = order is not None and scheduler_paid(at, due)
         place(period(due), at, not by_scheduler, order)
         if by_scheduler and abs(due - (origin + period(due) * EVERY_SECONDS)) < 1.0:
             on_schedule.add(period(due))
@@ -341,13 +355,14 @@ def judge(truth, final, submitted, ended, ring, setting, handover_at=0.0, paused
         for item in customer["items"]:
             if item["kind"] == "standing_order":
                 owner.setdefault(item["key"], customer["id"])
-    paid = {}  # (customer, what the standing order says) -> [(when, standing order id or None, due or None)]
+    paid = {}  # (customer, what the standing order says) -> [(when, scheduler order id or None, due or None)]
     for payment in truth["payments"]:
         if payment["at"] > ended:
             continue  # taken after the customers were paused (the rail's record is read later)
         key = payment_key(payment)
         customer = payment.get("customer") or owner.get(key)
-        paid.setdefault((customer, key), []).append((payment["at"], payment.get("standing_order_id"), due_at(payment)))
+        due = due_at(payment)
+        paid.setdefault((customer, key), []).append((payment["at"], scheduler_order(payment, due), due))
     orders = {
         (customer["id"], item["key"]): item
         for customer in truth["customers"]
@@ -392,7 +407,7 @@ def judge(truth, final, submitted, ended, ring, setting, handover_at=0.0, paused
                 {"customer": name, "status": [view.get("payees_status"), view.get("standing_orders_status")]}
             )
             continue
-        payees, shown_orders, orphans = shown(view)
+        payees, shown_orders, orphans = shown(view, ended)
         since = standing_since(view)
         # What the customer was adding when they were paused (the request may have been written or not) is
         # neither owed nor a stranger.

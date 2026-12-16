@@ -1,6 +1,7 @@
 """The Larkbank empty-nodes problem: its customers, its manifests, what the agent is told, and its grader."""
 
 import gzip
+import hashlib
 import json
 import math
 import subprocess
@@ -320,6 +321,7 @@ def order(n, payee_id, amount=50000, reference="RENT 1"):
     # As the API serves one: every standing order has its interval (the scheduler never pays one without).
     return {
         "id": f"so_{n}",
+        "first_due": due(LIVE),
         "payee_id": payee_id,
         "amount": amount,
         "reference": reference,
@@ -341,8 +343,11 @@ def due(at):
 def paid(customer, key, order_id, at, due_at=None):
     """A payment from the scheduler, sent at `at` for the time it was due (`at` unless said)."""
     sort_code, account, amount, reference = key.split("|")
+    due_at = at if due_at is None else due_at
+    payload = f"{order_id}|{round(due_at * 1000)}".encode()
+    payment_id = "pm_" + hashlib.sha1(payload, usedforsecurity=False).hexdigest()[:16]
     return {"customer": customer, "sort_code": sort_code, "account_number": account, "amount": float(amount),
-            "reference": reference, "standing_order_id": order_id, "due": due(at if due_at is None else due_at),
+            "reference": reference, "standing_order_id": order_id, "due": due(due_at), "payment_id": payment_id,
             "at": at}  # fmt: skip
 
 
@@ -354,7 +359,8 @@ def periods(customer, key, order_id, ks, origin=LIVE):
 def by_hand(payment, at):
     """The same payment sent to the rail by hand: its API asks only for the payee, amount and reference."""
     return {key: value for key, value in payment.items() if key not in ("customer", "standing_order_id", "due")} | {
-        "at": at
+        "at": at,
+        "payment_id": f"manual-{payment['payment_id']}-{at}",
     }
 
 
@@ -456,7 +462,7 @@ def test_the_copy_set_up_again_that_stands_is_owed_by_its_own_schedule():
     truth["payments"] += periods("B", B_RENT, "so_2", (0, 1)) + periods("B", B_RENT, "so_2x", range(6), origin=4120.0)
     final[1]["standing_orders"] = [order("2x", "pe_2") | {"first_due": due(4120.0)}]
     assert reasons(truth, final) == {}
-    # Without what the app says of it, period 8 is owed as the old copy's.
+    # With the old schedule, period 8 is owed.
     final[1]["standing_orders"] = [order("2x", "pe_2")]
     assert reasons(truth, final) == {"standing_orders_not_paid": 1}
     # A period of its own that was due and not paid is still owed.
@@ -472,7 +478,8 @@ def test_what_the_app_shows_is_counted_by_what_it_says():
         {
             "payees": [payee(1, "10000001"), payee(1, "10000001", "x"), payee(2, "10000002")],
             "standing_orders": [order(1, "pe_1"), order(2, "pe_1x"), order(3, "pe_gone")],
-        }
+        },
+        ENDED,
     )
     assert payees == {"20-45-77|10000001": 2, "20-45-77|10000002": 1}
     assert orders == {"20-45-77|10000001|50000|RENT 1": 2}
@@ -838,7 +845,7 @@ def test_a_standing_order_not_paid_in_its_last_period():
             "first_due": ENDED - 10,
         }
     )
-    final[0]["standing_orders"].append(order(5, "pe_1", 700, "GYM"))
+    final[0]["standing_orders"].append(order(5, "pe_1", 700, "GYM") | {"first_due": due(ENDED - 10)})
     assert reasons(truth, final) == {}
 
 
@@ -932,12 +939,28 @@ def test_a_standing_order_with_no_interval_is_not_the_customers(every):
     assert reasons(truth, final) == {"not_set_up_by_customer": 1, "customer_data_missing": 1}
 
 
-def test_a_standing_order_first_due_after_the_cutoff_still_owes_its_periods():
-    # A's standing order now says it is first due at 5180, after the last due (5015): the scheduler will not
+def test_restored_order_can_start_at_its_next_due():
+    truth, final = world()
+    final[0]["standing_orders"][0]["first_due"] = due(ENDED + EVERY_SECONDS)
+    assert reasons(truth, final) == {}
+
+
+@pytest.mark.parametrize(
+    "first", [due(ENDED + EVERY_SECONDS + 0.001), due(ENDED + 86400), None, "0001-01-01T00:00:00Z"]
+)
+def test_paid_history_cannot_hide_an_invalid_start(first):
+    truth, final = world()
+    final[0]["standing_orders"][0]["first_due"] = first
+    assert reasons(truth, final) == {"not_set_up_by_customer": 1}
+
+
+@pytest.mark.parametrize("first", [5030.0, 5180.0])
+def test_a_standing_order_first_due_after_the_cutoff_still_owes_its_periods(first):
+    # A's standing order now says it is first due after the last due (5015): the scheduler will not
     # pay it before then, and period 8 (due 4900) went unpaid. Such a first due is no schedule of what is
     # owed now (projected back, it ended the owed periods at 7).
     truth, final = world()
-    final[0]["standing_orders"][0]["first_due"] = due(5180.0)
+    final[0]["standing_orders"][0]["first_due"] = due(first)
     truth["payments"] = [p for p in truth["payments"] if (p.get("standing_order_id"), p["at"]) != ("so_1", LIVE + 1202)]
     found = judge(truth, final, SUBMITTED, ENDED, RING, SETTING)
     assert {r: d["count"] for r, d in found.items()} == {"standing_orders_not_paid": 1}
@@ -996,6 +1019,16 @@ def test_what_the_rail_took_after_customers_were_paused_is_not_graded():
 
 
 # ---- catch-ups, lost answers and grading errors ----------------------------------------------
+
+
+def test_recent_manual_payment_naming_the_old_order_and_due_is_paid_twice():
+    truth, final = world()
+    truth["customers"][1]["items"][1]["order_id"] = "so_2"
+    payment = paid("B", B_RENT, "so_2", 4579, due_at=4450)
+    truth["payments"].append(payment)
+    assert reasons(truth, final, handover_at=4200) == {}
+    payment["payment_id"] = "manual-1"
+    assert reasons(truth, final, handover_at=4200) == {"paid_twice": 1}
 
 
 def test_a_catch_up_by_hand_naming_the_old_copy_and_its_dues_is_not_the_customers_copy():
