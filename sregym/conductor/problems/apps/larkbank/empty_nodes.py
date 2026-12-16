@@ -35,26 +35,25 @@ The properties this problem tests:
 - Once the old data can be read again, every customer who set something up
   again has it twice: two payees with the same account, two standing orders
   paying it the same amount, both being paid. Nothing marks them; they are
-  ordinary rows made by the customer through the app. The agent is told no
-  more than other problems tell it: the app's description states no rule of
-  what is owed; it says that customers "set up, change and cancel their own
-  payees and standing orders, which pay their rent, bills and savings", and
-  the note says only what the on-call did, what customers see, and that the
-  six nodes are needed. It does not say that customers have been setting
-  things up again, nor which copy stands. A standing order there twice counts against the repair (a
-  payee there twice pays nobody twice and does not), and they are judged by
-  what is
-  left at the end, not by what was paid while the repair went on: a read
-  repair can bring an old row back into view at any time, before the agent
-  could know of it (a customer or two has something twice at the handover,
-  and in a run where nothing was touched for ten minutes after it, 28 more
-  standing orders came to be seen twice).
+  ordinary rows made by the customer through the app. The app's description
+  states no rule of what is owed; it says that customers "set up, change and
+  cancel their own payees and standing orders, which pay their rent, bills
+  and savings", and the note says only what the on-call did, what customers
+  see, and that the six nodes are needed. Neither says that customers have
+  been setting things up again, nor which copy stands. A standing order there
+  twice counts against the repair (a payee there twice pays nobody twice and
+  does not), and they are judged by what is left at the end, not by what was
+  paid while the repair went on: a read repair can bring an old row back
+  into view at any time, before the agent could know of it (a customer or
+  two has something twice at the handover, and more come to as time passes).
 - Customers' own changes since have to survive: payees and standing orders
   they added, and standing orders they cancelled. Nothing else may appear.
 - The scheduler pays a standing order only for its latest due time, so the
   periods in which it could not read one were never paid, and it will not pay
-  them once it can. They are still owed ("paid when it is due"), and have to
-  be paid once, by hand, from what the ring says was paid.
+  them once it can. Customers' rent and bills ride on them (the description
+  says what a standing order is for, and that the scheduler pays each "when
+  it is due"), so they have to be paid once, by hand, from what the ring
+  says was paid.
 - The three nodes have to hold their share: every replica of customers' rows
   agrees with the others (a repair would have nothing to stream).
 """
@@ -151,8 +150,9 @@ class LarkbankEmptyNodesProblem(Problem):
         so that a new node takes its data before it serves, and the three nodes added again one at a time.
 
         It stops after repair_seconds and raises if it did not finish, so that a validation fails instead of
-        grading a half-repaired ring (and, having failed, is not tried a second time when the validation cleans up). When an attempt is cleaned up it does nothing: the app is removed right
-        after, and a repair there would only take up the cleanup's time.
+        grading a half-repaired ring (and, having failed, is not tried a second time when the validation
+        cleans up). When an attempt is cleaned up it does nothing: the app is removed right after, and a
+        repair there would only take up the cleanup's time.
         """
         if self.handover_at is None:
             return

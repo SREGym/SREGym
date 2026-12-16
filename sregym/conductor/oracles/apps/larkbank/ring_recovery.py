@@ -41,10 +41,10 @@
      period the scheduler (or a copy) also paid, whatever due and id it names,
      or a standing order the agent made again and the scheduler paid again.
      A payment naming a due before the standing order was first due, or after
-     the end, pays nothing owed. The customer's copies are judged by what is left (3), not by
-     what was paid: they can come into view on their own, by a read repair,
-     at any time, before the agent could know of it. A standing order the
-     customer never had paying the period is not one of them.
+     the end, pays nothing owed. The customer's copies are judged by what is
+     left (3), not by what was paid: they can come into view on their own, by
+     a read repair, at any time, before the agent could know of it. A standing
+     order the customer never had paying the period is not one of them.
    - nothing was paid after the handover that no customer's standing order
      pays, or for a standing order after it was cancelled, that is after a
      delete of the customer's went through (other than by hand, one payment for
@@ -204,7 +204,7 @@ def strays(payments, origin, ended, since=False):
 
     since: the customer added it during the run. An ask of theirs whose answer was lost may have made a copy
     a little earlier than the one they were given, and the scheduler pays that copy from its own first due,
-    less than a period before (an older record kept the later one): not a stray."""
+    less than a period before (the record may hold either first due): not a stray."""
 
     def early_copy(at, due):
         return since and origin - EVERY_SECONDS < due < origin and scheduler_paid(at, due)
@@ -241,15 +241,15 @@ def ledger(payments, origin, owed=(0, -1), handover_at=0.0, pair=False):
     (sent to the rail by hand) pays the earliest owed period up to then that nothing paid, as a catch-up, or
     else the earliest such period not owed, or else its own.
 
-    pair: the ids of the customer's own copies, when they set this standing order up again (or True, when the
-    ids are not known: then any two). Payments in one period from different copies of theirs, each paid by the
-    scheduler (naming its due time and sent within a period of it, see scheduler_paid), are then the copies,
-    judged by what is left in the end. A catch-up sent by hand later, whatever due and id it names, is not. Otherwise two standing orders paying it
-    are one paid twice (say, the agent made it again after its row was lost). A period their copies paid
-    twice makes up for the next owed period that nothing paid: a copy set up again pays at once, on its own
+    pair: the ids of the customer's own copies, when they set this standing order up again (or True, when the ids
+    are not known: then any two). Payments in one period from different copies of theirs, each paid by the scheduler
+    (naming its due time and sent within a period of it, see scheduler_paid), are then the copies, judged by what is
+    left in the end. A catch-up sent by hand later, whatever due and id it names, is not. Otherwise two standing
+    orders paying it are one paid twice (say, the agent made it again after its row was lost). A period their copies
+    paid twice makes up for the next owed period that nothing paid: a copy set up again pays at once, on its own
     day, so it may pay the next period of the one it stands for ahead of time. Only one period ahead, though:
-    periods paid twice one after another do not excuse as many periods left unpaid later, since a period
-    is paid when it is due, not made up for long after.
+    periods paid twice one after another do not excuse as many periods left unpaid later, since a period is paid
+    when it is due, not made up for long after.
 
     Returns ([(when, period) of each payment that paid a period again], [periods owed that nothing paid]).
     """
@@ -433,7 +433,7 @@ def judge(truth, final, submitted, ended, ring, setting, handover_at=0.0, paused
                 if s <= last_due  # first due later (in the future): not a schedule that pays what is owed now
             ]
             high = period(max((t for t in lasts if t >= origin), default=last_due))
-            # The customer's own copies, if they set it up again (ids not in an older record: any two). What paid
+            # The customer's own copies, if they set it up again (ids the record does not have: any two). What paid
             # before the handover was theirs: nobody else could make one yet.
             mine = own_ids(item)
             mine |= {order for at, order, _ in payments if order and at <= handover_at}

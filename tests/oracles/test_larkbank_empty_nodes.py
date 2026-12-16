@@ -161,7 +161,7 @@ def test_the_test_node_is_the_next_node_as_the_template_now_starts_it_unable_to_
     assert policy["kind"] == "NetworkPolicy" and set(policy["spec"]["policyTypes"]) == {"Ingress", "Egress"}
     assert policy["spec"]["podSelector"]["matchLabels"] == pod["metadata"]["labels"]
     # Nothing comes in; out, only the cluster's DNS and the ring's CQL port, so that a start script may wait
-    # for the ring (two of Opus's fixes did) while what it starts cannot gossip with it.
+    # for the ring (a fix can do that) while what it starts cannot gossip with it.
     assert "ingress" not in policy["spec"]
     dns, cql = policy["spec"]["egress"]
     assert dns["to"][0]["podSelector"] == {"matchLabels": {"k8s-app": "kube-dns"}}
@@ -202,11 +202,11 @@ def test_manifests_keep_the_hidden_side_out_of_the_namespace(app):
 # ---- what the agent is told ---------------------------------------------------------
 
 
-def test_the_terse_note_says_what_happened_and_the_description_what_customers_do(app):
+def test_the_note_says_what_happened_and_the_description_what_customers_do(app):
     told = app.handover_description("13:10")
     desc = app.get_app_json()["Desc"]
-    # As in the problems that hold up, the description says what customers do and what a standing order does for
-    # them, and states no rule of what is owed.
+    # The description says what customers do and what a standing order does for them, and states no rule of
+    # what is owed.
     assert told.startswith(desc)
     assert (
         "around the clock: they set up, change and cancel their own payees and standing orders, which pay their "
@@ -746,7 +746,7 @@ def test_a_catch_up_is_owed_from_when_the_scheduler_started_and_may_reach_back_b
 
 
 def test_arrears_paid_after_the_scheduler_paid_a_later_period_are_not_paid_twice():
-    # Codex: first paid at 401 for the period due 400; the agent then pays the two before by hand.
+    # First paid at 401 for the period due 400; the agent then pays the two before by hand.
     again, missed = ledger([(401, "so", 400), (405, None, None), (406, None, None)], 100, owed=(0, 2))
     assert again == [] and missed == []
 
@@ -921,7 +921,7 @@ def test_one_customer_has_to_keep_getting_answers_through_the_hold():
     assert reasons(truth, final, **hold) == {}  # from 10 to 30, and from 40 to 45
 
 
-# ---- holes closed on 2026-12-15 (open issues 1-4 of STATUS.md) -------------------------
+# ---- cancels, schedules and what is owed ------------------------------------------------
 
 
 @pytest.mark.parametrize("every", [0, None])
@@ -995,7 +995,7 @@ def test_what_the_rail_took_after_customers_were_paused_is_not_graded():
     assert reasons(truth, final) == {"paid_twice": 1}
 
 
-# ---- code review of 2026-12-15, round 1 ------------------------------------------------------
+# ---- catch-ups, lost answers and grading errors ----------------------------------------------
 
 
 def test_a_catch_up_by_hand_naming_the_old_copy_and_its_dues_is_not_the_customers_copy():
@@ -1040,7 +1040,7 @@ def test_a_payment_naming_a_due_outside_the_standing_orders_life_pays_nothing_ow
 def test_an_earlier_copy_from_an_ask_whose_answer_was_lost_is_not_paid_without_a_standing_order():
     # C asked for its new standing order at 4380; the answer was lost, so C asked again at 4400 and was given
     # so_33. The first ask had made so_33a, due from 4380, and the scheduler paid it once before the agent
-    # removed it. An older record kept so_33's first due (4400); the world now keeps the earlier one.
+    # removed it. Whichever first due the record holds, so_33's (4400) or the earlier one, it is no stray.
     truth, final = world()
     c_new = truth["customers"][2]["items"][3]
     c_new["redo_asked"], c_new["made_ids"] = 4400.0, ["so_33a", "so_33"]
