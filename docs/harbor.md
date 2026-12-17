@@ -203,6 +203,9 @@ the cluster uses it directly.
 # Every eligible problem
 uv run python -m sregym.harbor.adapter --output-dir datasets/sregym
 
+# SREGym 2.0 candidate. Build sregym-harbor:local from this checkout first (see below).
+uv run python -m sregym.harbor.adapter --suite 2.0-harbor --backend-image sregym-harbor:local --output-dir datasets/sregym-2.0
+
 # SREGym-Lite, or selected problems
 uv run python -m sregym.harbor.adapter --suite sregym-lite --output-dir datasets/sregym-lite
 uv run python -m sregym.harbor.adapter --task-ids network_policy_block incorrect_image --output-dir datasets/sregym

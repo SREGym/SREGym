@@ -171,6 +171,10 @@ DEFAULT_DATASET_NAME = "sregym/sregym"
 SELFTEST_DATASET_NAME = "sregym/harbor-selftest"
 # Title and summary shown on Harbor Hub for the datasets SREGym publishes.
 _DATASET_TEXT = {
+    "sregym/sregym-2.0": (
+        "SREGym 2.0",
+        "This Harbor subset contains {count} SREGym 2.0 problems across {apps}.",
+    ),
     "sregym/sregym": (
         "SREGym",
         "This dataset contains {count} SREGym problems across {apps}.",
@@ -601,6 +605,8 @@ def main(argv=None) -> int:
         dataset_name = args.dataset_name
     elif args.self_test:
         dataset_name = SELFTEST_DATASET_NAME
+    elif args.suite == "2.0-harbor":
+        dataset_name = "sregym/sregym-2.0"
     elif args.suite:
         dataset_name = f"sregym/{args.suite}"
     else:

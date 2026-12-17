@@ -32,6 +32,20 @@ def task_dir(tmp_path):
     return SREGymAdapter(tmp_path, backend_image="example.test/sregym:1").generate_task(_info())
 
 
+def test_release_suite_uses_versioned_package_name(tmp_path, monkeypatch):
+    from sregym.conductor.problem_sets import SREGYM_2_0_HARBOR_PROBLEMS
+
+    def inspect(ids):
+        assert ids == list(SREGYM_2_0_HARBOR_PROBLEMS)
+        return adapter.Inspection(eligible=[_info(problem_id=ids[0])])
+
+    monkeypatch.setattr(adapter, "inspect_problems", inspect)
+    assert adapter.main(["--suite", "2.0-harbor", "--output-dir", str(tmp_path)]) == 0
+    readme = (tmp_path / "README.md").read_text()
+    assert readme.startswith("# SREGym 2.0")
+    assert "harbor run -d sregym/sregym-2.0 " in readme
+
+
 def test_task_names_are_harbor_safe():
     assert adapter.task_name("k8s_target_port-misconfig") == "k8s-target-port-misconfig"
     assert adapter.task_name("Network_Policy_Block") == "network-policy-block"
@@ -358,7 +372,7 @@ def test_the_verifier_hands_the_scorer_the_grade_request_status(task_dir, tmp_pa
         f"module.REWARD = pathlib.Path({str(tmp_path / 'reward.json')!r})\n"
         "sys.exit(module.main(sys.argv[1:]))\n"
     )
-    (stub_bin / "python3").write_text(f"#!/bin/sh\nshift\nexec {sys.executable} {harness} \"$@\"\n")
+    (stub_bin / "python3").write_text(f'#!/bin/sh\nshift\nexec {sys.executable} {harness} "$@"\n')
     for stub in stub_bin.iterdir():
         stub.chmod(0o755)
 
