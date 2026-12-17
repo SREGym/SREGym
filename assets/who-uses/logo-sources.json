@@ -32,5 +32,17 @@
   "uw-logo-horizontal-color-web-digital.svg": "https://brand.wisc.edu/content/uploads/2023/10/uw-institutional-logos-web-digital.zip (archive member: uw-logo-horizontal-color-web-digital.svg)",
   "uw-logo-horizontal-color-reverse-web-digital.svg": "https://brand.wisc.edu/content/uploads/2023/10/uw-institutional-logos-web-digital.zip (archive member: uw-logo-horizontal-color-reverse-web-digital.svg)",
   "buet.png": "https://www.buet.ac.bd/web/assets/img/BImages/logoBIRN.png",
-  "brac.png": "https://www.bracu.ac.bd/sites/default/files/resources/media/bracu_logo_12-0-2022.png"
+  "brac.png": "https://www.bracu.ac.bd/sites/default/files/resources/media/bracu_logo_12-0-2022.png",
+  "washington_light.png": "https://cdn.uw.edu/wp-content/uploads/sites/230/2023/04/02134421/Signature_Stacked_Purple_Hex.png",
+  "washington_dark.png": "https://cdn.uw.edu/wp-content/uploads/sites/230/2023/11/02134834/Signature_Stacked_White.png",
+  "bluebox-light.svg": "Provided by Simon Ott (Bluebox) on 2026-11-25 as logo-horizontal-light.svg",
+  "bluebox-dark.svg": "Provided by Simon Ott (Bluebox) on 2026-11-25 as logo-horizontal-dark.svg",
+  "lums-color.png": "https://lums.edu.pk/sites/default/files/inline-images/LUMS%20Logo.png",
+  "lums-white.png": "https://lums.edu.pk/sites/default/files/inline-images/LUMS%20Logo-white.png",
+  "sphinx.svg": "https://framerusercontent.com/images/MQjwCTYzrCO9AE0Mh6WCH9zcug.svg (official wordmark from https://sphinx.ai/)",
+  "light/sphinx.png": "Rendered from logos/sphinx.svg with #1F2328 lettering for light backgrounds",
+  "dark/sphinx.png": "Rendered from logos/sphinx.svg with its original #EEE7E3 fill",
+  "harness-light.svg": "https://www.harness.io/ (inline header wordmark)",
+  "harness-dark.svg": "https://cdn.prod.website-files.com/69e786e187c925d08ee02b90/69e786e187c925d08ee05fe0_harness%20main%20white%20logo.svg (official footer wordmark)",
+  "coreweave.svg": "https://www.coreweave.com/ (inline header logo; blue symbol preserved and currentColor resolved for each theme)"
 }

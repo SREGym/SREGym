@@ -5,8 +5,9 @@ from sregym.conductor.oracles.failure import worst
 class CompoundedOracle(Oracle):
     importance = 1.0
 
-    def __init__(self, problem, *args, **kwargs):
+    def __init__(self, problem, *args, stop_on_failure_reasons: frozenset[str] = frozenset(), **kwargs):
         super().__init__(problem)
+        self.stop_on_failure_reasons = stop_on_failure_reasons
         self.oracles = dict()
         for i, oracle in enumerate(args):
             if not isinstance(oracle, Oracle):
@@ -47,6 +48,10 @@ class CompoundedOracle(Oracle):
                 else:
                     accuracy = 100.0 if res.get("success", False) else 0.0
                     result["accuracy"] += accuracy * accuracy_weight
+
+                if not res.get("success", False) and res.get("reason") in self.stop_on_failure_reasons:
+                    print(f"Stopping dependent checks after oracle '{key}' failed: {res['reason']}")
+                    break
 
             except Exception as e:
                 print(f"[❌] Error during evaluation of oracle '{key}': {e}")
