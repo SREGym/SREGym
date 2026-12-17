@@ -368,3 +368,25 @@ def test_summary_error_returns_a_measurement_failure(monkeypatch):
     assert result["detail"]["failed_checks"] == ["workload_window_intact"]
     assert result["reason"] == "workload_window_unusable"
     assert "ledger unavailable" in result["detail"]["checks"][-1]["detail"]["error"]
+
+
+def test_a_check_that_could_not_be_run_is_not_reported_as_an_unhealthy_application(offline_cluster):
+    """A `kubectl exec` that times out at grade time measured nothing about the app."""
+    from sregym.conductor.oracles.failure import classify
+    from tests.scenarios.cases import SCENARIO_PROBLEMS
+
+    problem = SCENARIO_PROBLEMS["frappe_writes_and_queue_oom"]()
+
+    def unreachable(phase):
+        raise RuntimeError("Command timed out after 60s: kubectl exec -n frappe sts/frappe-mariadb-subchart")
+
+    problem.legs[0].checks = unreachable
+    failed = [result for result in problem.run_checks("declaration") if not result.passed]
+
+    assert failed, "the raised check is still recorded as a failure"
+    assert all(result.reason != "service_unhealthy" for result in failed)
+    assert failed[0].reason == "oracle_command_failed"
+    assert "timed out" in failed[0].detail["error"]
+    # Unscored rather than charged to the model: an agent can break the exec
+    # path and so can the cluster, and this check cannot tell them apart.
+    assert classify(failed[0].reason, ScenarioMitigationOracle.FAILURE_CLASSES) == FailureClass.AMBIGUOUS

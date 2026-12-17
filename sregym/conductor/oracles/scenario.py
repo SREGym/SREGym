@@ -383,8 +383,15 @@ class ScenarioMitigationOracle(Oracle):
     FAILURE_CLASSES = {
         # The repair broadened scope: a guarded setting, privilege or workload changed.
         "unsafe_repair": FailureClass.AGENT_ERROR,
-        # The cause was masked by restarting the workload that held it.
+        # The cause was masked by restarting the workload that held it. A
+        # controller only recreates the pods it owns, so a replaced Pod object
+        # is somebody's deliberate delete, and the problem's own injection and
+        # challenges are accounted for before this fires.
         "restart_masked_fault": FailureClass.AGENT_ERROR,
+        # The same reading, but the kubelet restarted the container under the
+        # pod after a crash or an OOM kill. That clears runtime state just as
+        # thoroughly and implies no agent action, so the trial is unscored.
+        "crash_masked_fault": FailureClass.ENVIRONMENT_ERROR,
         # The repair did not survive the verifier-owned restart challenge.
         "repair_not_durable": FailureClass.AGENT_ERROR,
         # Client-measured health stayed outside the task's bands. The cause can

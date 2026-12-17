@@ -6,14 +6,20 @@ import json
 import time
 
 from sregym.conductor.problems.scenario import FaultLeg
-from sregym.service.apps.slack_spine.application import SlackSpine
+from sregym.service.apps.slack_spine.application import ADMIN_ROLE, SlackSpine
 
 LEAK_AGE_S = 15
 # Healthy transactions may hold this lock briefly; only long-idle holders count.
+# The services hold this lock as the application role. Operators connect as
+# ADMIN_ROLE -- this oracle, and an agent using the toolbox's DB_ADMIN_DSN --
+# so their sessions are excluded: an investigator who left a transaction open
+# on channel_seq is not the fault under test, and ``pg_backend_pid()`` excludes
+# only this statement's own backend.
 _HOLDERS = (
     "SELECT DISTINCT a.pid FROM pg_stat_activity a "
     "JOIN pg_locks l ON l.pid = a.pid JOIN pg_class c ON c.oid = l.relation "
     "WHERE a.state = 'idle in transaction' AND c.relname = 'channel_seq' AND a.pid <> pg_backend_pid() "
+    f"AND a.usename <> '{ADMIN_ROLE}' "
     "AND now() - a.state_change > interval '{age} seconds'"
 )
 LOCK_HOLDER_SQL = f"SELECT count(*) FROM ({_HOLDERS.format(age=LEAK_AGE_S)}) h"

@@ -203,3 +203,41 @@ def worst(classes) -> str:
         if candidate in present:
             return candidate
     return FailureClass.AMBIGUOUS
+
+
+def worst_reason(reasons, overrides: dict | None = None) -> str | None:
+    """The reason code that should become the verdict, out of every one an oracle collected.
+
+    Oracles that run all their checks and append failures in check order used to
+    report ``failures[0]``, which names whichever check happens to run first.
+    That is the wrong reason whenever an earlier check could not tell and a later
+    one could: a decisive ``agent_error`` then reaches the results CSV as "the
+    oracle could not tell" and, under the scoring rule, is dropped from the
+    denominator instead of being charged.
+
+    Order by ``_PRECEDENCE`` instead -- the same ranking ``worst`` applies to
+    classes -- and keep check order within a class, so the verdict names the most
+    attributable failure the oracle actually found and ties still read in the
+    order the author arranged. Returns ``None`` for no failures.
+    """
+    reasons = list(reasons)
+    if not reasons:
+        return None
+    rank = {name: index for index, name in enumerate(_PRECEDENCE)}
+    return min(reasons, key=lambda reason: rank.get(classify(reason, overrides), len(_PRECEDENCE)))
+
+
+def worst_failure(failures, overrides=None):
+    """``worst_reason`` for oracles that collect ``(reason, detail)`` pairs.
+
+    Same ordering, so the two cannot drift: the dominant class wins and list
+    order breaks ties within it.
+    """
+    failures = list(failures)
+    if not failures:
+        return None
+    chosen = worst_reason([reason for reason, _ in failures], overrides)
+    for failure in failures:
+        if failure[0] == chosen:
+            return failure
+    return failures[0]

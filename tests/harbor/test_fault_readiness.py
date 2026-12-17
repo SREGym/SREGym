@@ -8,7 +8,7 @@ import pytest
 from sregym.conductor.oracles.base import Oracle
 from sregym.conductor.oracles.compound import CompoundedOracle
 from sregym.conductor.oracles.slo_oracle import SLOMitigationOracle
-from sregym.harbor.backend import ConductorSession, slo_fault_evidence
+from sregym.harbor.backend import ConductorSession, slo_fault_evidence, slo_measurement_evidence
 
 
 class Probe(Oracle):
@@ -221,3 +221,61 @@ def test_conductor_session_uses_compound_readiness_but_grades_every_child():
     assert (fault.calls, health.calls) == (1, 0)
     value.grade()
     assert (fault.calls, health.calls) == (2, 1)
+
+
+def stalled_grade():
+    """A fresh grade whose window lost one round's histogram to a full stall."""
+    window = deepcopy(measured_error_gates()["impact"])
+    window["violated"] = True
+    window["details"].insert(
+        2,
+        {
+            "time": 867,
+            "requests": 82,
+            "rps": 2.7,
+            "error_ratio": 0.0,
+            "timeout_ratio": 1.0,
+            "p99_ms": None,
+            "violations": ["timeout_ratio=1.000>0.163", "rps=2.7<70.0"],
+        },
+    )
+    return {
+        "success": False,
+        "reason": "slo_incomplete_measurement",
+        "failure_class": "ambiguous",
+        "detail": {"window": window, "integrity": {"intact": True}},
+    }
+
+
+def test_incomplete_grade_with_measured_failures_proves_the_fault():
+    result = slo_measurement_evidence(stalled_grade(), 4, now=1000)
+    assert result["failure_class"] == "agent_error"
+    assert result["detail"]["readiness_evidence"] == "validated_request_failures"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda v: v.update(reason="slo_no_rounds"),
+        lambda v: v["detail"]["window"].update(violated=False),
+        lambda v: v["detail"].update(integrity={"intact": False}),
+        lambda v: v["detail"]["window"]["details"].pop(0),
+        lambda v: v["detail"]["window"]["details"][-1].update(p99_ms=None),
+        lambda v: v["detail"]["window"]["details"][-1].update(time=800),
+        lambda v: v.pop("detail"),
+    ],
+)
+def test_incomplete_grade_without_enough_measured_failures_proves_nothing(change):
+    verdict = stalled_grade()
+    change(verdict)
+    assert slo_measurement_evidence(verdict, 4, now=1000) is None
+
+
+def test_conductor_session_accepts_measured_failures_from_an_incomplete_grade(monkeypatch):
+    oracle = SLOMitigationOracle.__new__(SLOMitigationOracle)
+    oracle.min_rounds = 4
+    oracle.evaluate = stalled_grade
+    value = session(SimpleNamespace(mitigation_oracle=oracle, gates=None), lambda _: stalled_grade())
+    monkeypatch.setattr("sregym.harbor.backend.time.time", lambda: 1000)
+    assert value.check_fault()["failure_class"] == "agent_error"
+    assert value.grade()["failure_class"] == "ambiguous"

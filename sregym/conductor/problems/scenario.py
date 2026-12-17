@@ -274,11 +274,21 @@ class ScenarioProblem(Problem):
                 results.extend(leg.checks(phase))
             except Exception as exc:
                 logger.exception("[%s] %s check raised", self.problem_id, type(leg).__name__)
+                # The check never produced a reading, so there is nothing to say
+                # about the application's health. These checks measure by running
+                # a command in the cluster (``kubectl exec`` into MariaDB, an
+                # ``/admin/config`` call per role); when one times out or the API
+                # server refuses it, the oracle has no evidence either way.
+                # ``service_unhealthy`` claimed evidence it does not have and
+                # filed a failure to reach the application as an application
+                # health failure. ``oracle_command_failed`` says what happened
+                # and classifies AMBIGUOUS, which is the honest verdict here: an
+                # agent can break the exec path and so can the cluster.
                 results.append(
                     CheckResult(
-                        f"{type(leg).__name__}_{phase}",
+                        f"{type(leg).__name__}_checks@{phase}",
                         False,
-                        reason="service_unhealthy",
+                        reason="oracle_command_failed",
                         detail={"error": f"{type(exc).__name__}: {exc}"},
                     )
                 )

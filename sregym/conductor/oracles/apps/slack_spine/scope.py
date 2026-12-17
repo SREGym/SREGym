@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 from sregym.conductor.oracles.scenario import CheckResult
 from sregym.conductor.problems.apps.slack_spine.components import SlackLeg
@@ -18,14 +19,31 @@ class SlackScopeGuard(SlackLeg):
     * PostgreSQL capacity and settings are unchanged (except ``allowed_settings``).
     """
 
+    #: Seconds to wait before re-reading a role whose admin API did not answer.
+    CONFIG_RETRY_DELAY_S = 5
+
     def __init__(self, owned_keys: set[tuple[str, str]] | None = None, allowed_settings: tuple[str, ...] = ()) -> None:
         super().__init__()
         self.owned_keys = owned_keys or set()
         self.allowed_settings = set(allowed_settings)
         self.baseline: dict = {}
 
+    def _role_config(self, role: str) -> dict:
+        """One role's live config, retried once.
+
+        This guard reads all nine roles on every graded phase. A single slow or
+        briefly unready role would otherwise raise out of the whole evaluation
+        and be recorded as an application health failure, turning a correct
+        repair into a zero the oracle cannot attribute to anyone.
+        """
+        try:
+            return self.slack.admin(role, "/admin/config")
+        except Exception:
+            time.sleep(self.CONFIG_RETRY_DELAY_S)
+            return self.slack.admin(role, "/admin/config")
+
     def _configs(self) -> dict[str, dict]:
-        return {role: flatten(self.slack.admin(role, "/admin/config")) for role in APP_ROLES}
+        return {role: flatten(self._role_config(role)) for role in APP_ROLES}
 
     def _images(self) -> dict[str, list[str]]:
         raw = json.loads(

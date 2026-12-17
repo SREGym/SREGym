@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 
-from sregym.conductor.oracles.failure import classify
+from sregym.conductor.oracles.failure import FailureClass, classify, worst_reason
 
 
 class Oracle(ABC):
@@ -83,6 +83,78 @@ class Oracle(ABC):
         }
         if detail:
             verdict["detail"] = detail
+        return verdict
+
+    def fault_evidence(self) -> dict | None:
+        """Positive evidence that the injected fault is still exactly as injected.
+
+        Returns a detail dict naming what was observed, or ``None`` where this
+        oracle has no such check or could not confirm one. Only an observation
+        of the *fault itself* belongs here -- the configuration the injector
+        wrote, the node whose kubelet it stopped -- never a symptom the agent's
+        own repair could have produced as well.
+
+        Defaults to no probe: most oracles cannot see their own fault, and a
+        guess here is worse than ``AMBIGUOUS``.
+        """
+        return None
+
+    def attributed(self, verdict: dict) -> dict:
+        """Charge an undecidable failure to the agent when the fault is untouched.
+
+        An unready Deployment has more than one cause, so the shared table calls
+        it ``AMBIGUOUS`` and scoring drops the trial. That is the honest answer
+        only while the oracle has not *also* seen the injected fault sitting
+        exactly where the injector left it. Together the two are decisive: the
+        agent neither repaired the fault nor worked around it, which is what
+        ``AGENT_ERROR`` means. Without this an agent that submits immediately,
+        having touched nothing, lands in the unscored bucket and never counts as
+        a failure at all.
+
+        Oracles apply this to the verdict they return, so every check they run
+        passes through it -- including the generic health checks they inherit,
+        which run first, cannot attribute, and so used to decide the verdict
+        before the oracle's own fault check was ever reached.
+
+        Successes and failures that already name a class are returned untouched:
+        this only ever moves ``AMBIGUOUS`` to ``AGENT_ERROR``, and only on
+        evidence. Unreadable evidence is not evidence, so a probe that raises
+        leaves the verdict exactly as the checks found it.
+        """
+        if verdict.get("success", False) or verdict.get("failure_class") != FailureClass.AMBIGUOUS:
+            return verdict
+        try:
+            evidence = self.fault_evidence()
+        except Exception as exc:
+            print(f"Could not check whether the injected fault is still present: {type(exc).__name__}: {exc}")
+            return verdict
+        if not evidence:
+            return verdict
+        print(f"❌ The injected fault is still present alongside {verdict.get('reason')}: {evidence}")
+        detail = {"symptom": verdict.get("reason"), **evidence}
+        if verdict.get("detail"):
+            detail["symptom_detail"] = verdict["detail"]
+        upgraded = self.fail("fault_still_present", **detail)
+        if "failures" in verdict:
+            upgraded["failures"] = verdict["failures"]
+        return upgraded
+
+    @classmethod
+    def fail_worst(cls, failures) -> dict:
+        """Build one verdict out of every failure an oracle collected, in check order.
+
+        *failures* is a list of ``(reason, detail)`` pairs. The verdict reports the
+        most attributable one (``worst_reason``) rather than the first appended, so
+        an oracle that ran a could-not-tell check before a decisive one still names
+        the decisive one; ``verdict["failures"]`` keeps every reason in check order.
+        """
+        reasons = [reason for reason, _ in failures]
+        if not reasons:
+            raise ValueError("fail_worst needs at least one failure")
+        reason = worst_reason(reasons, cls._failure_classes())
+        detail = next(d for r, d in failures if r == reason)
+        verdict = cls.fail(reason, **detail)
+        verdict["failures"] = reasons
         return verdict
 
     @classmethod

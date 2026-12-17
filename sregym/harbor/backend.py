@@ -94,6 +94,59 @@ class ProblemSession(Protocol):
         """Release local listeners before exit."""
 
 
+def _request_failures(detail: dict) -> bool:
+    """Whether one judged round shows requests measured failing.
+
+    A temporal gap cannot certify recovery, but does not erase requests that
+    were actually measured failing. Require real response statistics and the
+    existing SLO's error/timeout violation, not low sample counts or low
+    throughput alone. Recovery/final grading remain unchanged.
+    """
+    try:
+        if not (detail["requests"] > 0 and detail["rps"] > 0 and detail["p99_ms"] is not None):
+            return False
+        return any(
+            math.isfinite(detail.get(metric, 0))
+            and 0 < detail.get(metric, 0) <= 1
+            and any(reason.startswith(metric + "=") for reason in detail.get("violations", []))
+            for metric in ("error_ratio", "timeout_ratio")
+        )
+    except (KeyError, TypeError):
+        return False
+
+
+def _window_evidence(window: dict, min_rounds: int, *, now: float, source: str) -> dict | None:
+    """Readiness evidence from one judged SLO window, or None if it proves nothing.
+
+    A complete violated window proves the fault. An incomplete one does when at
+    least ``min_rounds`` distinct rounds, including the latest, measured
+    request failures. Either way the latest round must be recent.
+    """
+    details = window.get("details") or []
+    complete = window.get("measurement_complete") is True
+    if not complete and not (
+        len({detail.get("time") for detail in details if _request_failures(detail)}) >= min_rounds
+        and details
+        and _request_failures(details[-1])
+    ):
+        return None
+    try:
+        latest = max(float(detail["time"]) for detail in details)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not math.isfinite(latest) or not -10 <= now - latest <= 120:
+        return None
+    return {
+        "success": False,
+        "reason": "slo_violated" if complete else "fault_still_present",
+        "failure_class": "agent_error",
+        "detail": {
+            "readiness_evidence": source if complete else "validated_request_failures",
+            "window": window,
+        },
+    }
+
+
 def slo_fault_evidence(gates: dict | None, problem_id: str, min_rounds: int, *, now: float) -> dict | None:
     """Reuse positive, recent injection evidence; gaps alone never prove a fault."""
     if not isinstance(gates, dict) or gates.get("problem_id") != problem_id:
@@ -112,47 +165,26 @@ def slo_fault_evidence(gates: dict | None, problem_id: str, min_rounds: int, *, 
         and gates.get("request_symptoms")
     ):
         return None
-    details = impact.get("details") or []
+    return _window_evidence(impact, min_rounds, now=now, source="validated_injection_gates")
 
-    def request_failures(detail: dict) -> bool:
-        # A temporal gap cannot certify recovery, but does not erase requests
-        # that were actually measured failing. Require real response statistics
-        # and the existing SLO's error/timeout violation, not low sample counts
-        # or low throughput alone. Recovery/final grading remain unchanged.
-        try:
-            if not (detail["requests"] > 0 and detail["rps"] > 0 and detail["p99_ms"] is not None):
-                return False
-            return any(
-                math.isfinite(detail.get(metric, 0))
-                and 0 < detail.get(metric, 0) <= 1
-                and any(reason.startswith(metric + "=") for reason in detail.get("violations", []))
-                for metric in ("error_ratio", "timeout_ratio")
-            )
-        except (KeyError, TypeError):
-            return False
 
-    complete = impact.get("measurement_complete") is True
-    if not complete and not (
-        len({detail.get("time") for detail in details if request_failures(detail)}) >= min_rounds
-        and details
-        and request_failures(details[-1])
-    ):
+def slo_measurement_evidence(verdict: dict, min_rounds: int, *, now: float) -> dict | None:
+    """Prove a fault from a fresh SLO grade that could not complete its measurement.
+
+    A fault that stalls every request for a whole wrk2 round leaves that round
+    without a latency histogram, so the window is incomplete and the grade
+    ambiguous, although the other rounds measured requests failing. Those
+    rounds are evidence under the same rule as incomplete injection gates.
+    """
+    if verdict.get("reason") != "slo_incomplete_measurement":
         return None
-    try:
-        latest = max(float(detail["time"]) for detail in impact["details"])
-    except (KeyError, TypeError, ValueError):
+    detail = verdict.get("detail") or {}
+    window = detail.get("window") or {}
+    if (detail.get("integrity") or {}).get("intact") is False or window.get("violated") is not True:
         return None
-    if not math.isfinite(latest) or not -10 <= now - latest <= 120:
+    if window.get("measurement_complete") is True:
         return None
-    return {
-        "success": False,
-        "reason": "slo_violated" if complete else "fault_still_present",
-        "failure_class": "agent_error",
-        "detail": {
-            "readiness_evidence": "validated_injection_gates" if complete else "validated_request_failures",
-            "window": impact,
-        },
-    }
+    return _window_evidence(window, min_rounds, now=now, source="validated_request_failures")
 
 
 def grade_visible_alerts_only(problem) -> None:
@@ -243,7 +275,13 @@ class ConductorSession:
                     f"[HARBOR] Injection evidence confirms the fault: {evidence['detail']['readiness_evidence']}"
                 )
                 return evidence
-        return oracle.evaluate_fault_readiness()
+        verdict = oracle.evaluate_fault_readiness()
+        if isinstance(oracle, SLOMitigationOracle):
+            evidence = slo_measurement_evidence(verdict, oracle.min_rounds, now=time.time())
+            if evidence is not None:
+                logger.info("[HARBOR] Measured request failures confirm the fault despite an incomplete SLO window")
+                return evidence
+        return verdict
 
     def recover(self) -> None:
         problem = self.conductor.problem
