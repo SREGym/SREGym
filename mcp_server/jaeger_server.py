@@ -5,10 +5,23 @@ import anyio.to_thread
 from fastmcp import FastMCP
 
 from mcp_server.utils import ObservabilityClient
+from sregym.service.agent_visibility_policy import visible_observability_record
 
 logger = logging.getLogger("all.mcp.jaeger_server")
 logger.info("Starting Jaeger MCP Server")
 mcp = FastMCP("Jaeger MCP Server")
+
+
+def _visible(records):
+    """Drop trace records that name noise infrastructure.
+
+    The Prometheus and Loki tools have hidden it since they were written;
+    Jaeger served whatever the collector had received, so a span emitted by a
+    pod in a hidden namespace reached the agent through this tool alone.
+    """
+    if not isinstance(records, list):
+        return records
+    return [record for record in records if visible_observability_record(record)]
 
 
 def _get_services_sync() -> str:
@@ -22,7 +35,7 @@ def _get_services_sync() -> str:
         logger.debug(f"[ob_mcp] get_services status code: {response.status_code}")
         logger.debug(f"[ob_mcp] get_services result: {response}")
         logger.debug(f"[ob_mcp] result: {response.json()}")
-        services = str(response.json()["data"])
+        services = str(_visible(response.json()["data"]))
         result = services if services else "None"
 
         return result
@@ -58,7 +71,7 @@ def _get_operations_sync(service: str) -> str:
         params = {"service": service}
         response = jaeger_client.make_request("GET", url, params=params)
         logger.debug(f"[ob_mcp] get_operations: {response.status_code}")
-        operations = str(response.json()["data"])
+        operations = str(_visible(response.json()["data"]))
         result = operations if operations else "None"
 
         return result
@@ -100,7 +113,7 @@ def _get_traces_sync(service: str, last_n_minutes: int) -> str:
         }
         response = jaeger_client.make_request("GET", url, params=params)
         logger.debug(f"[ob_mcp] get_traces: {response.status_code}")
-        traces = str(response.json()["data"])
+        traces = str(_visible(response.json()["data"]))
         result = traces if traces else "None"
 
         return result
@@ -134,7 +147,9 @@ def _get_dependency_graph_sync(last_n_minutes: int) -> str:
 
     response = client.make_request("GET", url, params=params)
     logger.info(f"[ob_mcp] get_dependency_graph: {response.status_code}")
-    result = str(response.json())
+    data = response.json()
+    data["data"] = _visible(data.get("data"))
+    result = str(data)
 
     return result
 

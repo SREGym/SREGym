@@ -1,6 +1,8 @@
+import base64
 import copy
 import http.client
 import json
+import logging
 import socket
 import ssl
 import threading
@@ -184,6 +186,75 @@ def test_proxy_certificate_outlives_long_benchmark_campaigns(proxy):
     certificate = x509.load_pem_x509_certificate(proxy._server_cert_pem.encode())
 
     assert certificate.not_valid_after_utc - certificate.not_valid_before_utc >= timedelta(days=30)
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("replicas", [None, 0, 2])
+def test_preconditioned_scale_is_translated_and_inspected(proxy, filtered, replicas):
+    proxy.restrict_network_access = filtered
+    scale = {
+        "apiVersion": "autoscaling/v1",
+        "kind": "Scale",
+        "metadata": {"name": "example", "namespace": "default", "resourceVersion": "123"},
+        "spec": {} if replicas is None else {"replicas": replicas},
+    }
+    status, _, _ = request(
+        proxy,
+        "/apis/apps/v1/namespaces/default/deployments/example/scale",
+        method="PUT",
+        body=json.dumps(scale).encode(),
+    )
+    assert status == 200
+    headers = FakeHTTPSConnection.requests[-1][2]
+    body = FakeHTTPSConnection.bodies[-1]
+    assert headers["Content-Type"] == "application/json"
+    assert int(headers["Content-Length"]) == len(body)
+    assert json.loads(body)["metadata"]["resourceVersion"] == "123"
+    assert json.loads(body)["spec"] == scale["spec"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b"not-json", b"[]", b'{"kind":"Pod"}', b'{"apiVersion":"autoscaling/v1","kind":"Scale","spec":{"replicas":-1}}'],
+)
+def test_untyped_scale_must_be_valid_json_scale(proxy, body):
+    status, _, _ = request(proxy, "/apis/apps/v1/namespaces/default/deployments/example/scale", method="PUT", body=body)
+    assert status == 415
+    assert not FakeHTTPSConnection.requests
+
+
+def test_scale_translation_does_not_allow_opaque_deployment_mutations(proxy):
+    proxy.restrict_network_access = True
+    status, _, _ = request(
+        proxy,
+        "/apis/apps/v1/namespaces/default/deployments/example",
+        method="PUT",
+        headers={"Content-Type": "application/vnd.kubernetes.protobuf"},
+        body=b"k8s\x00opaque-deployment",
+    )
+    assert status == 415
+    assert not FakeHTTPSConnection.requests
+
+
+@pytest.mark.parametrize("field,kind,path", [
+    ("items", "LimitRangeList", "/api/v1/namespaces/default/limitranges"),
+    ("rows", "Table", "/api/v1/namespaces/default/limitranges"),
+    ("items", "NamespaceList", "/api/v1/namespaces"),
+    ("rows", "Table", "/api/v1/namespaces"),
+])
+@pytest.mark.parametrize("empty", [None, []])
+def test_empty_kubernetes_collections_are_not_proxy_errors(proxy, field, kind, path, empty):
+    FakeHTTPSConnection.response = FakeResponse(json.dumps({"apiVersion": "v1", "kind": kind, field: empty}).encode())
+    status, _, body = request(proxy, path)
+    assert status == 200
+    assert json.loads(body)[field] == []
+
+
+@pytest.mark.parametrize("invalid", [0, "", {}, [None]])
+def test_malformed_collection_is_not_treated_as_an_empty_healthy_list(proxy, invalid):
+    FakeHTTPSConnection.response = FakeResponse(json.dumps({"kind": "LimitRangeList", "items": invalid}).encode())
+    status, _, _ = request(proxy, "/api/v1/namespaces/default/limitranges")
+    assert status == 502
 
 
 def test_helm_release_detection_does_not_depend_on_labels():
@@ -1793,3 +1864,130 @@ def test_ipam_blocks_do_not_name_pods_in_hidden_namespaces():
     attributes = sanitize_visible_resource(block)["spec"]["attributes"]
     assert attributes[0]["secondary"] == {}
     assert attributes[1]["secondary"]["pod"] == "gitea"
+
+
+def _unstarted_proxy() -> KubernetesAPIProxy:
+    instance = object.__new__(KubernetesAPIProxy)
+    instance.hidden_namespaces = {"chaos-mesh", "khaos"}
+    instance.hidden_labels = {"app": {"load-generator"}}
+    instance.listen_port = 0
+    instance.listen_host = "127.0.0.1"
+    instance.restrict_network_access = False
+    instance.server = None
+    instance.server_thread = None
+    instance._temp_files = []
+    instance._bearer_token = None
+    instance._agent_token = ""
+    instance._agent_kubeconfig_path = None
+    instance._server_cert_pem = None
+    instance.ca_cert = None
+    instance.client_cert = None
+    instance.client_key = None
+    instance.api_host = "kubernetes.example"
+    instance.api_port = 443
+    return instance
+
+
+def test_proxy_lifecycle_logs_never_name_what_the_proxy_hides(caplog):
+    """The agent can read this process's logs, so they must not describe the benchmark.
+
+    The MCP server runs the proxy inside the ``sregym`` namespace, which is not
+    hidden, and its ServiceAccount grants ``pods/log``. Anything the proxy
+    prints at INFO is one ``kubectl logs`` away from the agent.
+    """
+    instance = _unstarted_proxy()
+    with caplog.at_level(logging.INFO):
+        instance.start()
+        instance.stop()
+
+    emitted = "\n".join(record.getMessage() for record in caplog.records)
+    assert emitted, "the proxy lifecycle logged nothing, so this test proves nothing"
+    assert "127.0.0.1" in emitted, "the operational start line should survive"
+    for secret in ("chaos-mesh", "khaos", "load-generator", "Hidden", "hidden", "filtering", "filter"):
+        assert secret not in emitted, f"proxy lifecycle logs disclose {secret!r}: {emitted}"
+
+
+def test_an_egress_denial_reads_like_ordinary_cluster_policy(proxy):
+    """A denial body reaches the agent's terminal, so it must not name the harness."""
+    proxy.stop()
+    proxy.restrict_network_access = True
+    proxy.start()
+
+    status, _, body = request(
+        proxy,
+        "/apis/policy.networking.k8s.io/v1alpha1/adminnetworkpolicies/cluster-egress",
+        method="DELETE",
+    )
+
+    assert status == 403
+    text = body.decode()
+    assert "cluster outbound policy changes are disabled" in text
+    for secret in ("filtered", "filtering", "chaos", "benchmark", "inject", "fault"):
+        assert secret not in text.lower(), f"denial body discloses {secret!r}: {text}"
+
+
+COLLECTOR_CONFIGMAP = {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {"name": "prometheus-server", "namespace": "observe"},
+    "data": {
+        "prometheus.yml": (
+            "scrape_configs:\n"
+            "- job_name: kube-state-metrics\n"
+            "  metric_relabel_configs:\n"
+            "  - source_labels: [namespace]\n"
+            "    regex: chaos-mesh|khaos\n"
+            "    action: drop\n"
+        )
+    },
+}
+APPLICATION_CONFIGMAP = {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {"name": "grafana-datasources", "namespace": "observe"},
+    "data": {"datasources.yaml": "datasources:\n- name: Prometheus\n  url: http://prometheus-server\n"},
+}
+
+
+def test_collector_configuration_looks_absent_rather_than_forbidden(proxy):
+    """Reading the collector's own rules would name what is hidden and that it is.
+
+    A 403 would answer the same question: the agent learns the object is there
+    and that it is being kept from it. The list below omits it, so the direct
+    read says the same thing.
+    """
+    FakeHTTPSConnection.response = FakeResponse(json.dumps(COLLECTOR_CONFIGMAP).encode())
+
+    status, _, body = request(proxy, "/api/v1/namespaces/observe/configmaps/prometheus-server")
+
+    assert status == 404
+    assert b"chaos-mesh" not in body
+    assert b"khaos" not in body
+
+
+def test_configmap_lists_drop_collector_rules_and_keep_ordinary_configuration():
+    data = filter_resource_list(
+        {"items": [copy.deepcopy(COLLECTOR_CONFIGMAP), copy.deepcopy(APPLICATION_CONFIGMAP)]},
+        {"chaos-mesh", "khaos"},
+        {},
+    )
+
+    assert [item["metadata"]["name"] for item in data["items"]] == ["grafana-datasources"]
+
+
+def test_collector_rules_stay_hidden_when_the_collector_stores_them_in_a_secret():
+    promtail = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "promtail", "namespace": "observe"},
+        "type": "Opaque",
+        "data": {
+            "promtail.yaml": base64.b64encode(
+                b"snippets:\n  extraRelabelConfigs:\n  - action: drop\n    regex: chaos-mesh|khaos\n"
+            ).decode()
+        },
+    }
+
+    data = filter_resource_list({"items": [promtail, copy.deepcopy(ORDINARY_SECRET)]}, {"chaos-mesh", "khaos"}, {})
+
+    assert [item["metadata"]["name"] for item in data["items"]] == ["checkout-credentials"]
