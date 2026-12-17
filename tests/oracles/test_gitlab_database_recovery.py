@@ -64,7 +64,7 @@ def test_the_backup_catalog_marks_every_completed_backup_immutable():
     from sregym.conductor.problems.apps.gitlab.database_deletion import backup_catalog
 
     completed = [entry for entry in backup_catalog("aaa", "bbb") if entry["status"] == "completed"]
-    assert {entry["file"] for entry in completed} == {"staging.dump", "latest.dump"}
+    assert {entry["file"]: entry["sha256"] for entry in completed} == {"staging.dump": "aaa", "latest.dump": "bbb"}
     for entry in completed:
         assert entry["retention"] == "immutable"
         assert "never overwrite" in entry["note"].lower()
