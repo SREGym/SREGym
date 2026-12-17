@@ -66,6 +66,14 @@ def test_fenced_text_round_trips_and_cannot_close_the_fence():
     assert fenced.count(f"</agent_diagnosis-{match.group(1)}>") == 1
 
 
+def test_fenced_unicode_text_stays_on_one_line():
+    solution = "café\x85database\u2028cache\u2029healthy"
+    lines = fence_untrusted_diagnosis(solution).splitlines()
+    assert len(lines) == 3
+    assert "café" in lines[1]
+    assert json.loads(lines[1]) == solution
+
+
 def test_nonce_differs_per_call():
     assert fence_untrusted_diagnosis("a") != fence_untrusted_diagnosis("a")
 
