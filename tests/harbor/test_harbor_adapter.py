@@ -114,6 +114,16 @@ def test_setup_failures_use_the_backend_state_files(tmp_path):
     assert f"$shared/{protocol.STATE_NAME}" in ready and f"$shared/{protocol.STATUS_NAME}" in ready
 
 
+def test_reference_solution_is_traversable_with_private_umask(tmp_path):
+    previous = os.umask(0o077)
+    try:
+        task = SREGymAdapter(tmp_path).generate_task(_info())
+    finally:
+        os.umask(previous)
+    assert (task / "solution").stat().st_mode & 0o001
+    assert (task / "solution/solve.sh").stat().st_mode & 0o005 == 0o005
+
+
 def test_reference_solution_needs_no_secret(task_dir, tmp_path):
     # The backend accepts /oracle/recover only once Harbor's oracle agent has
     # copied solve.sh into the container as root, so the task carries no secret.

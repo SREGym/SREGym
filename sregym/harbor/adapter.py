@@ -491,6 +491,9 @@ class SREGymAdapter:
             target.write_text(_render(source.read_text(), values))
             if source.suffix == ".sh" or source.name == "sregym-ready":
                 target.chmod(0o755)
+        # Harbor copies this directory as root and runs solve.sh as the agent.
+        # Directory traversal must work even when the builder uses umask 077.
+        (task_dir / "solution").chmod(0o755)
         # Harbor's docker environment merges a task's own compose file, so the
         # settings the cluster needs travel with the task: no flags for users.
         shutil.copyfile(DOCKER_SETTINGS, task_dir / "environment" / "docker-compose.yaml")
