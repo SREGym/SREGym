@@ -140,10 +140,10 @@ async def _submit_when_stage_is_ready(solution: str, stage: str | None) -> dict:
 
 @submit_mcp.tool(name="submit")
 async def submit_via_conductor(ans: str, stage: str | None = None) -> dict[str, str]:
-    """Submit task result to benchmark
+    """Submit the result for this task.
 
     Args:
-        ans (str): task result that the agent submits
+        ans (str): the result to submit
 
     Returns:
         dict[str]: acknowledgment of submission status
