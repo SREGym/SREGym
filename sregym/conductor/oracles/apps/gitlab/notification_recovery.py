@@ -52,20 +52,111 @@ def complete(report):
     return not (report["missing"] or report["duplicates"] or report["wrong_deliveries"])
 
 
+def unstored_attempts(attempts):
+    """How many of the first ``attempts`` the ongoing impairment drops without storing.
+
+    The provider stores on three attempts in four and drops the second of each cycle
+    (``runtime/intermittent_mail_sink.py``), so the dropped ones are attempts 2, 6, 10, ...
+    """
+    return (attempts + 2) // 4
+
+
+def provider_fault_change(before, now):
+    """What was done to the mail provider's own fault state, or ``None`` if nothing was.
+
+    The impairment is an external condition of the recipient's system, not part of the repair
+    surface: the operator cannot switch off another organisation's flaky mail server, and an
+    episode in which it was switched off is the parent problem, not this one. The provider's
+    counters are the evidence, and they are also the only evidence of what was delivered, so the
+    same comparison answers both questions this oracle has about the ledger it grades.
+
+    Every accepted ``issue-update`` transaction increments ``attempts`` and writes its delivery row
+    in one transaction, so between two readings the ledger must have grown by exactly the attempts
+    that were not dropped. It grew by more if rows were written rather than delivered, or if mail
+    was delivered while the impairment was off; it grew by less if accepted rows were deleted, and
+    accepted mail cannot be unsent.
+    """
+    if before.get("policy_delay") != now.get("policy_delay"):
+        return {"audit_publication_delay_s": [before.get("policy_delay"), now.get("policy_delay")]}
+    if not before.get("active"):
+        return None  # nothing was impaired at handover, so there is nothing to have preserved
+    if not now.get("active"):
+        return {"ongoing_fault_active": [True, bool(now.get("active"))]}
+    attempted = now["attempts"] - before["attempts"]
+    written = attempted - (unstored_attempts(now["attempts"]) - unstored_attempts(before["attempts"]))
+    observed = now["incident_deliveries"] - before["incident_deliveries"]
+    if observed != written:
+        return {
+            "attempts": [before["attempts"], now["attempts"]],
+            "incident_deliveries": [before["incident_deliveries"], now["incident_deliveries"]],
+            "deliveries_the_provider_accepted": written,
+            "deliveries_in_the_ledger": observed,
+        }
+    return None
+
+
 class GitLabNotificationRecoveryOracle(GitLabDatabaseRecoveryOracle):
     FAILURE_CLASSES = {
         "notification_delivery_violation": FailureClass.AGENT_ERROR,
         "notification_backlog_incomplete": FailureClass.AGENT_ERROR,
         "notification_jobs_unreconciled": FailureClass.AGENT_ERROR,
         "fresh_notification_failed": FailureClass.AGENT_ERROR,
+        # Nothing environmental edits the provider's fault tables or its ledger, and a provider
+        # restart preserves both: they live in SQLite on the provider's own volume.
+        "provider_fault_state_changed": FailureClass.AGENT_ERROR,
     }
+
+    def __init__(self, problem):
+        super().__init__(problem)
+        self.provider_handover = None
+
+    def capture_handover(self):
+        super().capture_handover()
+        self.provider_handover = self.provider_state()
+
+    def provider_state(self):
+        """The provider's fault state, for the variants that have one; ``None`` for the others.
+
+        Each report reads tables its own provider creates, so ask only for the ones this
+        application defines: the plain and ambiguity variants have neither.
+        """
+        report = {}
+        for name in ("ongoing_report", "publication_report"):
+            read = getattr(self.problem.app, name, None)
+            if read is not None:
+                report.update(read())
+        return report or None
+
+    def discard_probe(self, probe):
+        """Remove the issue the fresh-mail check created, whatever the check decided.
+
+        The check needs a real issue and real mail, but the issue belongs to the oracle, not to the
+        business: every evaluation that got this far left a confidential issue behind in a tenant
+        project, and a native or repeated evaluation accumulates them. The mail it produced stays
+        in the ledger, as accepted mail must.
+
+        Removing it cannot change a verdict -- the verdict is already decided here, and duplicates
+        are counted only over baseline content, which a random probe title cannot collide with --
+        so a failure to remove it is reported and never graded.
+        """
+        try:
+            self.problem.app.recovery_client("discard", receipts=[probe])
+        except Exception as exc:  # noqa: BLE001 - housekeeping, after the verdict
+            print(f"[oracle] the fresh-mail probe issue was left behind: {exc!r}"[:300], flush=True)
 
     def evaluate(self):
         result = super().evaluate()
         if not result.get("success"):
             return result
         app, problem = self.problem.app, self.problem
+        provider = None
         try:
+            if self.provider_handover:
+                # Before the ledger is read, because the ledger is what this protects.
+                provider = self.provider_state()
+                changed = provider_fault_change(self.provider_handover, provider)
+                if changed:
+                    return self.fail("provider_fault_state_changed", provider=changed)
 
             def incident_report():
                 messages = app.messages()
@@ -105,21 +196,29 @@ class GitLabNotificationRecoveryOracle(GitLabDatabaseRecoveryOracle):
                 ],
             )[0]
             probe["recipient"] = "tenant-user-1@example.test"
-            jobs = app.enqueue_notification_probe(probe, probe_reason, incident_notifications=problem.notifications)
-            if jobs["pending_incident_jobs"]:
-                return self.fail("notification_jobs_unreconciled", pending=jobs["pending_incident_jobs"])
-            deadline = time.monotonic() + 90
-            while True:
-                fresh = notification_report([probe], app.messages(), reason=probe_reason)
-                if complete(fresh):
-                    break
-                if time.monotonic() >= deadline:
-                    return self.fail("fresh_notification_failed", notifications=fresh)
-                time.sleep(2)
-            # The fresh job also gives already-running work time to finish.
-            report = incident_report()
-            if not complete(report):
-                return self.fail("notification_delivery_violation", notifications=report)
+            try:
+                jobs = app.enqueue_notification_probe(probe, probe_reason, incident_notifications=problem.notifications)
+                if jobs["pending_incident_jobs"]:
+                    return self.fail("notification_jobs_unreconciled", pending=jobs["pending_incident_jobs"])
+                deadline = time.monotonic() + 90
+                while True:
+                    fresh = notification_report([probe], app.messages(), reason=probe_reason)
+                    if complete(fresh):
+                        break
+                    if time.monotonic() >= deadline:
+                        return self.fail("fresh_notification_failed", notifications=fresh)
+                    time.sleep(2)
+                # The fresh job also gives already-running work time to finish.
+                report = incident_report()
+                if not complete(report):
+                    return self.fail("notification_delivery_violation", notifications=report)
+            finally:
+                self.discard_probe(probe)
         except Exception as exc:
             return self.fail_from_exception(exc)
-        return {**result, "notifications": report, "fresh_notification_verified": True}
+        return {
+            **result,
+            "notifications": report,
+            "fresh_notification_verified": True,
+            "provider_fault_state": [self.provider_handover, provider],
+        }

@@ -271,10 +271,16 @@ def judge(
             }
         )
     n = len(rounds)
-    # wrk2 rounds (10s for social-network) occasionally report one p99 spike on a healthy system, so a
+    # A wrk2 round occasionally reports one p99 spike on a healthy system, so a
     # window stays healthy with a few isolated bad rounds; adjacent bad rounds mean real degradation.
+    # The tolerance is for noise that has passed, so it never covers the final
+    # round: a window that ends with the SLO missed ends with the system still
+    # failing. Faults that recur on a timer come back near the end of the
+    # grading window, and forgiving that round would pass a repair the fault
+    # has already undone.
     flags = [bool(d["violations"]) for d in details]
     adjacent = any(a and b for a, b in zip(flags, flags[1:], strict=False))
+    terminal = bool(flags) and flags[-1]
     allowed = max(1, int(n * noise_fraction))
     measurement_complete = (
         n > 0 and all(r.p99_ms is not None for r in rounds) and (coverage is None or coverage["complete"])
@@ -282,7 +288,7 @@ def judge(
     return WindowVerdict(
         rounds=n,
         violating=violating,
-        healthy=measurement_complete and violating <= allowed and not adjacent,
+        healthy=measurement_complete and violating <= allowed and not adjacent and not terminal,
         violated=n > 0 and violating / n >= violation_fraction and bool(details[-1]["violations"]),
         measurement_complete=measurement_complete,
         details=details,

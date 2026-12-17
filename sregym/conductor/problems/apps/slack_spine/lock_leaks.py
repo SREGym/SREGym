@@ -18,11 +18,17 @@ class SessionHandoffLock(SlackLeg):
     cohort's ``channel_seq`` row locked in an idle transaction. The durable
     repair persists ``request`` mode (``PUT /admin/checkpoint``, write-only)
     and reloads, which restarts the role's process. ``GET /internal/s13/cp``
-    reports the persisted mode and the generation the running process booted.
+    reports the persisted mode and the role's process boot counter.
     """
 
     component = "message/message.sequencer"
     RECURRENCE_WAIT_S = 30
+
+    def __init__(self) -> None:
+        super().__init__()
+        #: ``starts`` as the agent was handed it. A live request mode has to sit
+        #: on a later boot of the role's process than this one.
+        self.injected_starts: int | None = None
 
     def deploy_values(self):
         return {"images": {"app": image_reference("slack-spine-app-v3")}}
@@ -30,8 +36,34 @@ class SessionHandoffLock(SlackLeg):
     def _mode(self) -> dict:
         return self.slack.admin("message", "/internal/s13/cp")
 
+    @staticmethod
+    def _counter(mode: dict, field: str) -> int | None:
+        """``mode[field]`` when it is a real integer counter, else ``None``.
+
+        Absent and non-integer values are not evidence of anything, so they
+        must not satisfy a check. The previous form read both counters with
+        ``or 0`` and compared them, so a reply that dropped either field
+        proved the repair live with ``0 >= 0``.
+        """
+        value = mode.get(field)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    def _arm_session_handoff(self) -> None:
+        """Put the role back on the session handoff the faulty release ships with.
+
+        ``recover`` is the repair, so on a recovered cluster nothing would put
+        the role back into ``session`` mode and a second injection would wait
+        out its whole timeout for a lock holder that cannot appear.
+        """
+        if self._mode().get("mode") == "session":
+            return
+        self.slack.admin("message", "/admin/checkpoint", "PUT", {"mode": "session"})
+        self.slack.admin("message", "/admin/reload", "POST")
+
     def inject(self) -> None:
+        self._arm_session_handoff()
         self.wait_for(lambda: self.holder_count() > 0, timeout_s=600, what="a leaked channel_seq lock holder")
+        self.injected_starts = self._counter(self._mode(), "starts")
 
     def recover(self) -> None:
         self.slack.admin("message", "/admin/checkpoint", "PUT", {"mode": "request"})
@@ -41,6 +73,18 @@ class SessionHandoffLock(SlackLeg):
     def _state_checks(self, phase: str, reason: str = "fault_still_present") -> list[CheckResult]:
         mode = self._mode()
         holders = self.holder_count()
+        starts = self._counter(mode, "starts")
+        # A PUT without a reload persists the mode but leaves the process on the
+        # session handoff it booted with, and so does writing app_kv_state
+        # directly. ``starts`` is the boot counter the reference repair waits on
+        # (solve.sh); requiring it to advance past the value handed to the agent
+        # is what separates a live request mode from a merely stored one.
+        live = (
+            mode.get("mode") == "request"
+            and starts is not None
+            and self.injected_starts is not None
+            and starts > self.injected_starts
+        )
         return [
             CheckResult(
                 f"request_mode_persisted@{phase}",
@@ -48,13 +92,11 @@ class SessionHandoffLock(SlackLeg):
                 reason=reason,
                 detail=mode,
             ),
-            # A PUT without a reload persists the mode but leaves the process on
-            # the session handoff it booted with.
             CheckResult(
                 f"request_mode_live@{phase}",
-                int(mode.get("boot_generation") or 0) >= int(mode.get("generation") or 0),
+                live,
                 reason=reason,
-                detail=mode,
+                detail={**mode, "starts_at_injection": self.injected_starts},
             ),
             CheckResult(
                 f"no_channel_seq_lock_holder@{phase}", holders == 0, reason=reason, detail={"holders": holders}

@@ -35,6 +35,12 @@ resources:
     limits:
       cpu: "8"
 
+workers:
+  gomaxprocs:
+    # The chart pins every Go runtime at 4 Ps. search-engine is granted 8 CPUs above,
+    # so its Go runtime gets 8 Ps to use them.
+    searchEngine: 8
+
 gradingHarness:
   # Rendered as a fault-free placeholder under sregym.enabled (see
   # sregym.neutralAnswerKey); the load generator reads it at episode end.

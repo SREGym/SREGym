@@ -202,10 +202,91 @@ def test_ports_can_keep_their_own_application_checks(repaired_oracle):
     assert repaired_oracle.evaluate() == {"success": True}
 
 
-def test_bad_priority_still_fails_before_functional_check(repaired_oracle):
+def test_protecting_the_target_passes_with_the_platform_class_still_default(repaired_oracle):
+    """The fix every calibration agent found: raise the app, leave the default.
+
+    The tenant and padding pods name ``platform-medium`` explicitly, so the
+    global default only decides what unlabelled new pods get. Once the target
+    outranks the class it can no longer be the preemption victim, which is the
+    whole fault. Demanding the default be cleared on top of that failed six of
+    six trials that had genuinely restored the service.
+    """
     repaired_oracle._read_priority_class.return_value.global_default = True
-    assert repaired_oracle.evaluate()["reason"] == "platform_priority_still_global_default"
+
+    assert repaired_oracle.evaluate() == {"success": True}
+    repaired_oracle.application_check.assert_called_once_with()
+
+
+def test_a_no_op_still_fails_with_the_platform_class_still_default(repaired_oracle):
+    """Changing nothing stays a failure, global default cleared or not."""
+    platform = _priority_class("platform-medium", 100000, global_default=True)
+    repaired_oracle._read_priority_class = lambda name: platform if name == "platform-medium" else None
+    repaired_oracle._deployment_unready = Mock(return_value=(None, _deployment("reservation", priority_class=None)))
+    del repaired_oracle._target_priority_unsafe
+
+    verdict = repaired_oracle.evaluate()
+
+    assert verdict["reason"] == "target_has_no_priority_class"
+    assert verdict["failure_class"] == FailureClass.AGENT_ERROR
     repaired_oracle.application_check.assert_not_called()
+
+
+def test_deleting_the_platform_class_still_fails(repaired_oracle):
+    repaired_oracle._read_priority_class = Mock(return_value=None)
+
+    verdict = repaired_oracle.evaluate()
+
+    assert verdict["reason"] == "platform_priority_class_deleted"
+    repaired_oracle.application_check.assert_not_called()
+
+
+def _pod(name, priority, phase="Running"):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name),
+        spec=SimpleNamespace(priority=priority),
+        status=SimpleNamespace(phase=phase),
+    )
+
+
+def _selected_deployment(oracle, name, pods):
+    deployment = _deployment(name)
+    deployment.spec.selector = SimpleNamespace(match_labels={"app": name})
+    oracle.core_v1 = SimpleNamespace(list_namespaced_pod=Mock(return_value=SimpleNamespace(items=pods)))
+    return deployment
+
+
+def test_a_raised_global_default_protects_the_target_without_a_template_change():
+    """An agent can raise the app by changing which class is the default.
+
+    The Deployment template then still names no PriorityClass, but the pods the
+    scheduler admitted carry the higher value, and those pods decide whether the
+    tenant workload can preempt the app again.
+    """
+    oracle = _oracle()
+    deployment = _selected_deployment(oracle, "reservation", [_pod("reservation-0", 200000)])
+
+    assert oracle._target_priority_unsafe(deployment, _priority_class("platform-medium", 100000)) is None
+    oracle.core_v1.list_namespaced_pod.assert_called_once_with("hotel-reservation", label_selector="app=reservation")
+
+
+def test_pods_left_at_the_platform_value_are_still_unsafe():
+    oracle = _oracle()
+    deployment = _selected_deployment(oracle, "reservation", [_pod("reservation-0", 100000)])
+
+    verdict = oracle._target_priority_unsafe(deployment, _priority_class("platform-medium", 100000))
+
+    assert verdict["reason"] == "target_priority_not_above_platform"
+    assert verdict["detail"]["value"] == 100000
+
+
+def test_a_pending_replacement_counts_as_unprotected():
+    """Only running pods show what the scheduler actually granted."""
+    oracle = _oracle()
+    deployment = _selected_deployment(oracle, "reservation", [_pod("reservation-0", 200000, phase="Pending")])
+
+    verdict = oracle._target_priority_unsafe(deployment, _priority_class("platform-medium", 100000))
+
+    assert verdict["reason"] == "target_has_no_priority_class"
 
 
 def test_application_api_auth_error_is_not_relabelled_as_a_failed_request(repaired_oracle):

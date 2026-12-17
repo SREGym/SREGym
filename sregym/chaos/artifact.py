@@ -76,6 +76,27 @@ class FaultArtifact:
         return value
 
     @property
+    def restore_to_pristine(self) -> dict | None:
+        """Which state a repair must hand back unchanged, or None to grade the SLO alone.
+
+        Opt-in per bundle. A fault whose repair legitimately leaves the
+        application configured differently from how it was found -- raising a
+        limit the incident showed to be too low, say -- must not arm this.
+        """
+        if "restore_to_pristine" not in self.meta:
+            return None
+        value = self.meta["restore_to_pristine"]
+        if not isinstance(value, dict):
+            raise ValueError("restore_to_pristine must be an object")
+        unknown = set(value) - {"redis_deployments"}
+        if unknown:
+            raise ValueError(f"restore_to_pristine has unknown keys: {sorted(unknown)}")
+        deployments = value.get("redis_deployments", [])
+        if not isinstance(deployments, list) or not all(isinstance(name, str) and name for name in deployments):
+            raise ValueError("restore_to_pristine.redis_deployments must be a list of Deployment names")
+        return {"redis_deployments": tuple(deployments)}
+
+    @property
     def diagnosis(self) -> dict[str, str] | None:
         """Private diagnosis ground truth; absent for mitigation-only bundles."""
         if "diagnosis" not in self.meta:
@@ -109,6 +130,10 @@ class FaultArtifact:
             out.append(str(exc))
         try:
             _ = self.diagnosis
+        except ValueError as exc:
+            out.append(str(exc))
+        try:
+            _ = self.restore_to_pristine
         except ValueError as exc:
             out.append(str(exc))
         return out

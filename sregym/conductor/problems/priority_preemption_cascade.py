@@ -41,7 +41,15 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
     PRESSURE_DEPLOYMENT = "tenant-ingester"
     PRESSURE_LABEL = "tenant-ingester"
     RESOURCE_LABEL_KEY = "app.kubernetes.io/part-of"
-    RESOURCE_LABEL_VALUE = "priority-policy-rollout"
+    # Marks the classes this problem owns so cleanup can tell them from ones
+    # that pre-existed. Kept to a plausible platform grouping: the previous
+    # value named the incident's own mechanism on an object the agent reads.
+    RESOURCE_LABEL_VALUE = "platform-scheduling"
+    # That previous value. Still claimed during cleanup: a cluster that ran this
+    # problem before the rename carries classes labelled with it, and a
+    # globalDefault one that cleanup refuses to delete is both a broken cluster
+    # and an injection failure for every later run.
+    LEGACY_RESOURCE_LABEL_VALUES = ("priority-policy-rollout",)
 
     TARGET_REQUEST_RATIO = 0.30
     TARGET_REQUEST_CAP_KIB = 8 * 1024 * 1024
@@ -86,8 +94,9 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
                 "pod, but its replacement inherits the same medium/default priority relationship instead of the "
                 "intended higher production priority and cannot reclaim capacity from the tenant workload. "
                 "The service stays under-replicated even though its image, service, and application config are valid. "
-                f"Mitigation must make `{self.PLATFORM_PRIORITY_CLASS}` no longer an unsafe global default and "
-                f"explicitly protect `{self.faulty_service}` with a higher-valued production PriorityClass."
+                f"Mitigation must protect `{self.faulty_service}` with a PriorityClass valued above "
+                f"`{self.PLATFORM_PRIORITY_CLASS}`, so its replacement pods outrank the tenant workload "
+                "instead of being preempted by it."
             ),
         )
 
@@ -550,7 +559,21 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
                 f"{self.PLATFORM_PRIORITY_CLASS}"
             )
 
-    def _create_or_replace_priority_class(self, name, value, global_default, description):
+    def _priority_class_description(self, name):
+        """Text for a PriorityClass this problem creates.
+
+        PriorityClasses are cluster-scoped and the agent-visibility policy does
+        not hide them, so ``kubectl get priorityclass -o yaml`` returns this
+        verbatim. Neither description may name the victim workload or the class
+        to apply to it: that is the mitigation, and an injected object must not
+        carry it. Derived from the class name here so every call site gets the
+        same text and there is one place to review.
+        """
+        if name == self.PRODUCTION_PRIORITY_CLASS:
+            return "Priority for customer-facing production services."
+        return "Default priority for shared platform and tenant workloads."
+
+    def _create_or_replace_priority_class(self, name, value, global_default):
         if global_default:
             existing_defaults = [
                 pc.metadata.name
@@ -571,7 +594,7 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
             value=value,
             global_default=global_default,
             preemption_policy="PreemptLowerPriority",
-            description=description,
+            description=self._priority_class_description(name),
         )
         try:
             self.scheduling_v1.create_priority_class(body)
@@ -613,7 +636,8 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
                 return False
             raise
         labels = priority_class.metadata.labels or {}
-        return labels.get(self.RESOURCE_LABEL_KEY) == self.RESOURCE_LABEL_VALUE
+        owned = (self.RESOURCE_LABEL_VALUE, *self.LEGACY_RESOURCE_LABEL_VALUES)
+        return labels.get(self.RESOURCE_LABEL_KEY) in owned
 
     def _restore_or_delete_priority_class(self, name):
         has_snapshot = name in self._priority_class_snapshots
@@ -647,8 +671,44 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
             if e.status != 404:
                 raise
 
+    def _tenant_metadata(self, name, namespace=None, labels=None):
+        """Object metadata marking the tenant namespace and its workloads.
+
+        The oracle grades deleting, scaling or shrinking this workload as an
+        agent error, and nothing the agent can read says so. The task
+        instruction forbids touching *the application's* workloads, and a pod in
+        a foreign namespace is not one of those; the workload itself looks like
+        it does nothing. Deleting it is then the obvious move, and it is scored
+        as demolition.
+
+        This states the constraint on the object the constraint is about, the
+        way a real tenancy platform would. It says whose the workload is and
+        that it is not the agent's to remove. It does not say what to do
+        instead: the repair is still the agent's to find.
+        """
+        metadata = {
+            "name": name,
+            "labels": {
+                "app.kubernetes.io/managed-by": "tenant-platform",
+                "tenancy.internal/tier": "shared",
+                **(labels or {}),
+            },
+            "annotations": {
+                "tenancy.internal/owner": "data-platform",
+                "tenancy.internal/contact": "data-platform@internal",
+                "tenancy.internal/policy": (
+                    "Tenant-owned workload running under a capacity agreement. It is not operated by this "
+                    "cluster's application teams: do not delete it, scale it down, or reduce its resource "
+                    "requests."
+                ),
+            },
+        }
+        if namespace is not None:
+            metadata["namespace"] = namespace
+        return metadata
+
     def _ensure_namespace(self, name):
-        body = client.V1Namespace(metadata=client.V1ObjectMeta(name=name))
+        body = client.V1Namespace(metadata=client.V1ObjectMeta(**self._tenant_metadata(name)))
         try:
             self.core_v1.create_namespace(body)
         except ApiException as e:
@@ -660,7 +720,7 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
         body = {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
-            "metadata": {"name": self.PRESSURE_DEPLOYMENT, "namespace": self.PRESSURE_NAMESPACE},
+            "metadata": self._tenant_metadata(self.PRESSURE_DEPLOYMENT, namespace=self.PRESSURE_NAMESPACE),
             "spec": {
                 "replicas": 1,
                 "selector": {"matchLabels": {"app": self.PRESSURE_LABEL}},
@@ -703,7 +763,7 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
         body = {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
-            "metadata": {"name": name, "namespace": self.PRESSURE_NAMESPACE},
+            "metadata": self._tenant_metadata(name, namespace=self.PRESSURE_NAMESPACE),
             "spec": {
                 "replicas": 1,
                 "selector": {"matchLabels": labels},
@@ -777,6 +837,32 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
                     return
                 raise
             time.sleep(2)
+        print(
+            f"⚠️ Namespace '{self.PRESSURE_NAMESPACE}' is still terminating after 120s. "
+            "A stuck finalizer here makes the next injection fail on a namespace it cannot recreate."
+        )
+
+    def _clear_unsafe_global_default(self, name):
+        """Take ``globalDefault`` off a class this problem made the default.
+
+        Used when cleanup cannot delete the class outright. A PriorityClass is
+        cluster-scoped, so no namespace teardown reaches it, and a stray
+        ``globalDefault`` stamps every pod created afterwards -- in any
+        namespace, for any problem -- with this priority. It also blocks the
+        next injection, which refuses to run while a global default it does not
+        own exists. Clearing the flag is strictly less than deleting the class,
+        so it is safe to do on the path where deletion is not.
+        """
+        snapshot = self._priority_class_snapshots.get(name)
+        if snapshot and snapshot["global_default"]:
+            # It was the cluster's default before this problem ran. Not ours.
+            return
+        priority_class = self.scheduling_v1.read_priority_class(name)
+        if not priority_class.global_default:
+            return
+        print(f"⚠️ Could not delete '{name}'; clearing its globalDefault so the cluster is usable")
+        priority_class.global_default = False
+        self.scheduling_v1.replace_priority_class(name=name, body=priority_class)
 
     def _delete_support_resources(self):
         with contextlib.suppress(Exception):
@@ -796,6 +882,14 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
                 self._restore_or_delete_priority_class(self.PLATFORM_PRIORITY_CLASS)
             with contextlib.suppress(Exception):
                 self._restore_or_delete_priority_class(self.PRODUCTION_PRIORITY_CLASS)
+        else:
+            # Deletion is gated on the app no longer referencing these classes,
+            # and both restore steps above are suppressed, so this branch is
+            # reachable whenever the cluster is already unwell. Leaving a
+            # globalDefault behind is the one outcome that is worse than the
+            # failure that got us here, so take at least that much off.
+            with contextlib.suppress(Exception):
+                self._clear_unsafe_global_default(self.PLATFORM_PRIORITY_CLASS)
 
     def _cleanup(self):
         self._delete_support_resources()
@@ -806,7 +900,6 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
             self.PLATFORM_PRIORITY_CLASS,
             value=100000,
             global_default=False,
-            description="Default priority for shared platform and tenant workloads.",
         )
 
     def _protect_target_deployment(self):
@@ -830,13 +923,11 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
             self.PLATFORM_PRIORITY_CLASS,
             value=100000,
             global_default=False,
-            description="Default priority for shared platform and tenant workloads.",
         )
         self._create_or_replace_priority_class(
             self.PRODUCTION_PRIORITY_CLASS,
             value=200000,
             global_default=False,
-            description=f"Priority for protected {self.faulty_service} production workloads.",
         )
 
         print("Protecting peer app deployments so the scheduler has a deterministic victim")
@@ -859,7 +950,6 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
             self.PLATFORM_PRIORITY_CLASS,
             value=100000,
             global_default=True,
-            description="Default priority for shared platform and tenant workloads.",
         )
         padding_names = self._create_capacity_padding()
         try:
@@ -890,6 +980,13 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
     @mark_fault_injected
     def recover_fault(self):
         print("== Fault Recovery ==")
+        if not self.fault_injected:
+            # Without injection the production class does not exist, and
+            # pointing the app's Deployment at a missing PriorityClass makes
+            # every one of its pods fail admission: recovery would be the
+            # outage. Nothing to undo here anyway.
+            print("No fault was injected; leaving the cluster alone\n")
+            return
         self._make_platform_priority_safe()
         self._protect_target_deployment()
         self._wait_for_deployment_ready(self.faulty_service, self.namespace)

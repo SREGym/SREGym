@@ -262,12 +262,25 @@ def test_slack_scope_guard_permits_the_allowed_postgres_setting():
 
 
 class FakeCheckpointSlack:
-    """svc-message as task 019's release serves it: ``/admin/checkpoint`` is PUT-only,
-    ``/internal/s13/cp`` reports the stored mode and the generation the process booted."""
+    """svc-message as task 019's release serves it.
+
+    ``/admin/checkpoint`` is PUT-only and writes the stored mode;
+    ``/admin/reload`` restarts the role's process, which is what makes the
+    stored mode live and advances ``starts``; ``/internal/s13/cp`` reports the
+    stored mode and the counters. A process that boots on the session handoff
+    leaks the cohort's row lock again, so the holder only clears for a process
+    that booted on the request handoff.
+    """
 
     def __init__(self):
         self.cp = {"mode": "session", "generation": 1, "boot_generation": 1, "starts": 1, "persisted": True}
+        self.booted_mode = "session"
         self.holders = 1
+
+    def _boot(self):
+        self.cp.update(boot_generation=self.cp["generation"], starts=self.cp["starts"] + 1)
+        self.booted_mode = self.cp["mode"]
+        self.holders = 1 if self.booted_mode == "session" else 0
 
     def admin(self, role, path, method="GET", body=None):
         assert role == "message"
@@ -275,7 +288,7 @@ class FakeCheckpointSlack:
             self.cp.update(mode=body["mode"], generation=self.cp["generation"] + 1)
             return {}
         if path == "/admin/reload" and method == "POST":
-            self.cp.update(boot_generation=self.cp["generation"], starts=self.cp["starts"] + 1)
+            self._boot()
             return {}
         if path == "/internal/s13/cp" and method == "GET":
             return dict(self.cp)
@@ -283,14 +296,20 @@ class FakeCheckpointSlack:
 
     def psql(self, sql):
         if "pg_terminate_backend" in sql:
-            terminated, self.holders = self.holders, (0 if self.cp["mode"] == "request" else self.holders)
+            terminated, self.holders = self.holders, (0 if self.booted_mode == "request" else self.holders)
             return str(terminated)
         return str(self.holders)
 
 
-def test_session_handoff_repair_needs_the_persisted_mode_running():
-    app = FakeCheckpointSlack()
+def _injected_handoff_leg(app=None):
+    app = app or FakeCheckpointSlack()
     leg = _bind(SessionHandoffLock(), app)
+    leg.inject()
+    return app, leg
+
+
+def test_session_handoff_repair_needs_the_persisted_mode_running():
+    app, leg = _injected_handoff_leg()
     passed = _passed(leg.checks("declaration"))
     assert not passed["request_mode_persisted"] and not passed["no_channel_seq_lock_holder"]
 
@@ -302,6 +321,68 @@ def test_session_handoff_repair_needs_the_persisted_mode_running():
     app.cp["mode"] = "session"
     leg.recover()
     assert all(r.passed for r in leg.checks("declaration"))
+
+
+def test_a_reply_without_the_boot_counter_does_not_prove_a_live_repair():
+    """The counters used to be read with ``or 0`` and compared to each other.
+
+    A 200 reply that dropped them -- a truncated or changed schema, which is
+    the shape of the bug this check replaced -- then satisfied ``0 >= 0`` and
+    graded the repair live.
+    """
+    app, leg = _injected_handoff_leg()
+    leg.recover()
+    assert _passed(leg.checks("declaration"))["request_mode_live"]
+
+    del app.cp["starts"]
+    assert not _passed(leg.checks("declaration"))["request_mode_live"]
+    app.cp["starts"] = "2"
+    assert not _passed(leg.checks("declaration"))["request_mode_live"]
+
+
+def test_writing_the_stored_mode_without_restarting_is_not_a_live_repair():
+    """The stored mode is reachable directly through the operator's DSN.
+
+    Setting it there and killing the holder leaves the running process on the
+    session handoff; it used to satisfy every declaration check because the
+    generation counters were untouched.
+    """
+    app, leg = _injected_handoff_leg()
+    app.cp["mode"] = "request"
+    app.holders = 0
+
+    passed = _passed(leg.checks("declaration"))
+    assert passed["request_mode_persisted"] and passed["no_channel_seq_lock_holder"]
+    assert not passed["request_mode_live"]
+
+
+def test_confirming_the_persisted_mode_a_second_time_is_still_a_repair():
+    """PUT, reload, PUT again: a natural "did the setting take?" move.
+
+    The running process is on the request handoff throughout, so this is a
+    repaired system; comparing generation counters failed it.
+    """
+    app, leg = _injected_handoff_leg()
+    leg.recover()
+    app.admin("message", "/admin/checkpoint", "PUT", {"mode": "request"})
+
+    assert all(r.passed for r in leg.checks("declaration"))
+
+
+def test_injection_rearms_the_session_handoff_on_a_recovered_cluster():
+    """Recovery is the repair here, so nothing else puts the role back.
+
+    Without re-arming, a second injection waits out its whole timeout for a
+    lock holder that the request handoff cannot produce.
+    """
+    app, leg = _injected_handoff_leg()
+    leg.recover()
+    assert app.booted_mode == "request" and app.holders == 0
+
+    leg.inject()
+    assert app.cp["mode"] == "session" and app.booted_mode == "session"
+    assert leg.injected_starts == app.cp["starts"]
+    assert not _passed(leg.checks("declaration"))["no_channel_seq_lock_holder"]
 
 
 # ---------------------------------------------------------------------- Saleor

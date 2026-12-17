@@ -191,6 +191,30 @@ class PriorityPreemptionCascadeSaleor(PriorityPreemptionCascadeHotelReservation)
     observability) started earlier, and the scheduler reprieves older pods of
     equal priority first. The load generator is left out of the peer
     protection rollout so its ledger survives.
+
+    Known limitation, deliberate and not yet decided: the peer rollout covers
+    Deployments only, so postgres, valkey and rabbitmq stay at priority 0
+    throughout. Two things follow, and a reader should not mistake either for
+    an oversight in the oracle.
+
+    The accepted end state is not a fully safe cluster. The tenant workload
+    still holds platform-medium explicitly while the datastores sit at 0, so it
+    could preempt the database even after the graded repair. An agent that
+    reasons the policy through and protects the datastores as well is doing the
+    better job and gets no credit for it; calibration recorded agents noticing
+    exactly this.
+
+    And the repair works partly by luck. Raising the API above platform-medium
+    makes the scheduler evict the node's lower-priority pods and re-admit them
+    most-important-first, so the large platform-medium tenant pod is considered
+    before the small priority-0 datastore pods and is the one left evicted. At
+    these sizes that holds. If the tenant pod were smaller than the target's
+    request, the datastores would be the pods left Pending instead, and a
+    PVC-bound StatefulSet pod that cannot return to its node stays Pending.
+
+    Extending the rollout to StatefulSets would fix both, at the cost of
+    restarting postgres during injection and changing the victim tie-break this
+    problem depends on. That trade needs a live run behind it.
     """
 
     UNPROTECTED_PEERS = ("loadgen",)
@@ -223,10 +247,12 @@ class PriorityPreemptionCascadeSaleor(PriorityPreemptionCascadeHotelReservation)
                 "medium default and a memory request large enough to force scheduler preemption on the API pod's "
                 "node. The scheduler evicted the API pod; its replacement inherits the same medium default instead "
                 f"of the higher `{self.PRODUCTION_PRIORITY_CLASS}` class, cannot preempt the tenant back and stays "
-                f"Pending, so Service `{service_name}` has no endpoints and the API is down even though its image, "
-                f"Service and config are valid. Mitigation must make `{self.PLATFORM_PRIORITY_CLASS}` no longer an "
-                f"unsafe global default and explicitly protect `{faulty_service}` with a higher-valued production "
-                "PriorityClass (without deleting the tenant workload or shrinking requests)."
+                f"Pending, so `{faulty_service}` runs below its configured replica count and Service "
+                f"`{service_name}` serves the whole checkout workload from its remaining replica, saturating it, "
+                f"even though its image, Service and config are valid. Mitigation must protect `{faulty_service}` "
+                "with a PriorityClass "
+                f"valued above `{self.PLATFORM_PRIORITY_CLASS}`, so its replacement pods outrank the tenant "
+                "workload (without deleting that workload or shrinking requests)."
             ),
             oracle_factory=PriorityPreemptionMitigationOracle,
             health_oracle_factory=lambda problem: LoadgenHealthOracle(problem, window_s=180.0),

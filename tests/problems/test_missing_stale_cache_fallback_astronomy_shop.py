@@ -440,8 +440,49 @@ def test_delay_active_is_unknown_unless_measured(problem, measured, expected):
 
 def test_wait_for_delay_needs_an_explicit_answer(problem, monkeypatch):
     monkeypatch.setattr(problem_module, "time", Clock())
+    problem.rollout_pods = Mock(return_value=["recommendation-1"])
     problem.delay_active = Mock(return_value=None)
     assert problem.wait_for_delay(active=False) is False
+
+
+@pytest.mark.parametrize(
+    ("per_pod", "expected"),
+    [
+        ([True, True], True),
+        ([False, False], False),
+        ([True, False], None),
+        ([True, None], None),
+        ([], None),
+    ],
+)
+def test_the_delay_state_is_the_whole_rollouts(problem, per_pod, expected):
+    """A pod that joined after the NetworkChaos was created is not held by it.
+
+    The Schedule re-applies the delay only every 30 s, so one measurement from the
+    newest pod could report a live delay while another pod still answered in full.
+    """
+    pods = [f"recommendation-{i}" for i in range(len(per_pod))]
+    problem.rollout_pods = Mock(return_value=pods)
+    problem.delay_active = Mock(side_effect=lambda pod: per_pod[pods.index(pod)])
+
+    assert problem.delay_active_on_rollout() is expected
+
+
+def test_a_rollout_that_cannot_be_listed_is_not_a_delay_verdict(problem):
+    problem.rollout_pods = Mock(side_effect=RuntimeError("pods is forbidden"))
+    assert problem.delay_active_on_rollout() is None
+
+
+def test_wait_for_delay_measures_every_pod_of_the_rollout(problem, monkeypatch):
+    monkeypatch.setattr(problem_module, "time", Clock())
+    problem.rollout_pods = Mock(return_value=["recommendation-1", "recommendation-2"])
+    problem.delay_active = Mock(return_value=True)
+
+    assert problem.wait_for_delay(active=True) is True
+    assert sorted(call.kwargs["pod"] for call in problem.delay_active.call_args_list) == [
+        "recommendation-1",
+        "recommendation-2",
+    ]
 
 
 def test_wait_until_answering_waits_while_nothing_is_behind_the_service(problem, monkeypatch):
@@ -462,3 +503,84 @@ def test_probes_that_never_run_are_reported_as_unavailable(problem, monkeypatch)
     problem.probe_recommendations = Mock(return_value=[{"ok": False, "ms": 0.0, "code": "EXEC_FAILED", "error": "x"}])
     with pytest.raises(ProbeUnavailable):
         problem.wait_until_answering()
+
+
+def _deployment(*, generation=1, observed=1, replicas=1, ready=1, updated=1, available=1):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(generation=generation),
+        spec=SimpleNamespace(replicas=replicas),
+        status=SimpleNamespace(
+            observed_generation=observed,
+            replicas=replicas,
+            ready_replicas=ready,
+            updated_replicas=updated,
+            available_replicas=available,
+        ),
+    )
+
+
+def test_wait_for_rollout_returns_once_the_overlay_rollout_has_settled(problem, monkeypatch):
+    monkeypatch.setattr(problem_module, "time", Clock())
+    problem.kubectl.apps_v1_api = SimpleNamespace(
+        read_namespaced_deployment=Mock(side_effect=[_deployment(observed=0), _deployment(), _deployment()])
+    )
+    problem.rollout_pods = Mock(side_effect=[[], ["recommendation-2"]])
+
+    problem.wait_for_rollout()
+
+    # Once for the stale generation, once more while no pod of the new revision is running yet.
+    assert problem.kubectl.apps_v1_api.read_namespaced_deployment.call_count == 3
+
+
+def test_wait_for_rollout_does_not_settle_while_a_replaced_pod_is_still_running(problem, monkeypatch):
+    """Two running pods for one replica means the old revision is still answering."""
+    monkeypatch.setattr(problem_module, "time", Clock())
+    problem.kubectl.apps_v1_api = SimpleNamespace(read_namespaced_deployment=Mock(return_value=_deployment()))
+    problem.rollout_pods = Mock(return_value=["recommendation-1", "recommendation-2"])
+
+    with pytest.raises(RuntimeError, match="did not settle"):
+        problem.wait_for_rollout(timeout_s=10)
+
+
+def test_injection_settles_the_overlay_rollout_before_applying_the_delay(problem, monkeypatch):
+    """Both shapes of injection failure seen in calibration start in this window."""
+    monkeypatch.setattr(problem_module, "time", Clock())
+    steps = []
+    problem._deployment_image = Mock(return_value="recommendation:1.0")
+    problem._buggy_source = "CATALOG_TIMEOUT_SECONDS = 1.0"
+    problem.BUGGY_MARKER = "CATALOG_TIMEOUT_SECONDS"
+    problem._overlay = lambda source: steps.append("overlay")
+    problem.wait_for_rollout = lambda *a, **k: steps.append("settle")
+    problem._overlay_live = Mock(return_value=True)
+    problem.wait_until_answering = Mock()
+    problem._warm_cache = Mock()
+    problem._ensure_chaos_mesh = Mock()
+    problem.apply_delay = lambda **kwargs: steps.append("delay")
+    problem.wait_for_delay = Mock(return_value=True)
+    problem.probe_recommendations = Mock(return_value=[{"ok": False, "ms": 1000.0, "code": "DEADLINE_EXCEEDED"}])
+    problem._incident_confirmed = Mock(return_value=True)
+    problem.release_client = Mock()
+
+    assert MissingStaleCacheFallbackAstronomyShop.inject_fault(problem) is True
+    assert steps == ["overlay", "settle", "delay"]
+
+
+def test_the_source_the_agent_reads_states_both_ends_of_the_freshness_policy():
+    """The grading boundary is only fair if the cluster says where it is."""
+    source = (problem_module._ASSETS / "missing_stale_cache_fallback_recommendation.py").read_text()
+    policy = source.split("catalog_ids = []")[0].splitlines()[-3:]
+    policy = " ".join(line.lstrip("# ") for line in policy)
+    assert "2 minutes old are acceptable" in policy
+    assert "Older than that is not" in policy
+    assert "fail" in policy
+
+
+def test_the_reference_fix_does_not_report_its_cache_as_disabled():
+    fixed = (problem_module._ASSETS / "missing_stale_cache_fallback_recommendation_fixed.py").read_text()
+    assert 'span.set_attribute("app.recommendation.cache_enabled", True)' in fixed
+    assert 'span.set_attribute("app.recommendation.cache_enabled", False)' not in fixed
+
+
+def test_the_root_cause_rubric_describes_the_cause_not_the_repair():
+    assert "recommendation_server.py" not in problem_module.ROOT_CAUSE
+    assert "no graceful" in problem_module.ROOT_CAUSE
