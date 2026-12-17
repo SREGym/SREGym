@@ -24,6 +24,15 @@ class CompoundedOracle(Oracle):
         for oracle in self.oracles.values():
             oracle.capture_baseline()
 
+    def capture_handover(self) -> None:
+        """The conductor calls this on the problem's oracle, so a child in here needs it passed on.
+
+        Without this a composed oracle would grade a window that never starts, or read a
+        snapshot that was never taken. The children's default is a no-op.
+        """
+        for oracle in self.oracles.values():
+            oracle.capture_handover()
+
     def evaluate_fault_readiness(self):
         """Confirm a known fault without also waiting for recovery traffic.
 

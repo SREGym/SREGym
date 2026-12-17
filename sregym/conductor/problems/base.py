@@ -41,6 +41,9 @@ class Problem(ABC):
 
         return f"[fault_spec] {meta} || {description.strip()}"
 
+    def capture_agent_handover(self) -> None:  # noqa: B027 - optional lifecycle hook
+        """Capture evaluation evidence after propagation and before the first agent stage."""
+
     def end_attempt(self) -> None:  # noqa: B027 - optional lifecycle hook
         """Stop this problem's background workload: the attempt is over.
 

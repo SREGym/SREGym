@@ -25,6 +25,21 @@ class Oracle(ABC):
         """
         return
 
+    def capture_handover(self) -> None:
+        """Record the state the agent is handed, after propagation.
+
+        The conductor calls this once, after the propagation window and after
+        ``capture_agent_handover``, and nothing else takes the mark: it is what
+        separates the incident's own damage from the agent's. ``CompoundedOracle``
+        only passes it on to its children. An oracle that snapshots during
+        ``inject_fault`` instead grades the whole propagation window -- up to
+        23 minutes of the incident ageing -- against the agent.
+
+        This must not replace the original healthy baseline or modify the app.
+        The default preserves existing oracles' lifecycle.
+        """
+        return
+
     @classmethod
     def _failure_classes(cls) -> dict[str, str]:
         """This oracle's table merged with every table it inherits.

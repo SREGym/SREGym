@@ -532,6 +532,17 @@ class Conductor:
             # After propagation, so a hook that waits for the fault to show up
             # on the agent's side overlaps the sleep instead of adding to it.
             await self._run_hook("after_fault_injection", fault_injected_at=injected_at)
+            # Snapshot the state the agent is handed, after any hook has run.
+            capture_agent_handover = getattr(self.problem, "capture_agent_handover", None)
+            if capture_agent_handover is not None:
+                with self._phase("capture_agent_handover"):
+                    capture_agent_handover()
+            # The one place the handover mark is taken: everything an oracle grades as the
+            # agent's doing happens after this call. A problem must not take it in inject_fault,
+            # which runs before the propagation window.
+            mitigation_oracle = getattr(self.problem, "mitigation_oracle", None)
+            if mitigation_oracle is not None:
+                mitigation_oracle.capture_handover()
 
         if start_index < len(self.stage_sequence):
             stage = self.stage_sequence[start_index]
