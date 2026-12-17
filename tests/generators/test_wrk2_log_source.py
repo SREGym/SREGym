@@ -19,9 +19,7 @@ def manager(pods):
     wrk = Wrk2WorkloadManager.__new__(Wrk2WorkloadManager)
     wrk.namespace = "app"
     wrk.job_name = "wrk2-job"
-    wrk.core_v1_api = SimpleNamespace(
-        list_namespaced_pod=lambda namespace, label_selector: SimpleNamespace(items=pods)
-    )
+    wrk.core_v1_api = SimpleNamespace(list_namespaced_pod=lambda namespace, label_selector: SimpleNamespace(items=pods))
     return wrk
 
 

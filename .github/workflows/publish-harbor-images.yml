@@ -18,7 +18,7 @@ on:
         description: Image tag (default is the commit's short SHA)
         required: false
       latest:
-        description: Also tag the sidecar image as latest
+        description: Also tag the Harbor runtime as latest
         type: boolean
         default: false
 
@@ -49,7 +49,7 @@ jobs:
           file: mcp_server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/sregym/sregym-mcp:sha-${{ github.sha }}
+          tags: ghcr.io/sregym/sregym-harbor:mcp-${{ github.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
