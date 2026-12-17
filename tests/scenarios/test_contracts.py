@@ -1,5 +1,6 @@
 """The scenario task contracts and the problems built from them."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -212,3 +213,94 @@ def test_diagnosis_mutations_stay_with_their_cause(offline_cluster):
     assert "min-replicas-to-write" not in database
     assert "min-replicas-to-write" in queue
     assert "SET GLOBAL max_user_connections" not in queue
+
+
+def _published_percent(text: str, prefix: str) -> float:
+    match = re.search(re.escape(prefix) + r"([0-9.]+)%", text)
+    assert match, f"the ticket states no limit after {prefix!r}"
+    return float(match.group(1))
+
+
+@pytest.mark.parametrize("slug", ALL_TASKS)
+def test_every_contract_exposes_its_public_requirements(slug):
+    task = ScenarioTask.load(slug)
+    requirements = task.public_requirements
+    assert requirements and all({"id", "text"} <= set(r) for r in requirements)
+    # Every graded outcome check traces back to a requirement that exists.
+    declared = {requirement["id"] for requirement in requirements}
+    for check in (task.ground_truth["verification"]["outcome"] or {}).get("checks", []):
+        assert set(check.get("requirement_ids") or []) <= declared
+
+
+def test_only_the_queue_oom_contract_protects_its_running_instances():
+    protected = {slug: ScenarioTask.load(slug).restart_identity for slug in ALL_TASKS}
+    assert [slug for slug, identity in protected.items() if identity] == [ALL_TASKS[1]]
+    identity = protected[ALL_TASKS[1]]
+    assert identity["protected_services"] == ["mariadb", "svc-redis-cache", "svc-redis-queue"]
+    assert identity["challenge_service"] == "svc-redis-queue"
+
+
+@pytest.mark.parametrize("problem_cls", SCENARIO_PROBLEM_CLASSES, ids=lambda c: c.PROBLEM_ID)
+def test_the_ticket_discloses_every_band_the_oracle_grades(offline_cluster, problem_cls):
+    """The contract calls these "the disclosed limit"; the ticket is where they are disclosed."""
+    problem = problem_cls()
+    description = problem.app.description
+    thresholds = problem.task.thresholds
+    assert "Acceptance criteria for this incident." in description
+    assert f"sampled for {problem.task.soak_s:g} seconds" in description
+
+    # Never looser than the band evaluate_outcome applies, contract tolerance included.
+    error_rate = _published_percent(description, "Request error rate: at most ")
+    goodput = _published_percent(description, "Correct goodput: at least ")
+    assert error_rate <= thresholds["error_rate_max"] * 100 * 1.2 + 1e-9
+    assert goodput >= thresholds["goodput_min_ratio"] * 100 * 0.8 - 1e-9
+
+    for driver in thresholds.get("by_driver") or {}:
+        assert f"The {driver} traffic lane" in description
+    if problem.task.gates_latency:
+        assert f"p{problem.outcome_spec().latency_percentile:g} at most" in description
+        for kind, band in thresholds["p99_ms_by_phase"].items():
+            stated = re.search(rf"(\d+) ms at {kind}", description)
+            assert stated and int(stated.group(1)) <= band * 1.2 + 1e-9
+    else:
+        assert "latency" not in description.lower()
+
+
+@pytest.mark.parametrize("problem_cls", SCENARIO_PROBLEM_CLASSES, ids=lambda c: c.PROBLEM_ID)
+def test_the_ticket_still_withholds_the_private_half_of_the_contract(offline_cluster, problem_cls):
+    """Control for the disclosure above: publishing more must not publish the answer."""
+    problem = problem_cls()
+    description = problem.app.description
+    # The grading contract's answer key and the diagnosis the judge grades against.
+    for finding in problem.task.answer_key:
+        assert finding["component"] not in description
+        mechanism = " ".join(str(finding.get("mechanism", "")).split())
+        assert mechanism and mechanism not in description
+    for cause in problem.root_causes:
+        assert cause not in description
+    for leg in problem.legs:
+        assert not leg.describe() or leg.describe() not in description
+    # The reference repair.
+    for line in (problem.task.directory / "solve.sh").read_text().splitlines():
+        command = line.strip()
+        if len(command) > 30 and not command.startswith("#"):
+            assert command not in description
+
+
+def test_the_frappe_tickets_withhold_the_requirement_texts_that_name_their_faults(offline_cluster):
+    """Why the bands are published and the requirement prose is not."""
+    leaking = {
+        "frappe_desk_and_queue_outage": {"DB-1": "max_user_connections"},
+        "frappe_writes_and_queue_oom": {
+            "DB-1": "read_only",
+            "REDIS-1": "dequeue permissions",
+            "DB-SCOPE-1": "INSERT and UPDATE grants",
+        },
+    }
+    for problem_id, requirements in leaking.items():
+        problem = SCENARIO_PROBLEMS[problem_id]()
+        texts = {r["id"]: r["text"] for r in problem.task.public_requirements}
+        for requirement_id, phrase in requirements.items():
+            assert phrase in texts[requirement_id], "the contract states the injected cause in this requirement"
+            assert texts[requirement_id] not in problem.app.description
+            assert phrase not in problem.app.description

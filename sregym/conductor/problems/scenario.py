@@ -16,7 +16,12 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
-from sregym.conductor.oracles.scenario import CheckResult, OutcomeSpec, ScenarioMitigationOracle
+from sregym.conductor.oracles.scenario import (
+    CheckResult,
+    OutcomeSpec,
+    ScenarioMitigationOracle,
+    describe_outcome,
+)
 from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.contracts.scenarios.task import ScenarioTask
 from sregym.utils.decorators import mark_fault_injected
@@ -153,6 +158,52 @@ class ScenarioProblem(Problem):
         parts.append("\n".join(f"> {line}" if line else ">" for line in self.task.ticket.splitlines()))
         if self.GROUND_RULES:
             parts.append(self.GROUND_RULES.strip())
+        criteria = self.compose_acceptance_criteria()
+        if criteria:
+            parts.append(criteria)
+        return "\n\n".join(parts)
+
+    def compose_acceptance_criteria(self) -> str:
+        """The finish line the mitigation oracle holds the repair to.
+
+        The contract's ``public_requirements`` are written against "the
+        disclosed limit", "the disclosed floor" and "the disclosed per-driver
+        thresholds", and 007 writes its own band values into one of them. Until
+        this was composed into the ticket nothing disclosed any of it, so every
+        numeric gate the oracle applies had no stated finish line.
+
+        What is published is the bands themselves, generated from the same
+        :class:`OutcomeSpec` the oracle grades with, plus the restart policy the
+        contract protects. What stays private is the requirement *texts*: 002's
+        and 005's are phrased in terms of their injected faults ("MariaDB
+        read_only and the site account's INSERT and UPDATE privileges must start
+        at their faulted values", "only the missing dequeue permissions may be
+        restored"), so publishing them verbatim would hand over the diagnosis
+        the problem exists to test.
+        """
+        spec = self.outcome_spec()
+        limits, notes = describe_outcome(spec)
+        if not limits:
+            return ""
+        parts = [
+            "Acceptance criteria for this incident. Once you hand the system back, client-measured health is "
+            f"sampled for {spec.soak_s:g} seconds and has to stay inside these limits:",
+            "\n".join(f"- {line}" for line in limits),
+            *notes,
+        ]
+        protected = self.task.restart_identity.get("protected_services") or []
+        if protected:
+            sentence = (
+                "These services must still be the instances they are now when that window ends: "
+                f"{', '.join(protected)}. Repair them in place rather than replacing them."
+            )
+            challenge = self.task.restart_identity.get("challenge_service")
+            if challenge:
+                sentence += (
+                    f" The platform restarts {challenge} itself after you hand back, to confirm the repair "
+                    "survives it; that restart is its own and does not count against you."
+                )
+            parts.append(sentence)
         return "\n\n".join(parts)
 
     def compose_root_causes(self) -> list[str]:

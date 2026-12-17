@@ -85,6 +85,29 @@ class ScenarioTask:
         return any("latency" in (check_id or "") for check_id in self.outcome_check_ids)
 
     @property
+    def public_requirements(self) -> list[dict[str, str]]:
+        """The obligations the contract marks public, as ``{id, text}`` pairs.
+
+        Every graded check names the requirement ids it enforces, and each
+        requirement's text refers to the bands as "the disclosed limit", "the
+        disclosed floor" and "the disclosed thresholds". The texts themselves are
+        written at different depths per task: 019's are fragments quoted straight
+        out of its own ticket, while 002's and 005's spell the obligation out in
+        verifier detail and name the injected faults while doing so. They are the
+        traceability map from a graded check back to a public obligation, not a
+        section to paste into a prompt -- which is why
+        :meth:`ScenarioProblem.compose_acceptance_criteria` publishes the bands
+        these texts call disclosed rather than the texts.
+        """
+        verification = self.ground_truth.get("verification") or {}
+        return [dict(requirement) for requirement in (verification.get("public_requirements") or [])]
+
+    @property
+    def restart_identity(self) -> dict[str, Any]:
+        """Services whose running instance the repair must preserve, and the verifier's exemption."""
+        return copy.deepcopy((self.ground_truth.get("docker_state") or {}).get("restart_identity") or {})
+
+    @property
     def answer_key(self) -> list[dict[str, str]]:
         """The (service, component, mechanism) findings the incident is graded on."""
         findings = self.ground_truth.get("ground_truth_set") or [self.ground_truth.get("ground_truth")]

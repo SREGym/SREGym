@@ -26,6 +26,7 @@ the outcome gate over the soak.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -195,6 +196,85 @@ def evaluate_outcome(summary: dict[str, Any], spec: OutcomeSpec) -> list[CheckRe
     if spec.gate_latency:
         results.extend(_latency_checks(summary, spec))
     return results
+
+
+def _percent(ratio: float, *, minimum: bool) -> str:
+    """A band as a percentage, rounded so the stated limit is never the looser one.
+
+    Rounded to nine places first, so binary noise in the tolerance arithmetic
+    (0.8 * 0.8 == 0.6400000000000001) does not round a floor up a whole tenth.
+    """
+    scaled = round(float(ratio) * 100.0, 9)
+    rounded = math.ceil(scaled * 10) / 10 if minimum else math.floor(scaled * 10) / 10
+    return f"{rounded:.1f}%"
+
+
+def describe_outcome(spec: OutcomeSpec) -> tuple[list[str], list[str]]:
+    """The bands :func:`evaluate_outcome` applies, as (limits, notes) for the agent's ticket.
+
+    Built from the same :class:`OutcomeSpec` the oracle grades with, so the
+    ticket cannot drift from the grader, and stating the limits after the
+    contract tolerance rather than before, because those are the ones that
+    decide the verdict. A band that nothing can fail -- an error-rate ceiling of
+    100%, a goodput floor of zero -- is left out rather than stated as a limit.
+    The contract's own public requirements call these "the disclosed limit" and
+    "the disclosed floor"; this is what discloses them.
+    """
+    thresholds = spec.thresholds
+    limits = ["Traffic has to keep flowing: a window with no recorded requests fails."]
+    if "error_rate_max" in thresholds:
+        ceiling = relaxed_ceiling(thresholds["error_rate_max"], maximum=1.0, tolerance=spec.tolerance)
+        if ceiling < 1.0:
+            limits.append(f"Request error rate: at most {_percent(ceiling, minimum=False)}.")
+    if "goodput_min_ratio" in thresholds:
+        floor = relaxed_floor(thresholds["goodput_min_ratio"], tolerance=spec.tolerance)
+        if floor > 0.0:
+            limits.append(
+                f"Correct goodput: at least {_percent(floor, minimum=True)} of the requests scheduled against "
+                "the service, counting the ones the client could not send."
+            )
+    for driver, bands in sorted((thresholds.get("by_driver") or {}).items()):
+        clauses = []
+        floor = relaxed_floor(bands.get("goodput_min_ratio", 0.0), tolerance=spec.tolerance)
+        if floor > 0.0:
+            clauses.append(f"correct goodput at least {_percent(floor, minimum=True)}")
+        ceiling = relaxed_ceiling(bands.get("error_rate_max", 1.0), maximum=1.0, tolerance=spec.tolerance)
+        if ceiling < 1.0:
+            clauses.append(f"error rate at most {_percent(ceiling, minimum=False)}")
+        lane = f"The {driver} traffic lane has to carry traffic of its own"
+        limits.append(f"{lane}, and hold {' and '.join(clauses)}." if clauses else f"{lane}.")
+
+    notes: list[str] = []
+    latency = _describe_latency(spec) if spec.gate_latency else []
+    if latency:
+        limits.extend(latency)
+        note = (
+            "The latency bands come from reference hardware. They are relaxed, never tightened, to twice the "
+            "latency this deployment showed while healthy."
+        )
+        if spec.settle_s:
+            note += f" Latency is measured after a {spec.settle_s:g}-second settle period."
+        notes.append(note)
+    return limits, notes
+
+
+def _describe_latency(spec: OutcomeSpec) -> list[str]:
+    percentile = f"p{spec.latency_percentile:g}"
+    bands = [("Response latency", spec.thresholds.get("p99_ms_by_phase") or {})]
+    bands += [
+        (f"The {driver} traffic lane's latency", driver_bands)
+        for driver, driver_bands in sorted((spec.thresholds.get("latency_by_driver") or {}).items())
+    ]
+    lines = []
+    for label, phases in bands:
+        if not phases:
+            continue
+        stated = ", ".join(
+            f"{math.floor(relaxed_ceiling(band, tolerance=spec.tolerance))} ms at {kind}"
+            for kind, band in sorted(phases.items())
+        )
+        lines.append(f"{label}: {percentile} at most {stated}.")
+    return lines
 
 
 def _latency_checks(summary: dict[str, Any], spec: OutcomeSpec) -> list[CheckResult]:
