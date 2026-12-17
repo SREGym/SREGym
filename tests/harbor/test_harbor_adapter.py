@@ -259,6 +259,34 @@ def test_score_charges_a_failure_the_oracle_attributes_to_the_agent(task_dir, tm
     assert _score(task_dir, tmp_path, mitigation) == (0, {"reward": 0.0})
 
 
+@pytest.mark.parametrize(
+    ("available", "ready", "selector", "expected"),
+    [
+        (1, True, "web", (0, {"reward": 1.0})),
+        (1, False, "web-missing", (0, {"reward": 0.0})),
+        (1, False, "web", (1, None)),
+        (0, False, "web-missing", (1, None)),
+    ],
+)
+def test_selftest_grades_reach_the_generated_verifier(tmp_path, monkeypatch, available, ready, selector, expected):
+    from sregym.harbor import selftest
+
+    def kubectl(*args):
+        resources = {
+            "deployment": {"status": {"availableReplicas": available}},
+            "endpointslices": {"items": [{"endpoints": [{"conditions": {"ready": ready}}]}]},
+            "service": {"spec": {"selector": {"app": selector}}},
+        }
+        return json.dumps(resources[args[args.index("get") + 1]])
+
+    monkeypatch.setattr(selftest, "_kubectl", kubectl)
+    monkeypatch.setattr(selftest, "KubernetesAPIProxy", lambda **kwargs: None)
+    monkeypatch.setattr(selftest, "GRADE_TIMEOUT_S", 0)
+    session = selftest.SelfTestSession(advertise_host="localhost", proxy_port=16443)
+    task = SREGymAdapter(tmp_path, backend_image="example.test/sregym:1").generate_task(adapter.SELFTEST)
+    assert _score(task, tmp_path, session.grade()) == expected
+
+
 def test_score_reports_backend_failures_as_errors(task_dir, tmp_path):
     grade, reward_file = tmp_path / "grade.json", tmp_path / "reward.json"
     score = _load_score(task_dir, grade, reward_file)

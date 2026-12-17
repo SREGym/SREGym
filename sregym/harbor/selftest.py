@@ -15,6 +15,7 @@ import logging
 import subprocess
 import time
 
+from sregym.conductor.oracles.failure import FailureClass
 from sregym.service.k8s_proxy import KubernetesAPIProxy
 
 logger = logging.getLogger("all.sregym.harbor.selftest")
@@ -71,8 +72,16 @@ class SelfTestSession:
             if ready and available:
                 return {"success": True, "ready_endpoints": ready}
             if time.monotonic() >= deadline:
+                # A no-op leaves the injected selector in place. Missing endpoints alone
+                # could instead be a cluster failure, which the verifier must not score.
+                failure_class = FailureClass.AMBIGUOUS
+                if available:
+                    service = json.loads(_kubectl("-n", NAMESPACE, "get", "service", "web", "-o", "json"))
+                    if service.get("spec", {}).get("selector") == BROKEN_SELECTOR:
+                        failure_class = FailureClass.AGENT_ERROR
                 return {
                     "success": False,
+                    "failure_class": failure_class,
                     "reason": "service_has_no_ready_endpoints" if available else "deployment_unavailable",
                     "ready_endpoints": ready,
                     "available_replicas": available,
