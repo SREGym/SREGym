@@ -171,8 +171,8 @@ SREGYM_2_0_HARBOR_PROBLEMS = (
 # These problems need capabilities outside Harbor's single-container runtime.
 SREGYM_2_0_NATIVE_ONLY_PROBLEMS = (
     "gitlab_support_notifications_repeated",
+    # Score the cache fallback once. The 5s variant remains available by problem ID.
     "missing_stale_cache_fallback_astronomy_shop",
-    "missing_stale_cache_fallback_long_delay_astronomy_shop",
     "workload_imbalance",
     "workload_imbalance_slack_spine",
 )

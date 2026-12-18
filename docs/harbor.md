@@ -199,10 +199,14 @@ the cluster uses it directly.
 
 ## Generate tasks
 
-For SREGym 2.0, `--suite 2.0-harbor` generates 16 tasks. The full native
-suite (`main.py --suite 2.0`) also includes three problems that require
-Chaos Mesh and two that replace kube-proxy. The six postmortem
-recreations now use `--suite 3.0`.
+SREGym 2.0 has 20 problems. `--suite 2.0-harbor` generates the 16 Harbor
+tasks. The full suite (`main.py --suite 2.0`) adds four native problems.
+Two use Chaos Mesh to delay network responses and two replace kube-proxy.
+The six postmortem recreations now use `--suite 3.0`.
+
+The full suite counts the Astronomy Shop cache fallback once, using the
+3-second catalog delay. Run the 5-second variant separately with
+`--problem missing_stale_cache_fallback_long_delay_astronomy_shop`.
 
 ```bash
 # Every eligible problem
@@ -231,10 +235,10 @@ reason:
   a replaced kube-proxy, and an admission-webhook fault that needs denied
   connections to hang. k3s enforces NetworkPolicy with kube-router, which
   rejects them at once (`REJECT --reject-with icmp-port-unreachable`), where
-  Calico drops them. Three problems inject their fault with Chaos Mesh, whose
-  `chaos-daemon` cannot bind-mount the node's `/sys` in the unprivileged
-  cluster. Problems ported to Frappe, Saleor or Slack Spine inherit their
-  source problem's entry.
+  Calico drops them. The unprivileged cluster also prevents the Chaos Mesh
+  daemon from mounting the node's `/sys`. This excludes GitLab support mail
+  and both delay variants of the Astronomy Shop cache fallback. Problems
+  ported to Frappe, Saleor or Slack Spine inherit their source problem's entry.
 - problems too large for one task container (`TOO_LARGE`): the two Train Ticket
   problems (about 29 GB of memory and 22 CPUs) and Blueprint Hotel
   Reservation's two retry storms, whose memory grows until the container

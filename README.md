@@ -178,9 +178,9 @@ Or start with SREGym-Lite:
 uv run main.py --suite sregym-lite --agent stratus --model gpt-5
 ```
 
-The SREGym 2.0 release candidate in this checkout has 16 Harbor problems
-and 5 additional native-only problems. Use `--suite 2.0` for the combined
-set or `--suite 2.0-harbor` for the [Harbor subset](docs/harbor.md).
+SREGym 2.0 has 20 problems. Run all 20 with `--suite 2.0` or the 16
+[Harbor-compatible problems](docs/harbor.md#generate-tasks) with
+`--suite 2.0-harbor`. The other four require native SREGym.
 The six postmortem recreations previously labeled 2.0 now use `--suite 3.0`.
 
 Or run the SREGym-Lite faults on Frappe, Saleor and Slack Spine (see [the ported suite](./docs/SREGym-Lite-Ported.md)):
