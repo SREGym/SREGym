@@ -41,8 +41,8 @@ def test_2_0_is_the_calibrated_harbor_set_plus_native_only_problems():
     assert "1.2" not in PROBLEM_SETS and "1.2-harbor" not in PROBLEM_SETS
     assert PROBLEM_SETS["2.0"] == SREGYM_2_0_PROBLEMS
     assert PROBLEM_SETS["2.0-harbor"] == SREGYM_2_0_HARBOR_PROBLEMS
-    assert len(set(SREGYM_2_0_HARBOR_PROBLEMS)) == len(SREGYM_2_0_HARBOR_PROBLEMS) == 6
-    assert len(set(SREGYM_2_0_NATIVE_ONLY_PROBLEMS)) == len(SREGYM_2_0_NATIVE_ONLY_PROBLEMS) == 4
+    assert len(set(SREGYM_2_0_HARBOR_PROBLEMS)) == len(SREGYM_2_0_HARBOR_PROBLEMS) == 16
+    assert len(set(SREGYM_2_0_NATIVE_ONLY_PROBLEMS)) == len(SREGYM_2_0_NATIVE_ONLY_PROBLEMS) == 5
     assert not set(SREGYM_2_0_HARBOR_PROBLEMS) & set(SREGYM_2_0_NATIVE_ONLY_PROBLEMS)
     assert not set(SREGYM_2_0_PROBLEMS) & set(SREGYM_3_0_PROBLEMS)
 

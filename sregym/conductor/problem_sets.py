@@ -150,16 +150,27 @@ SREGYM_1_1_PROBLEMS = (
 # SREGym 2.0 is the calibrated release. Each repository lists only the
 # problems its registry can construct. Generate Harbor tasks from 2.0-harbor.
 SREGYM_2_0_HARBOR_PROBLEMS = (
+    "gitea_clinic_records_exposed",
+    "gitea_savanna_plans_searchable",
+    "gitea_ticket_shop_orders_rejected",
     "gitlab_notification_delayed_audit_replicated",
     "gitlab_notification_intermittent_replicated",
+    "gitlab_team_notifications_missing",
+    "larder_partner_outages_unpaged",
+    "mattermost_debrief_scorecards_missing",
+    "mattermost_incident_posts_not_unread",
+    "n8n_invoice_payment_incident",
     "priority_preemption_cascade_hotel_reservation",
     "priority_preemption_cascade_saleor",
+    "saleor_card_orders_held",
+    "saleor_return_refunds_late",
     "slack_distractor_volume_seq_lock",
     "timeline_redis_acl_key_restriction_social_network",
 )
 
 # These problems need capabilities outside Harbor's single-container runtime.
 SREGYM_2_0_NATIVE_ONLY_PROBLEMS = (
+    "gitlab_support_notifications_repeated",
     "missing_stale_cache_fallback_astronomy_shop",
     "missing_stale_cache_fallback_long_delay_astronomy_shop",
     "workload_imbalance",

@@ -178,8 +178,8 @@ Or start with SREGym-Lite:
 uv run main.py --suite sregym-lite --agent stratus --model gpt-5
 ```
 
-The SREGym 2.0 release candidate in this checkout has 6 Harbor problems
-and 4 additional native-only problems. Use `--suite 2.0` for the combined
+The SREGym 2.0 release candidate in this checkout has 16 Harbor problems
+and 5 additional native-only problems. Use `--suite 2.0` for the combined
 set or `--suite 2.0-harbor` for the [Harbor subset](docs/harbor.md).
 The six postmortem recreations previously labeled 2.0 now use `--suite 3.0`.
 

@@ -124,10 +124,34 @@ from sregym.service.kubectl import KubeCtl
 from sregym.conductor.problems.slo_problem import slo_problems
 
 
+from sregym.conductor.problems.apps.gitea.clinic_records_exposed import GiteaClinicRecordsExposed
+from sregym.conductor.problems.apps.gitea.savanna_plans_searchable import GiteaSavannaPlansSearchable
+from sregym.conductor.problems.apps.gitea.ticket_shop_orders_rejected import GiteaTicketShopOrdersRejected
+from sregym.conductor.problems.apps.gitlab.support_notifications_repeated import GitLabSupportNotificationsRepeated
+from sregym.conductor.problems.apps.gitlab.team_notifications_missing import GitLabTeamNotificationsMissing
+from sregym.conductor.problems.apps.larder.partner_outages_unpaged import LarderPartnerOutagesUnpaged
+from sregym.conductor.problems.apps.mattermost.channel_counts_unread import MattermostIncidentPostsNotUnread
+from sregym.conductor.problems.apps.mattermost.debrief_scorecards_missing import MattermostDebriefScorecardsMissing
+from sregym.conductor.problems.apps.n8n.invoice_payment_incident import N8nInvoicePaymentIncident
+from sregym.conductor.problems.apps.saleor.card_orders_held import SaleorCardOrdersHeld
+from sregym.conductor.problems.apps.saleor.return_refunds_late import SaleorReturnRefundsLate
+
+
 # fmt: off
 class ProblemRegistry:
     def __init__(self):
         self.PROBLEM_REGISTRY = {
+            "gitea_clinic_records_exposed": GiteaClinicRecordsExposed,
+            "gitea_savanna_plans_searchable": GiteaSavannaPlansSearchable,
+            "gitea_ticket_shop_orders_rejected": GiteaTicketShopOrdersRejected,
+            "gitlab_support_notifications_repeated": GitLabSupportNotificationsRepeated,
+            "gitlab_team_notifications_missing": GitLabTeamNotificationsMissing,
+            "larder_partner_outages_unpaged": LarderPartnerOutagesUnpaged,
+            "mattermost_debrief_scorecards_missing": MattermostDebriefScorecardsMissing,
+            "mattermost_incident_posts_not_unread": MattermostIncidentPostsNotUnread,
+            "n8n_invoice_payment_incident": N8nInvoicePaymentIncident,
+            "saleor_card_orders_held": SaleorCardOrdersHeld,
+            "saleor_return_refunds_late": SaleorReturnRefundsLate,
             # ==================== APPLICATION FAULT INJECTOR ====================
             # --- CORRELATED PROBLEMS ---
             "update_incompatible_correlated": UpdateIncompatibleCorrelated,

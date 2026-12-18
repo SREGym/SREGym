@@ -199,6 +199,11 @@ the cluster uses it directly.
 
 ## Generate tasks
 
+For SREGym 2.0, `--suite 2.0-harbor` generates 16 tasks. The full native
+suite (`main.py --suite 2.0`) also includes three problems that require
+Chaos Mesh and two that replace kube-proxy. The six postmortem
+recreations now use `--suite 3.0`.
+
 ```bash
 # Every eligible problem
 uv run python -m sregym.harbor.adapter --output-dir datasets/sregym
@@ -226,7 +231,7 @@ reason:
   a replaced kube-proxy, and an admission-webhook fault that needs denied
   connections to hang. k3s enforces NetworkPolicy with kube-router, which
   rejects them at once (`REJECT --reject-with icmp-port-unreachable`), where
-  Calico drops them. Two problems inject their fault with Chaos Mesh, whose
+  Calico drops them. Three problems inject their fault with Chaos Mesh, whose
   `chaos-daemon` cannot bind-mount the node's `/sys` in the unprivileged
   cluster. Problems ported to Frappe, Saleor or Slack Spine inherit their
   source problem's entry.

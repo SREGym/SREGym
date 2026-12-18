@@ -432,6 +432,16 @@ def test_inspection_skips_problems_that_cannot_run_on_kind():
     assert "non-emulated" in inspection.skipped["node_clock_drift_hotel_reservation"]
 
 
+def test_inspection_names_every_namespace_an_application_spans():
+    """Larder's incident is an Alertmanager defect in observe and partner outages in partners.
+
+    The ticket used to say "Namespace: larder" alone, because the application can only set
+    ``namespaces`` at the end of ``deploy()`` and Harbor inspects it without a cluster.
+    """
+    inspection = adapter.inspect_problems(["larder_partner_outages_unpaged"])
+    assert inspection.eligible[0].namespaces == ["larder", "partners", "observe"]
+
+
 def test_inspection_skips_ports_of_problems_the_unprivileged_cluster_cannot_run():
     ports = ["calico_route_reflector_label_drift_slack_spine", "node_conntrack_exhaustion_frappe"]
     inspection = adapter.inspect_problems(["network_policy_block", *ports])
@@ -501,3 +511,9 @@ def test_a_fleet_wide_budget_above_the_problem_s_minimum_still_wins(tmp_path):
     generator = SREGymAdapter(tmp_path, backend_image="example.test/sregym:1", agent_timeout=3600)
     task = generator.generate_task(_info(min_agent_timeout_s=2700))
     assert tomllib.loads((task / "task.toml").read_text())["agent"]["timeout_sec"] == 3600.0
+
+
+def test_the_ticket_shop_reconciliation_declares_its_minimum():
+    from sregym.conductor.problems.apps.gitea.ticket_shop_orders_rejected import GiteaTicketShopOrdersRejected
+
+    assert GiteaTicketShopOrdersRejected.min_agent_timeout_s > adapter.DEFAULT_AGENT_TIMEOUT_S

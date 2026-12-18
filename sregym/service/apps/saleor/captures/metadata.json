@@ -1,0 +1,16 @@
+{
+    "Name": "Saleor",
+    "Namespace": "saleor",
+    "Desc": "Saleor headless e-commerce (Django/GraphQL API under uvicorn plus a Celery worker) over PostgreSQL, Valkey and RabbitMQ, driven by cyclical storefront traffic (browsing and checkouts). Card payments go through `card-payments`, a Saleor payment app (Transactions API): cards are authorized at checkout and captured later by the card acquirer, whose sandbox gateway `card-acquirer` keeps the acquirer's own ledger and notifies `card-payments` of captures. `storefront` places card orders. `dispatch`, the warehouse's Saleor App, ships card orders once their payment is captured and records each shipment in Saleor. An `ops-toolbox` pod provides an operator shell: psql with the privileged PostgreSQL DSN in $DB_ADMIN_DSN, curl for the GraphQL API at $SALEOR_API_URL, and RabbitMQ management credentials in $RABBITMQ_ADMIN_URL. PostgreSQL, Valkey and RabbitMQ exporters are scraped by Prometheus. Store policy: the shop's books say what the acquirer did -- every capture the acquirer made is recorded on the order's card transaction together with the acquirer's receipt, no customer is charged twice or refunded for an order they are keeping, every captured order ships, and an order the shop cancels is refunded in full and never ships.",
+    "Supported Operations": [
+        "Browse the product catalog",
+        "Create checkouts and place orders",
+        "Pay by card through the payment app",
+        "Ship paid orders from the warehouse",
+        "Deliver order events asynchronously through Celery"
+    ],
+    "Helm Config": {
+        "release_name": "saleor",
+        "namespace": "saleor"
+    }
+}

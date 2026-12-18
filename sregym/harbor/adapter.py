@@ -96,6 +96,10 @@ K3S_UNSUPPORTED = {
         "injects its fault with Chaos Mesh, whose chaos-daemon bind-mounts the node's /sys; "
         "the unprivileged cluster forbids that mount"
     ),
+    "gitlab_support_notifications_repeated": (
+        "injects its fault with Chaos Mesh, whose chaos-daemon bind-mounts the node's /sys; "
+        "the unprivileged cluster forbids that mount"
+    ),
 }
 
 # Problems that need far more than one task container should hold, with the
@@ -266,7 +270,12 @@ def _inspect_in_this_process(problem_ids: list[str] | None) -> Inspection:
                 problem_id=problem_id,
                 app_name=app.app_name,
                 app_description=str(app.description).strip(),
-                namespaces=list(getattr(app, "namespaces", None) or [app.namespace]),
+                # ``agent_namespaces`` first: an application that spans namespaces but can only
+                # set ``namespaces`` after deploy (the conductor reads that one before deploy) is
+                # inspected here without a cluster, and would otherwise describe itself as one.
+                namespaces=list(
+                    getattr(app, "agent_namespaces", None) or getattr(app, "namespaces", None) or [app.namespace]
+                ),
                 grade_timeout_s=max(DEFAULT_GRADE_TIMEOUT_S, int(oracle_timeout) + 300),
                 steady_state_s=steady_state_s,
                 min_agent_timeout_s=int(getattr(problem, "min_agent_timeout_s", 0) or 0),

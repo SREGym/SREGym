@@ -1,5 +1,7 @@
 """Mattermost Team Edition with retained attachments and external PostgreSQL."""
 
+import json
+from datetime import datetime
 from pathlib import Path
 
 from sregym.service.apps.helpers import image_reference
@@ -65,6 +67,24 @@ class MattermostApplication(PostgresApplication):
 
     def record_query(self, token):
         return f"SELECT count(*) FROM posts WHERE message = 'change-{token}' AND deleteat = 0;"
+
+    def mattermost_pods(self):
+        return list(self.mattermost_pod_starts())
+
+    def mattermost_pod_starts(self):
+        """Each Mattermost pod's creation time in epoch milliseconds, to date a restart.
+
+        An oracle that compares the pods it saw at handover with the pods running now learns
+        *that* one was replaced; the times say *when*, which is what tells a side effect of the
+        agent's own rollout apart from damage the agent left behind.
+        """
+        pods = json.loads(self.command("get", "pods", "-l", f"app={self.slug}", "-o", "json"))["items"]
+        out = {}
+        for pod in pods:
+            created = pod["metadata"].get("creationTimestamp")
+            moment = datetime.fromisoformat(created.replace("Z", "+00:00")) if created else None
+            out[pod["metadata"]["name"]] = int(moment.timestamp() * 1000) if moment else None
+        return out
 
 
 # Existing class names remain available to callers.

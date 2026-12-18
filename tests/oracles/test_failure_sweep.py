@@ -184,6 +184,10 @@ def test_a_reason_is_not_classified_two_ways_without_a_stated_reason():
         ("SearchRateRetryMitigationOracle", "required_deployment_missing"),
         # The imbalance injector can add replicas but never deletes a Deployment.
         ("ImbalanceMitigationOracle", "required_deployment_missing"),
+        # Both Saleor oracles record each workload's replicas at handover.
+        # Missing workloads were present before the agent started.
+        ("SaleorCaptureBooksOracle", "required_deployment_missing"),
+        ("SaleorRefundLedgerOracle", "required_deployment_missing"),
         # The agent rewrites these Deployments as its mitigation, so a stalled
         # rollout is not an environmental signal here.
         ("RollingUpdateMitigationOracle", "required_deployment_not_rolled_out"),
