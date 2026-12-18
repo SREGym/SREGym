@@ -51,7 +51,8 @@ def operator(monkeypatch, tmp_path):
 
     kube.exec_command_checked.side_effect = execute
     monkeypatch.setattr(inject_operator, "KubeCtl", Mock(return_value=kube))
-    monkeypatch.setattr(inject_operator, "RECOVERY_STATE_DIR", tmp_path)
+    monkeypatch.setenv("SREGYM_PROBLEM_STATE_DIR", str(tmp_path))
+    state.recovery_state = tmp_path
     state.kube = kube
     state.injector = inject_operator.K8SOperatorFaultInjector("tidb-cluster")
     return state
@@ -84,7 +85,7 @@ def test_repeated_injection_and_new_injector_restore_the_original_images(operato
     restored = inject_operator.K8SOperatorFaultInjector("tidb-cluster")
     restored.recover_wrong_update_strategy()
     assert operator.cluster["spec"] == operator.original["spec"]
-    assert not list(inject_operator.RECOVERY_STATE_DIR.glob("*.json"))
+    assert not list(operator.recovery_state.glob("*.json"))
     commands = [call.args[0] for call in operator.kube.exec_command_checked.call_args_list]
     assert not any("delete tidbcluster" in command or "https://" in command for command in commands)
 
@@ -94,7 +95,7 @@ def test_recovery_refuses_a_recreated_cluster(operator):
     operator.cluster["metadata"]["uid"] = "different-resource"
     with pytest.raises(RuntimeError, match="recreated"):
         operator.injector.recover_security_context_fault()
-    assert list(inject_operator.RECOVERY_STATE_DIR.glob("*.json"))
+    assert list(operator.recovery_state.glob("*.json"))
 
 
 def test_recovery_without_a_snapshot_does_not_install_a_generic_image(operator):
@@ -109,11 +110,11 @@ def test_storage_recovery_can_resume_after_failed_recreation(operator):
     with pytest.raises(RuntimeError, match="apply failed"):
         operator.injector.recover_non_existent_storage()
     assert operator.cluster is None
-    assert list(inject_operator.RECOVERY_STATE_DIR.glob("*.json"))
+    assert list(operator.recovery_state.glob("*.json"))
     operator.fail_apply = False
     operator.injector.recover_non_existent_storage()
     assert operator.cluster["spec"] == operator.original["spec"]
-    assert not list(inject_operator.RECOVERY_STATE_DIR.glob("*.json"))
+    assert not list(operator.recovery_state.glob("*.json"))
 
 
 def test_recovery_state_is_scoped_to_the_namespace_uid(operator):

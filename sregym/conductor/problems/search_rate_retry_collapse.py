@@ -54,7 +54,6 @@ class SearchRateRetryCollapse(Problem):
     def __init__(self):
         super().__init__(
             app=HotelReservation(
-                mount_failure_scripts=False,
                 deployment_env_overrides=self._vulnerable_deployment_env(),
             )
         )

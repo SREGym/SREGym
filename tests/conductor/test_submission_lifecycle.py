@@ -79,7 +79,7 @@ def test_status_exposes_remaining_budget_without_changing_stage(monkeypatch, dea
     conductor.agent_timeout_seconds = timeout
     monkeypatch.setattr(conductor_api, "_conductor", conductor)
     monkeypatch.setattr(conductor_api.time, "monotonic", lambda: 1000)
-    expected = {"stage": "diagnosis"}
+    expected = {"stage": "diagnosis", "awaiting_submission": True}
     if remaining is not None:
         expected["agent_remaining_seconds"] = remaining
     assert asyncio.run(conductor_api.get_status()) == expected
@@ -110,6 +110,30 @@ def test_conductor_rejects_duplicate_submission_during_evaluation():
     finally:
         gate.set()
         _wait_for_current_evaluation(conductor)
+
+
+def test_a_submission_under_evaluation_is_not_an_open_stage(monkeypatch):
+    # The stage keeps its name while its submission is graded. A harness that
+    # re-prompted its agent on the name alone would let the agent edit the
+    # cluster underneath the oracle that is grading it.
+    gate = threading.Event()
+    conductor = _conductor(diagnosis_evaluation=lambda _solution: gate.wait(2))
+    monkeypatch.setattr(conductor_api, "_conductor", conductor)
+    assert conductor.awaiting_submission is True
+
+    async def run():
+        await conductor.submit("diagnosis", expected_stage="diagnosis")
+        status = await conductor_api.get_status()
+        assert status["stage"] == "diagnosis"
+        assert status["awaiting_submission"] is False
+
+    try:
+        asyncio.run(run())
+    finally:
+        gate.set()
+        _wait_for_current_evaluation(conductor)
+
+    assert conductor.awaiting_submission is True, "the next stage is open again once grading is done"
 
 
 def test_legacy_early_mitigation_waits_and_is_accepted_for_mitigation(monkeypatch):
@@ -296,7 +320,8 @@ def test_closed_incomplete_attempt_does_not_claim_all_stages_were_graded(monkeyp
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             status = await client.get("/status")
             late = await client.post("/submit", json={"stage": "mitigation", "solution": ""})
-            assert status.json() == {"stage": "done"}
+            # A closed attempt owes nothing: a harness must not re-prompt here.
+            assert status.json() == {"stage": "done", "awaiting_submission": False}
             assert late.status_code == 409
             assert "no longer accepts" in late.json()["detail"]
 
@@ -711,6 +736,47 @@ def test_oracle_budget_is_bound_to_accepted_stage():
         await conductor.wait_for_submission_evaluations(timeout=0.02)
         await task
         await conductor.wait_for_submission_work(timeout=1)
+
+    try:
+        asyncio.run(run())
+    finally:
+        gate.set()
+        _wait_for_current_evaluation(conductor)
+    assert conductor.submission_stage == "done"
+
+
+def test_the_oracle_budget_is_granted_on_top_of_the_drain_margin():
+    """A stage gets the oracle's declared budget *plus* the drain, as Harbor
+    provisions it (``max(900, oracle + 300)`` in harbor/adapter.py).
+
+    ``max(drain, oracle)`` fired at the oracle's own declared deadline, so the
+    drain the stage still needs came out of the oracle's budget and the margin
+    was unreachable. An evaluation cut short drops the trial rather than failing
+    it, and the expensive path through an oracle is usually the repaired one --
+    so the bias runs toward dropping trials that deserved to pass.
+    """
+    gate = threading.Event()
+    conductor = _conductor(mitigation_evaluation=lambda _: gate.wait(5))
+    conductor.current_stage_index = 1
+    conductor.submission_stage = "mitigation"
+    conductor.problem = SimpleNamespace(
+        mitigation_oracle=SimpleNamespace(evaluation_timeout_seconds=1.0),
+        recover_fault=lambda: None,
+        app=SimpleNamespace(cleanup=lambda: None),
+    )
+
+    async def run():
+        await conductor.submit("", expected_stage="mitigation")
+
+        async def release():
+            # Past the oracle's own 1.0s budget, inside 1.0 + 0.5.
+            await asyncio.sleep(1.2)
+            gate.set()
+
+        task = asyncio.create_task(release())
+        await conductor.wait_for_submission_evaluations(timeout=0.5)
+        await task
+        await conductor.wait_for_submission_work(timeout=2)
 
     try:
         asyncio.run(run())

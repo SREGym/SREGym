@@ -51,6 +51,34 @@ ALL_CLASSES = frozenset(
     }
 )
 
+#: The verdicts a trial may be scored on: a success, or a failure the oracle can
+#: attribute to the agent. Everything else is unscored and reported as an
+#: infrastructure error, because a reward of 0 is a statement about the model and
+#: these classes do not support one.
+#:
+#: An allow-list rather than a deny-list on purpose. ``classify()`` deliberately
+#: falls back to ``AMBIGUOUS`` for an unmapped reason, so that adding a reason
+#: code can never fail a run; under a deny-list that default bucket is also the
+#: scored-as-failure bucket, and a reason nobody has classified yet is charged to
+#: the model. Here the untriaged default is unscored until someone places it,
+#: which is the honest direction to fail.
+#:
+#: Rendered into each generated Harbor task's ``tests/score.py`` -- see
+#: ``sregym/harbor/adapter.py`` -- so the scorer in the task container cannot
+#: drift from this table.
+SCORED_CLASSES = frozenset({FailureClass.AGENT_ERROR})
+
+#: Classes that establish nothing about the state of the injected fault: SREGym's
+#: own code broke, or the cluster did. Harbor's post-injection readiness gate
+#: skips them while it waits for the oracle to see the fault.
+#:
+#: Deliberately narrower than ``ALL_CLASSES - SCORED_CLASSES``. An ambiguous
+#: failure is still a failure the oracle observed, so it is evidence that
+#: *something* is wrong (readiness accepts it) without being evidence about who
+#: caused it (scoring does not). The two sets answer different questions and are
+#: defined together here so that staying different stays deliberate.
+NOT_THE_FAULT = frozenset({FailureClass.ENVIRONMENT_ERROR, FailureClass.HARNESS_ERROR})
+
 
 #: Precedence when several failures must collapse into one verdict, most
 #: tainting first. Read it as "how much does this failure undermine our ability
@@ -97,6 +125,11 @@ SHARED_FAILURE_CLASSES = {
     # So this is an action, and if the problem did not take it, the agent did.
     # It is also the classic way to make a health check pass by demolition.
     "required_deployment_scaled_to_zero": FailureClass.AGENT_ERROR,
+    # Same reasoning for a StatefulSet, and it needs saying separately because
+    # the object survives by name: emptying one is the cheapest way past a
+    # database pod a node-level fault has stranded, and neither the baseline
+    # name check nor the pod walk can see it.
+    "required_statefulset_scaled_to_zero": FailureClass.AGENT_ERROR,
     # Likewise: a replica count below one is a spec edit, not a symptom.
     "invalid_replica_count": FailureClass.AGENT_ERROR,
     # -- The environment could not host the work ---------------------------
@@ -170,3 +203,41 @@ def worst(classes) -> str:
         if candidate in present:
             return candidate
     return FailureClass.AMBIGUOUS
+
+
+def worst_reason(reasons, overrides: dict | None = None) -> str | None:
+    """The reason code that should become the verdict, out of every one an oracle collected.
+
+    Oracles that run all their checks and append failures in check order used to
+    report ``failures[0]``, which names whichever check happens to run first.
+    That is the wrong reason whenever an earlier check could not tell and a later
+    one could: a decisive ``agent_error`` then reaches the results CSV as "the
+    oracle could not tell" and, under the scoring rule, is dropped from the
+    denominator instead of being charged.
+
+    Order by ``_PRECEDENCE`` instead -- the same ranking ``worst`` applies to
+    classes -- and keep check order within a class, so the verdict names the most
+    attributable failure the oracle actually found and ties still read in the
+    order the author arranged. Returns ``None`` for no failures.
+    """
+    reasons = list(reasons)
+    if not reasons:
+        return None
+    rank = {name: index for index, name in enumerate(_PRECEDENCE)}
+    return min(reasons, key=lambda reason: rank.get(classify(reason, overrides), len(_PRECEDENCE)))
+
+
+def worst_failure(failures, overrides=None):
+    """``worst_reason`` for oracles that collect ``(reason, detail)`` pairs.
+
+    Same ordering, so the two cannot drift: the dominant class wins and list
+    order breaks ties within it.
+    """
+    failures = list(failures)
+    if not failures:
+        return None
+    chosen = worst_reason([reason for reason, _ in failures], overrides)
+    for failure in failures:
+        if failure[0] == chosen:
+            return failure
+    return failures[0]

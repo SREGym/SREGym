@@ -1,0 +1,8 @@
+{
+  "Name": "Gitea",
+  "Namespace": "gitea",
+  "Desc": "A real Gitea server for the zoo's software teams and its community, with persistent Git repositories and PostgreSQL managed by CloudNativePG; the gitea-db-rw service routes writes to the elected database primary. Visitors and community members browse the public projects and search their issues without signing in. The organizations are zoo-labs (the zoo-app visitor app and shared utilities), community (visitor feedback), savanna-project (planning of the zoo's new savanna area) and zoo-finance. help-center (zoo-help) answers visitors' topic searches with the matching open reports from the zoo's public projects; user-traffic is the synthetic workload of staff, community members and visitors. Seeded users, organizations and repositories come from The Zoo benchmark.",
+  "frontend_service": "gitea",
+  "frontend_port": 3000,
+  "Supported Operations": ["Browse and update Git repositories", "Create, comment on and search issues", "Manage users, organizations and teams", "Inspect PostgreSQL primary and replicas", "Inspect Gitea, help-center, user-traffic and database logs"]
+}

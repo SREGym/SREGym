@@ -43,3 +43,20 @@ def test_stratus_manual_submission_rejects_an_mcp_error():
 @pytest.mark.parametrize("status", ["200", "done"])
 def test_stratus_manual_submission_accepts_success_statuses(status):
     _require_accepted_submission({"status": status}, "mitigation")
+
+
+def test_the_submit_tool_description_does_not_name_the_benchmark():
+    """The tool list is rendered into the agent's prompt on every turn.
+
+    It is the one surface the agent cannot choose not to read, so a word like
+    "benchmark" there tells it what kind of system it is in before it has run a
+    single command.
+    """
+    from sregym.chaos.artifact import SUSPICIOUS
+    from sregym.conductor import conductor_api
+
+    descriptions = [submit_server.submit.description, conductor_api.submit_via_conductor.description]
+
+    assert all(descriptions), "the submit tools carry no description, so this test proves nothing"
+    for description in descriptions:
+        assert not SUSPICIOUS.search(description), f"submit tool description discloses the benchmark: {description}"

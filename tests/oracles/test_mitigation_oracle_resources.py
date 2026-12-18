@@ -244,3 +244,53 @@ def test_configmap_api_error_keeps_environment_classification(oracle, cluster, m
     with pytest.raises(ApiException) as error:
         oracle.evaluate()
     assert oracle.fail_from_exception(error.value)["failure_class"] == "environment_error"
+
+
+def _stateful_set(name, replicas=1):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(name=name, deletion_timestamp=None),
+        spec=SimpleNamespace(replicas=replicas),
+    )
+
+
+@pytest.fixture
+def database_cluster(cluster):
+    """A namespace whose database replica is a StatefulSet, as Slack Spine's is."""
+    cluster.objects["stateful_set"] = [_stateful_set("db-replica", replicas=1)]
+    return cluster
+
+
+def _database_oracle(cluster):
+    oracle = MitigationOracle(SimpleNamespace(kubectl=cluster, namespace="slack-spine"))
+    oracle.capture_baseline()
+    return oracle
+
+
+def test_emptying_a_baseline_statefulset_is_charged(database_cluster):
+    """The cheapest way past a database pod a node-level fault has stranded.
+
+    The object survives by name, so the resource check above cannot see it,
+    and with no pod left the pod walk has nothing to object to either.
+    """
+    oracle = _database_oracle(database_cluster)
+    database_cluster.objects["stateful_set"] = [_stateful_set("db-replica", replicas=0)]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "required_statefulset_scaled_to_zero"
+    assert verdict["failure_class"] == "agent_error"
+    assert verdict["detail"]["stateful_set"] == "db-replica"
+
+
+def test_a_statefulset_left_at_its_baseline_count_passes(database_cluster):
+    assert _database_oracle(database_cluster).evaluate() == {"success": True}
+
+
+def test_a_statefulset_scaled_up_passes(database_cluster):
+    oracle = _database_oracle(database_cluster)
+    database_cluster.objects["stateful_set"] = [_stateful_set("db-replica", replicas=3)]
+    assert oracle.evaluate() == {"success": True}
+
+
+def test_a_statefulset_the_app_ships_at_zero_is_not_charged(cluster):
+    """Only a count the baseline actually had is protected."""
+    cluster.objects["stateful_set"] = [_stateful_set("db-archive", replicas=0)]
+    assert _database_oracle(cluster).evaluate() == {"success": True}

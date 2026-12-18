@@ -1,0 +1,13 @@
+{
+  "Name": "GitLab CE",
+  "Namespace": "gitlab-ce",
+  "Desc": "GitLab Community Edition (omnibus image) used by a customer-support engineering team. One application pod runs Puma, Sidekiq and Gitaly; PostgreSQL is managed by CloudNativePG and Redis runs as its own persistent deployment (gitlab-redis). The seven support engineers (ines, joao, kenji, lena, marek, nadia, omar) hand customer escalations to engineering as issues in the support group's projects (escalations, runbooks) and discuss them in comments. Every engineer watches the group, so GitLab emails each new issue and each comment to the other engineers through the team's SMTP mail provider (notification-mailbox; its delivery log is served at http://notification-mailbox:8080/messages). The mail-digest service files those deliveries per engineer and logs any notification an engineer received more than once or that did not reach everyone it is owed to.",
+  "frontend_service": "gitlab-ce",
+  "frontend_port": 80,
+  "Supported Operations": [
+    "Read and write projects, issues and comments",
+    "Inspect GitLab, Sidekiq, Redis and PostgreSQL",
+    "Inspect the mail provider's delivery log and the mail-digest service",
+    "Inspect application, Redis and database logs"
+  ]
+}

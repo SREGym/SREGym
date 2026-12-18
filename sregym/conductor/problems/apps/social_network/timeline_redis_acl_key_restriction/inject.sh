@@ -13,8 +13,12 @@ if [[ ! -s "$ARTIFACT_DIR/state/default-acl.json" || "$deployment_uid" != "$save
   python3 - "$ARTIFACT_DIR/state/acl-list.txt" "$ARTIFACT_DIR/state/default-acl.json" <<'PY'
 import json,sys
 lines=open(sys.argv[1]).read().splitlines()
-entry=next(x.split() for x in lines if x.startswith('user default '))
-with open(sys.argv[2], 'w') as f: json.dump(entry[2:],f)
+# Without the default user there is nothing to put back, and an opaque
+# StopIteration would be the only report of it.
+entries=[x.split() for x in lines if x.startswith('user default ')]
+if not entries:
+    raise SystemExit('No default user in the cache access policy: ' + ' | '.join(lines[:5]))
+with open(sys.argv[2], 'w') as f: json.dump(entries[0][2:],f)
 PY
   printf '%s\n' "$deployment_uid" > "$ARTIFACT_DIR/state/deployment.uid"
 fi

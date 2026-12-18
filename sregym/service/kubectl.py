@@ -1384,8 +1384,16 @@ class KubeCtl:
             raise RuntimeError(f"❌ Failed to scale deployment '{name}' in namespace '{namespace}': {e}") from e
 
     def get_pod_cpu_usage(self, namespace: str):
+        """Millicores per pod from the metrics API, or raise.
+
+        Checked on purpose: ``exec_command`` returns stderr in place of stdout,
+        so an unavailable ``metrics.k8s.io`` used to be parsed as pod rows --
+        ``error: Metrics API not available`` became a pod named ``error:``
+        using ``Metrics`` CPU. A measurement outage has to reach the caller as
+        an outage, not as data.
+        """
         cmd = f"kubectl top pod -n {namespace} --no-headers"
-        out = self.exec_command(cmd)
+        out = self.exec_command_checked(cmd)
         # make the result into a dict
         result = {}
         for line in out.split("\n"):

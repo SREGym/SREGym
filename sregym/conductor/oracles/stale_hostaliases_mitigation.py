@@ -324,7 +324,7 @@ class StaleHostAliasesMitigationOracle(MitigationOracle):
         print("== Hosts Override Mitigation Evaluation ==")
         migration = getattr(self.problem, "_prepared", False)
         if migration:
-            self.problem.stop_traffic()
+            # Draining traffic is Problem.end_attempt(). This evaluation is also Harbor's readiness check.
             health_failure = self._namespace_health()
             if health_failure is not None:
                 health_failure["reason_code"] = health_failure["reason"]

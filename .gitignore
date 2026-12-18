@@ -251,3 +251,6 @@ logs/
 docker/agents/build-context/
 
 resolve-values.yaml
+
+# Generated Harbor datasets.
+datasets/

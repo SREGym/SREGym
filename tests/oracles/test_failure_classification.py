@@ -199,6 +199,35 @@ def test_a_raising_oracle_is_harness_error_not_the_model_fault():
     assert "RuntimeError: kubectl exploded" in r["error"]
 
 
+def test_a_crashed_oracle_is_impossible_to_miss_in_the_run_output(capsys):
+    """harness_error excludes the trial from scoring rather than charging it.
+
+    That is the right policy and the wrong thing to be quiet about: a dropped
+    trial leaves no trace in a passes/attempts figure, so an oracle that crashes
+    on a state the agent can reach could run a whole calibration unnoticed.
+    """
+    from sregym.conductor.conductor import Conductor
+
+    class Boom:
+        def evaluate(self):
+            raise RuntimeError("kubectl exploded")
+
+    class P:
+        mitigation_oracle = Boom()
+
+    c = Conductor.__new__(Conductor)
+    c.problem = P()
+    c.logger = __import__("logging").getLogger("test.failure_class")
+    c.execution_start_time = 0.0
+
+    c._evaluate_mitigation("sol")
+    printed = capsys.readouterr().out
+    assert "SREGYM BUG: the mitigation oracle raised RuntimeError: kubectl exploded" in printed
+    assert "cannot be scored (oracle_raised)" in printed
+    # The traceback, so whoever reads it can find the line that broke.
+    assert "Traceback (most recent call last)" in printed
+
+
 def test_a_successful_mitigation_carries_no_failure_class(oracle, monkeypatch):
     """Classification is about failures; a pass should not grow the columns."""
     from sregym.conductor.conductor import Conductor

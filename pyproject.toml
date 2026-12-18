@@ -227,6 +227,7 @@ pythonpath = ["."]
 addopts = ["--ignore=docker/apps/stripe/backend/vendor"]
 markers = [
     "integration: end-to-end tests requiring a running Kubernetes cluster",
+    "stub_cluster_commands: the test runs stub kubectl/helm scripts from a temporary PATH directory; the Kubernetes test guard lets them start (API clients stay blocked)",
 ]
 
 [build-system]

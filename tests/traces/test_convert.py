@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from atif_converter import Trajectory
-from sregym.conductor.problem_sets import SREGYM_LITE_IA_PROBLEMS
+from sregym.conductor.problem_sets import SREGYM_LITE_PORTED_PROBLEMS
 from sregym.traces import convert
 
 FIXTURE_RUN = Path(__file__).parent / "fixtures" / "claudecode_run"
@@ -86,13 +86,13 @@ def test_application_longest_suffix_mapping(problem_id, expected):
     assert convert.map_application(problem_id) == expected
 
 
-def test_all_lite_ia_problems_have_application_metadata(tmp_path):
+def test_all_lite_ported_problems_have_application_metadata(tmp_path):
     expected = {
         "frappe": "Frappe",
         "saleor": "Saleor",
         "slack_spine": "Slack Spine",
     }
-    for run, problem_id in enumerate(SREGYM_LITE_IA_PROBLEMS, start=1):
+    for run, problem_id in enumerate(SREGYM_LITE_PORTED_PROBLEMS, start=1):
         suffix = next(suffix for suffix in expected if problem_id.endswith(f"_{suffix}"))
         metadata = convert.build_sregym_meta(
             tmp_path,

@@ -1,11 +1,9 @@
 import copy
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 import yaml
 
-from sregym.generators.fault import inject_virtual
 from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector
 
 
@@ -38,7 +36,7 @@ def recovery_case(request, tmp_path, monkeypatch):
     }
     backup = tmp_path / f"{service}_modified.yaml"
     backup.write_text(yaml.safe_dump(manifest))
-    monkeypatch.setattr(inject_virtual, "Path", lambda path: tmp_path / Path(path).name)
+    monkeypatch.setenv("SREGYM_PROBLEM_STATE_DIR", str(tmp_path))
     injector = VirtualizationFaultInjector.__new__(VirtualizationFaultInjector)
     injector.namespace = namespace
     injector.kubectl = Mock()

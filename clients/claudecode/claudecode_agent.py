@@ -16,6 +16,17 @@ from clients.harness.token_usage import aggregate_usage, read_jsonl, sum_counts,
 logger = logging.getLogger("all.claudecode.agent")
 
 
+def session_id_of(line: str) -> str | None:
+    """The session a stream-json record belongs to; every record carries it."""
+    if not line.startswith("{"):
+        return None
+    try:
+        session_id = json.loads(line).get("session_id")
+    except ValueError:
+        return None
+    return session_id if isinstance(session_id, str) and session_id else None
+
+
 class ClaudeCodeAgent:
     """
     The Claude Code agent uses Claude's CLI tool to solve tasks.
@@ -164,6 +175,8 @@ class ClaudeCodeAgent:
         self.model_name = model_name
         self.sessions_dir = Path(sessions_dir) if sessions_dir else self.logs_dir / "sessions"
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
+        #: Set from the CLI's own stream, so a follow-up continues this session.
+        self.session_id: str | None = None
 
         logger.info(f"Initialized Claude Code agent with model={model_name}")
         logger.info(f"Logs dir: {self.logs_dir}")
@@ -243,12 +256,68 @@ class ClaudeCodeAgent:
 
         logger.info(f"Created session directory structure at {self.sessions_dir}")
 
-    def run(self, instruction: str) -> int:
+    def cli_command(self, prompt: str, *, resume: bool) -> list[str]:
+        """The CLI invocation shared by a first run and by a follow-up on the same session."""
+        command = ["claude", "--verbose", "--output-format", "stream-json", "--thinking-display", "summarized"]
+        if resume:
+            command.extend(["--resume", str(self.session_id)])
+        command.extend(["-p", prompt])
+        reasoning_effort = os.environ.get("AGENT_REASONING_EFFORT")
+        if reasoning_effort:
+            command.extend(["--effort", reasoning_effort])
+        return command
+
+    def stream(self, command: list[str], env: dict[str, str], *, append: bool = False) -> int:
+        """Run the CLI, mirror its stream to the output file, and note the session it used.
+
+        The session is recorded per run, because resuming one can continue it
+        under a new id; a follow-up must always continue the newest turn.
+        """
+        session_id = None
+        try:
+            with open(self.output_path, "a" if append else "w") as out_file:
+                process = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    env=env,
+                    text=True,
+                    bufsize=1,
+                )
+
+                # Stream output to both file and logger
+                for line in process.stdout:
+                    out_file.write(line)
+                    out_file.flush()
+                    if session_id is None and (session_id := session_id_of(line)):
+                        self.session_id = session_id
+                    # Also log to console (strip to avoid double newlines)
+                    print(line, end="", flush=True)
+
+                process.wait()
+
+            logger.info(f"Claude Code finished with return code: {process.returncode}")
+            return process.returncode
+
+        except Exception as e:
+            logger.error(f"Error running Claude Code: {e}")
+            raise
+
+    def resume(self, prompt: str) -> int | None:
+        """Send one more prompt to the session this agent already ran, or None if there is none."""
+        if not self.session_id:
+            return None
+        logger.info(f"Resuming Claude Code session {self.session_id} with a follow-up prompt")
+        return self.run(prompt, resume=True)
+
+    def run(self, instruction: str, *, resume: bool = False) -> int:
         """
         Run the Claude Code agent with the given instruction.
 
         Args:
             instruction: The task instruction to pass to Claude Code
+            resume: Continue the session this agent already started, rather than opening a new one
 
         Returns:
             Return code from Claude Code execution (0 for success)
@@ -309,25 +378,13 @@ class ClaudeCodeAgent:
 
         # Set model name
         env["ANTHROPIC_MODEL"] = model
-        reasoning_effort = os.environ.get("AGENT_REASONING_EFFORT")
 
         # Pass through MAX_THINKING_TOKENS if set
         if "MAX_THINKING_TOKENS" in os.environ:
             env["MAX_THINKING_TOKENS"] = os.environ["MAX_THINKING_TOKENS"]
 
         # Build Claude Code command
-        command = [
-            "claude",
-            "--verbose",
-            "--output-format",
-            "stream-json",
-            "--thinking-display",
-            "summarized",
-            "-p",
-            instruction,
-        ]
-        if reasoning_effort:
-            command.extend(["--effort", reasoning_effort])
+        command = self.cli_command(instruction, resume=resume)
         # Before --allowedTools: both options take several values.
         if mcp_config := self._write_chiron_mcp_config():
             command.extend(["--mcp-config", str(mcp_config)])
@@ -335,31 +392,4 @@ class ClaudeCodeAgent:
 
         logger.info(f"Executing command: {' '.join(command)}")
 
-        try:
-            # Run Claude Code and capture output
-            with open(self.output_path, "w") as out_file:
-                process = subprocess.Popen(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    text=True,
-                    bufsize=1,
-                )
-
-                # Stream output to both file and logger
-                for line in process.stdout:
-                    out_file.write(line)
-                    out_file.flush()
-                    # Also log to console (strip to avoid double newlines)
-                    print(line, end="", flush=True)
-
-                process.wait()
-
-            logger.info(f"Claude Code finished with return code: {process.returncode}")
-            return process.returncode
-
-        except Exception as e:
-            logger.error(f"Error running Claude Code: {e}")
-            raise
+        return self.stream(command, env, append=resume)

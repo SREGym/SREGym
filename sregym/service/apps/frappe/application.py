@@ -1,21 +1,21 @@
-"""Frappe/ERPNext site from Incident Arena (MariaDB + Redis cache/queue + RQ worker)."""
+"""Frappe/ERPNext site (MariaDB + Redis cache/queue + RQ worker)."""
 
 from __future__ import annotations
 
 import shlex
 from pathlib import Path
 
-from sregym.service.apps.components.incident_arena import IncidentArenaApplication
+from sregym.service.apps.components.chart_app import ChartApplication
 from sregym.service.apps.helpers import image_reference
 
 
-class Frappe(IncidentArenaApplication):
+class Frappe(ChartApplication):
     app_id = "frappe"
     metadata_file = Path(__file__).with_name("metadata.json")
     values_file = Path(__file__).with_name("values.yaml")
     CHART_NAME = "frappe"
     # `bench new-site` runs inside the install and can take 15-30 minutes on a
-    # contended node (Incident Arena budgets 45 minutes for the build).
+    # contended node (the task contracts budget 45 minutes for the build).
     READY_TIMEOUT_S = 2700
     # The pinned drivers make at most two HTTP calls with ten-second timeouts.
     WORKLOAD_COMPLETION_TIMEOUT_S = 30.0

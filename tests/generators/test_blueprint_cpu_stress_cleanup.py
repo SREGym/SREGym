@@ -11,6 +11,7 @@ from sregym.generators.workload.blueprint_hotel_work import (
     CPU_STRESS_NAMESPACE,
     BHotelWrkWorkloadManager,
 )
+from sregym.service.agent_visibility_policy import HIDDEN_WORKLOAD_NAMESPACE
 
 
 @pytest.fixture
@@ -188,7 +189,8 @@ def test_failed_trigger_cleanup_aborts_before_applying_capacity_restraint(worklo
 
 
 @pytest.mark.parametrize("failed_step", ["network", "stress"])
-def test_partial_injection_keeps_the_network_cleanup_target(workload, failed_step):
+def test_partial_injection_keeps_the_network_cleanup_target(workload, failed_step, monkeypatch):
+    monkeypatch.setattr(workload_module.client, "CoreV1Api", lambda: Mock())
     del workload.current_experiment_names
     workload._deploy_cpu_stress_daemonset = Mock()
     workload._delete_cpu_stress_daemonset = Mock()
@@ -296,3 +298,39 @@ def test_recovery_before_workload_creation_is_safe(monkeypatch, module_name, cla
     problem.recover_fault()
 
     assert problem.fault_injected is False
+
+
+def test_network_latency_experiment_is_created_away_from_the_application(workload, monkeypatch):
+    """The experiment object must not sit in the namespace the agent inspects.
+
+    Chaos Mesh runs cluster-scoped, so the experiment picks its targets with
+    ``spec.selector.namespaces`` and does not have to live beside them. Created
+    in the application namespace it is an object called ``NetworkChaos``, in the
+    agent's own ``kubectl get``, naming the cause of the latency it is chasing.
+    """
+    monkeypatch.setattr(workload_module.client, "AppsV1Api", lambda: Mock())
+    monkeypatch.setattr(workload_module.client, "CoreV1Api", lambda: Mock())
+    monkeypatch.setattr(workload, "_deploy_cpu_stress_daemonset", Mock())
+
+    workload._inject_cpu_stress()
+
+    manifest, name = workload.cpu_containment_injector.create_chaos_experiment.call_args.args
+    assert manifest["metadata"]["namespace"] == HIDDEN_WORKLOAD_NAMESPACE
+    assert manifest["metadata"]["namespace"] != workload.namespace
+    assert manifest["spec"]["selector"]["namespaces"] == [workload.namespace]
+    assert name == "network-latency-all-pods"
+
+
+def test_the_hidden_namespace_exists_before_either_trigger_is_applied(workload, monkeypatch):
+    core = Mock()
+    order = []
+    monkeypatch.setattr(workload_module.client, "AppsV1Api", lambda: Mock())
+    monkeypatch.setattr(workload_module.client, "CoreV1Api", lambda: core)
+    core.create_namespace.side_effect = lambda **_: order.append("namespace")
+    workload.cpu_containment_injector.create_chaos_experiment.side_effect = lambda *_: order.append("chaos")
+    monkeypatch.setattr(workload, "_deploy_cpu_stress_daemonset", Mock())
+
+    workload._inject_cpu_stress()
+
+    assert order == ["namespace", "chaos"]
+    assert core.create_namespace.call_args.kwargs["body"].metadata.name == CPU_STRESS_NAMESPACE

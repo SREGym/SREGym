@@ -314,12 +314,37 @@ class CodexAgent:
             auth_file.unlink()
             logger.info(f"Removed auth file at {auth_file}")
 
-    def _build_command(self, instruction: str) -> list[str]:
+    @property
+    def thread_id(self) -> str | None:
+        """The newest session this agent ran, as the CLI's own stream named it.
+
+        The newest, because a follow-up must continue the latest turn even if
+        resuming opened a new thread for it.
+        """
+        if not self.output_path.exists():
+            return None
+        started = [
+            event.get("thread_id") for event in read_jsonl(self.output_path) if event.get("type") == "thread.started"
+        ]
+        return started[-1] if started else None
+
+    def resume(self, prompt: str) -> int | None:
+        """Send one more prompt to the session this agent already ran, or None if there is none."""
+        thread_id = self.thread_id
+        if not thread_id:
+            return None
+        logger.info(f"Resuming Codex thread {thread_id} with a follow-up prompt")
+        return self.run(prompt, resume_thread=thread_id)
+
+    def _build_command(self, instruction: str, *, resume_thread: str | None = None) -> list[str]:
         """Build the Codex command, preserving the CLI's default effort when unset."""
         model = self.model_name.split("/")[-1]
-        command = [
-            "codex",
-            "exec",
+        command = ["codex", "exec"]
+        if resume_thread:
+            # `codex exec resume <session id> [options] -- <prompt>` continues the
+            # same session, so a follow-up is one more turn and not a second attempt.
+            command.extend(["resume", resume_thread])
+        command += [
             "--dangerously-bypass-approvals-and-sandbox",
             "--skip-git-repo-check",
             "--model",
@@ -340,12 +365,13 @@ class CodexAgent:
         command.extend(["--", instruction])
         return command
 
-    def run(self, instruction: str) -> int:
+    def run(self, instruction: str, *, resume_thread: str | None = None) -> int:
         """
         Run the Codex agent with the given instruction.
 
         Args:
             instruction: The task instruction to pass to Codex
+            resume_thread: Continue this session instead of opening a new one
 
         Returns:
             Return code from Codex execution (0 for success)
@@ -365,7 +391,7 @@ class CodexAgent:
         env = os.environ.copy()
 
         try:
-            command = self._build_command(instruction)
+            command = self._build_command(instruction, resume_thread=resume_thread)
 
             logger.info(f"Executing command: {' '.join(command)}")
 
@@ -380,8 +406,8 @@ class CodexAgent:
                 env["CODEX_HOME"] = "/root/.codex"
                 env.pop("OPENAI_API_KEY", None)
 
-            # Run Codex and capture output
-            with open(self.output_path, "w") as out_file:
+            # Run Codex and capture output; a follow-up keeps the first turn's records.
+            with open(self.output_path, "a" if resume_thread else "w") as out_file:
                 process = subprocess.Popen(
                     command,
                     stdout=subprocess.PIPE,

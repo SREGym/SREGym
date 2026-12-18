@@ -6,6 +6,7 @@ import yaml
 from sregym.generators.noise.manager import get_noise_manager
 from sregym.service.helm import Helm
 from sregym.service.kubectl import KubeCtl
+from sregym.state import state_path, write_state
 
 
 class ChaosInjector:
@@ -108,9 +109,8 @@ class ChaosInjector:
 
     def create_chaos_experiment(self, experiment_yaml: dict, experiment_name: str):
         try:
-            chaos_yaml_path = f"/tmp/{experiment_name}.yaml"
-            with open(chaos_yaml_path, "w") as file:
-                yaml.dump(experiment_yaml, file)
+            chaos_yaml_path = state_path(f"{experiment_name}.yaml")
+            write_state(chaos_yaml_path, yaml.dump(experiment_yaml))
             command = f"kubectl apply -f {chaos_yaml_path}"
             result = self.kubectl.exec_command(command)
             print(f"Applied {experiment_name} chaos experiment: {result}")
@@ -121,12 +121,12 @@ class ChaosInjector:
 
     def delete_chaos_experiment(self, experiment_name: str):
         try:
-            chaos_yaml_path = f"/tmp/{experiment_name}.yaml"
+            chaos_yaml_path = state_path(f"{experiment_name}.yaml")
             command = f"kubectl delete -f {chaos_yaml_path}"
             result = self.kubectl.exec_command(command)
             print(f"Cleaned up chaos experiment: {result}")
         except Exception as e:
-            chaos_yaml_path = f"/tmp/{experiment_name}.yaml"
+            chaos_yaml_path = state_path(f"{experiment_name}.yaml")
             command = f"kubectl delete -f {chaos_yaml_path} --force --grace-period=0"
             result = self.kubectl.exec_command(command)
             raise RuntimeError(f"Error cleaning up chaos experiment: {e}") from e

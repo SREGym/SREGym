@@ -1,0 +1,16 @@
+{
+    "Name": "Saleor",
+    "Namespace": "saleor",
+    "Desc": "Saleor headless e-commerce (Django/GraphQL API under uvicorn plus a Celery worker) over PostgreSQL, Valkey and RabbitMQ, driven by cyclical storefront traffic (browsing and checkouts). Card payments go through `card-payments`, a Saleor payment app (Transactions API) that charges and refunds at the card acquirer and keeps its own ledger of charges and refunds with an operator API. `storefront` places card-paid orders. `returns-desk`, a Saleor App, refunds customer returns through Saleor and follows up on them. An `ops-toolbox` pod provides an operator shell: psql with the privileged PostgreSQL DSN in $DB_ADMIN_DSN, curl for the GraphQL API at $SALEOR_API_URL, and RabbitMQ management credentials in $RABBITMQ_ADMIN_URL. PostgreSQL, Valkey and RabbitMQ exporters are scraped by Prometheus.",
+    "Supported Operations": [
+        "Browse the product catalog",
+        "Create checkouts and place orders",
+        "Pay by card through the payment app",
+        "Refund customer returns",
+        "Deliver order events asynchronously through Celery"
+    ],
+    "Helm Config": {
+        "release_name": "saleor",
+        "namespace": "saleor"
+    }
+}

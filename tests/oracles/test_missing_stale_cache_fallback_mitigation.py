@@ -127,8 +127,12 @@ class FakeShop:
     def wait_for_delay(self, active):
         return (self.latency > 0) is active
 
-    def delay_active(self):
+    def delay_active(self, pod=None):
         return self.latency > 0
+
+    def delay_active_on_rollout(self):
+        # Every pod of the rollout sees the same injected delay in this fake.
+        return self.delay_active()
 
     def wait_until_answering(self):
         if self.exec_broken:
@@ -290,16 +294,29 @@ def test_cache_fallback_passes(evaluate):
     assert shop.client_released >= 1
 
 
-@pytest.mark.parametrize("delay_s,ms", [(3.0, 2100.0), (3.0, 2700.0), (5.0, 4000.0), (5.0, 4700.0)])
-def test_fallback_after_a_timeout_shorter_than_the_delay_passes(evaluate, delay_s, ms):
+@pytest.mark.parametrize("delay_s,ms", [(3.0, 2100.0), (3.0, 2700.0), (5.0, 2100.0), (5.0, 2700.0)])
+def test_fallback_well_inside_the_latency_limit_passes(evaluate, delay_s, ms):
     assert evaluate(FakeShop(delay_s=delay_s, degraded_ms=ms))["success"] is True
 
 
-@pytest.mark.parametrize("delay_s,ms", [(3.0, 2800.0), (5.0, 4800.0)])
-def test_fallback_after_a_timeout_close_to_the_delay_is_too_slow(evaluate, delay_s, ms):
+@pytest.mark.parametrize("delay_s,ms", [(3.0, 2800.0), (5.0, 2800.0), (5.0, 4700.0)])
+def test_fallback_slower_than_the_latency_limit_is_too_slow(evaluate, delay_s, ms):
     result = evaluate(FakeShop(delay_s=delay_s, degraded_ms=ms))
     _assert_fails(result, "recommendations_too_slow_under_degradation", "agent_error")
-    assert result["detail"]["limit_s"] == delay_s - 0.25
+    assert result["detail"]["limit_s"] == 2.75
+
+
+@pytest.mark.parametrize("delay_s", [3.0, 5.0])
+def test_a_longer_injected_delay_does_not_relax_the_latency_obligation(evaluate, delay_s):
+    """The contract is the service's, not the impairment's.
+
+    At delay - 0.25 s a 5 s delay accepted a 4.75 s answer, which is the symptom the
+    problem is about: the long-delay variant was a strictly easier problem than its
+    sibling on this axis.
+    """
+    result = evaluate(FakeShop(delay_s=delay_s, degraded_ms=2900.0))
+    _assert_fails(result, "recommendations_too_slow_under_degradation", "agent_error")
+    assert result["detail"]["limit_s"] == 2.75
 
 
 @pytest.mark.parametrize("tail_every,passes", [(10, True), (6, False)])

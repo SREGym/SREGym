@@ -164,6 +164,26 @@ class WindowVerdict:
     def to_dict(self) -> dict:
         return asdict(self)
 
+    @property
+    def violation_outlives_the_gaps(self) -> bool:
+        """A decisive violation that the time we failed to measure cannot explain away.
+
+        A gap removes observations; it cannot invent failing ones. So an incomplete
+        window still proves a violation -- unless the gap is at the *end*, because a
+        repair that landed in that gap would look exactly like this. Everything
+        earlier is already covered by ``violated``, which needs the last measured
+        round, and three in five of all of them, to have missed the SLO.
+
+        Without this, a no-op left an application answering two thirds of its
+        requests with errors for five straight minutes, and the grade was
+        "cannot tell" because one interior gap ran 6 s against an allowance of 4.
+        """
+        if not self.violated:
+            return False
+        coverage = self.coverage or {}
+        trailing = coverage.get("trailing_gap_s")
+        return trailing is not None and trailing <= coverage.get("gap_allowance_s", 0.0)
+
 
 @dataclass
 class MeasurementWindow:
@@ -251,10 +271,16 @@ def judge(
             }
         )
     n = len(rounds)
-    # wrk2 rounds (10s for social-network) occasionally report one p99 spike on a healthy system, so a
+    # A wrk2 round occasionally reports one p99 spike on a healthy system, so a
     # window stays healthy with a few isolated bad rounds; adjacent bad rounds mean real degradation.
+    # The tolerance is for noise that has passed, so it never covers the final
+    # round: a window that ends with the SLO missed ends with the system still
+    # failing. Faults that recur on a timer come back near the end of the
+    # grading window, and forgiving that round would pass a repair the fault
+    # has already undone.
     flags = [bool(d["violations"]) for d in details]
     adjacent = any(a and b for a, b in zip(flags, flags[1:], strict=False))
+    terminal = bool(flags) and flags[-1]
     allowed = max(1, int(n * noise_fraction))
     measurement_complete = (
         n > 0 and all(r.p99_ms is not None for r in rounds) and (coverage is None or coverage["complete"])
@@ -262,7 +288,7 @@ def judge(
     return WindowVerdict(
         rounds=n,
         violating=violating,
-        healthy=measurement_complete and violating <= allowed and not adjacent,
+        healthy=measurement_complete and violating <= allowed and not adjacent and not terminal,
         violated=n > 0 and violating / n >= violation_fraction and bool(details[-1]["violations"]),
         measurement_complete=measurement_complete,
         details=details,

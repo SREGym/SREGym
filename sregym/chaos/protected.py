@@ -36,7 +36,7 @@ _VOLATILE_ANNOTATIONS = (
 )
 
 
-def _kubectl_json(args: list[str]) -> dict:
+def kubectl_json(args: list[str]) -> dict:
     out = subprocess.run(["kubectl", *args, "-o", "json"], capture_output=True, text=True, timeout=60)
     out.check_returncode()
     return json.loads(out.stdout)
@@ -68,12 +68,12 @@ def _normalize(obj: dict) -> dict:
 def snapshot(app_namespace: str) -> dict[str, str]:
     """Return {resource key: sha256 of normalized desired state}."""
     objects = []
-    objects += _kubectl_json(["get", OBSERVABILITY_KINDS, "-n", OBSERVABILITY_NAMESPACE]).get("items", [])
+    objects += kubectl_json(["get", OBSERVABILITY_KINDS, "-n", OBSERVABILITY_NAMESPACE]).get("items", [])
     for selector in WORKLOAD_SELECTORS:
-        objects += _kubectl_json(["get", "jobs,deployments,configmaps", "-n", app_namespace, "-l", selector]).get(
+        objects += kubectl_json(["get", "jobs,deployments,configmaps", "-n", app_namespace, "-l", selector]).get(
             "items", []
         )
-    single = _kubectl_json(["get", "configmap", "wrk2-payload-script", "-n", app_namespace])
+    single = kubectl_json(["get", "configmap", "wrk2-payload-script", "-n", app_namespace])
     if single.get("kind") == "ConfigMap":
         objects.append(single)
     out = {}
@@ -86,8 +86,8 @@ def snapshot(app_namespace: str) -> dict[str, str]:
 
 
 def workload_running(app_namespace: str) -> bool:
-    pods = _kubectl_json(["get", "pods", "-n", app_namespace, "-l", "job=workload"]).get("items", [])
-    pods += _kubectl_json(["get", "pods", "-n", app_namespace, "-l", "job-name=wrk2-job"]).get("items", [])
+    pods = kubectl_json(["get", "pods", "-n", app_namespace, "-l", "job=workload"]).get("items", [])
+    pods += kubectl_json(["get", "pods", "-n", app_namespace, "-l", "job-name=wrk2-job"]).get("items", [])
     return any(p.get("status", {}).get("phase") == "Running" for p in pods)
 
 
@@ -132,7 +132,7 @@ def leak_scan(namespace: str) -> dict[str, str]:
     # Every app image lives under ghcr.io/sregym/, so the project name is no signal here.
     suspicious = re.compile(r"(?<![a-z])(" + "|".join(w for w in SUSPICIOUS_WORDS if w != "sregym") + ")", re.I)
     found: dict[str, str] = {}
-    for obj in _kubectl_json(["get", LEAK_KINDS, "-n", namespace]).get("items", []):
+    for obj in kubectl_json(["get", LEAK_KINDS, "-n", namespace]).get("items", []):
         meta = obj.get("metadata", {})
         meta.pop("managedFields", None)
         if obj.get("kind") == "Secret":
@@ -141,7 +141,7 @@ def leak_scan(namespace: str) -> dict[str, str]:
         for path, text in _strings({"metadata": meta, "spec": obj.get("spec"), "data": obj.get("data")}):
             if suspicious.search(text):
                 found.setdefault(text[:200], f"{where}{path}")
-    for event in _kubectl_json(["get", "events", "-n", namespace]).get("items", []):
+    for event in kubectl_json(["get", "events", "-n", namespace]).get("items", []):
         text = f"{event.get('reason', '')} {event.get('message', '')}"
         if suspicious.search(text):
             found.setdefault(text[:200], "Event")

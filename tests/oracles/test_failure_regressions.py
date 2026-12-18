@@ -118,7 +118,13 @@ def test_failed_check_prevents_later_checks_from_running(cls, checks, monkeypatc
         monkeypatch.setattr(oracle, "_wait_for_current_rollout", Mock(return_value=Mock()))
         monkeypatch.setattr(oracle, "_find_container", Mock(return_value=Mock()))
     elif cls is PriorityPreemptionMitigationOracle:
-        monkeypatch.setattr(oracle, "_deployment_unready", Mock(return_value=(None, Mock())))
+        # The target must outrank the platform before the endpoint check can run.
+        deployment = Mock()
+        deployment.spec.template.spec.priority_class_name = "target"
+        classes = {"platform": SimpleNamespace(value=100, global_default=False), "target": SimpleNamespace(value=200)}
+        oracle.scheduling_v1 = Mock()
+        oracle.scheduling_v1.read_priority_class.side_effect = classes.__getitem__
+        monkeypatch.setattr(oracle, "_deployment_unready", Mock(return_value=(None, deployment)))
     else:
         monkeypatch.setattr(oracle, "_calico_ready", Mock(return_value=True))
     failure = oracle.fail("fault_still_present")

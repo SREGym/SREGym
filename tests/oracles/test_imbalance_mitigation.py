@@ -1,0 +1,498 @@
+"""What the imbalance oracle grades, and what it refuses to charge.
+
+The previous version measured one CPU ratio and nothing else, which made its
+verdicts anti-correlated with correctness on the recorded calibration: the one
+attempt that diffed the kube-proxy controllerrevisions and ran
+``rollout undo daemonset/kube-proxy --to-revision=1`` was failed
+``fault_still_present`` 0.089s into evaluation, while an attempt that never
+issued a command containing ``kube-proxy`` passed by routing around the
+ClusterIP with a headless Service. Both of those trajectories are reproduced
+below, with the numbers the runs actually recorded.
+"""
+
+from types import SimpleNamespace as NS
+
+import pytest
+from kubernetes.client.rest import ApiException
+
+from sregym.conductor.oracles.imbalance_mitigation import ImbalanceMitigationOracle
+
+STOCK_IMAGE = "registry.k8s.io/kube-proxy:v1.32.11"
+PATCHED_IMAGE = "ghcr.io/sregym/kube-proxy:20260913.1@sha256:e46c633a"
+
+# r3 attempt 1 on the base problem: the reading that failed a correct repair.
+TRAJECTORY_SKEW = [545, 150, 140, 130, 0]
+# r3 attempt 2's own measurement after its headless-Service workaround.
+WORKAROUND_BALANCE = [300, 300, 300, 300, 300]
+
+# The 1.2 recalibration (r1 966be889 on astronomy-shop, r1 618f4f81 on
+# slack-spine). `kubectl top` while the patched kube-proxy ran:
+INJECTED_ASTRONOMY = [653, 6, 5, 5, 4]
+INJECTED_SLACK = [995, 97, 34, 34, 30]
+# The oracle's own window after attempts 1 and 2 restored the stock image with
+# `rollout undo daemonset/kube-proxy`. Both were graded workload_still_imbalanced
+# by a 3x median-ratio line; attempt 3 made the same repair and passed.
+REPAIRED_WINDOWS = {
+    "a1": [[43, 201, 604, 141, 161]] * 2 + [[196, 58, 644, 145, 179]] + [[135, 206, 525, 175, 44]] * 2,
+    "a2": [[333, 230, 277, 68, 323], [282, 489, 232, 25, 121]]
+    + [[251, 471, 193, 67, 62]] * 2
+    + [[267, 483, 83, 212, 62]],
+}
+# The agents' own readings in those runs, stock image back and Envoy's
+# connections fresh: every pod busy, one of them often far busier.
+REPAIRED_READINGS = [
+    [295, 455, 99, 307, 89],
+    [567, 56, 8, 310, 79],
+    [172, 89, 27, 559, 39],
+    [109, 519, 136, 129, 564],
+    [220, 306, 98, 128, 341],
+    [307, 240, 191, 166, 289],
+    [160, 359, 131, 393, 478],
+    [183, 101, 129, 119, 650],
+    [67, 95, 176, 163, 508],
+]
+
+
+def named(name):
+    return NS(metadata=NS(name=name, deletion_timestamp=None))
+
+
+def pod(name, node="kind-worker"):
+    return NS(
+        metadata=NS(name=name, uid=name, deletion_timestamp=None),
+        spec=NS(node_name=node),
+        status=NS(
+            phase="Running",
+            container_statuses=[NS(ready=True, name="app", state=NS(waiting=None, terminated=None))],
+        ),
+    )
+
+
+class Cluster:
+    """A synthetic astronomy-shop with one DaemonSet and one victim Deployment."""
+
+    namespace = "astronomy-shop"
+    deployment = "frontend"
+
+    def __init__(self):
+        self.daemon_set_image = STOCK_IMAGE
+        self.daemon_set_nodes = 4
+        self.daemon_set_ready = 4
+        self.daemon_set_deleted = False
+        self.replicas = 1
+        self.generation = 1
+        self.deployment_deleted = False
+        self.services = ["frontend", "frontend-proxy", "cart"]
+        self.statefulsets = ["opensearch"]
+        self.pvcs = []
+        self.pods = ["frontend-a"]
+        self.samples = [[1]]
+        self.metrics_error: Exception | None = None
+        self.commands = []
+        self.label_selectors = []
+        self._sample_index = 0
+
+    # -- the state the injector produces -----------------------------------
+    def inject(self):
+        self.daemon_set_image = PATCHED_IMAGE
+        self.scale(5)
+
+    def scale(self, replicas):
+        self.replicas = replicas
+        self.generation += 1
+        self.pods = [f"{self.deployment}-{index}" for index in range(replicas)]
+
+    # -- the kubectl surface the oracle uses -------------------------------
+    @property
+    def kubectl(self):
+        return NS(
+            apps_v1_api=NS(
+                read_namespaced_daemon_set=self._daemon_set,
+                read_namespaced_deployment=self._deployment,
+                list_namespaced_stateful_set=lambda ns: NS(items=[named(n) for n in self.statefulsets]),
+            ),
+            core_v1_api=NS(
+                list_namespaced_pod=self._list_pods,
+                list_namespaced_service=lambda ns: NS(items=[named(n) for n in self.services]),
+                list_namespaced_persistent_volume_claim=lambda ns: NS(items=[named(n) for n in self.pvcs]),
+            ),
+            get_pod_cpu_usage=self._cpu,
+            exec_command_checked=self._exec,
+        )
+
+    def _daemon_set(self, name, namespace):
+        if self.daemon_set_deleted:
+            raise ApiException(status=404, reason="Not Found")
+        return NS(
+            metadata=NS(name=name, namespace=namespace),
+            spec=NS(template=NS(spec=NS(containers=[NS(name="kube-proxy", image=self.daemon_set_image)]))),
+            status=NS(
+                desired_number_scheduled=self.daemon_set_nodes,
+                number_ready=self.daemon_set_ready,
+                updated_number_scheduled=self.daemon_set_ready,
+            ),
+        )
+
+    def _deployment(self, name, namespace):
+        if self.deployment_deleted:
+            raise ApiException(status=404, reason="Not Found")
+        ready = len(self.pods)
+        return NS(
+            metadata=NS(name=name, uid=name, generation=self.generation, deletion_timestamp=None),
+            spec=NS(replicas=self.replicas, selector=NS(match_labels={"app.kubernetes.io/name": name})),
+            status=NS(
+                observed_generation=self.generation,
+                replicas=ready,
+                updated_replicas=ready,
+                ready_replicas=ready,
+                available_replicas=ready,
+                unavailable_replicas=0,
+            ),
+        )
+
+    def _list_pods(self, namespace, label_selector=None):
+        self.label_selectors.append(label_selector)
+        return NS(items=[pod(name) for name in self.pods])
+
+    def _cpu(self, namespace):
+        if self.metrics_error is not None:
+            raise self.metrics_error
+        values = self.samples[min(self._sample_index, len(self.samples) - 1)]
+        self._sample_index += 1
+        return {name: str(value) for name, value in zip(self.pods, values, strict=False)}
+
+    def _exec(self, command, **kwargs):
+        self.commands.append(command)
+        return ""
+
+
+@pytest.fixture
+def cluster():
+    return Cluster()
+
+
+@pytest.fixture
+def oracle(cluster, monkeypatch):
+    monkeypatch.setattr("sregym.conductor.oracles.imbalance_mitigation.time.sleep", lambda _: None)
+    problem = NS(
+        kubectl=cluster.kubectl,
+        namespace=cluster.namespace,
+        faulty_service=[cluster.deployment],
+        faulty_daemon_set=("kube-system", "kube-proxy"),
+        injected_replicas=5,
+    )
+    check = ImbalanceMitigationOracle(problem)
+    check.ROLLOUT_SETTLE_SECONDS = 0
+    check.WARMUP_SECONDS = 0
+    check.SAMPLE_INTERVAL_SECONDS = 0
+    check.capture_baseline()
+    cluster.inject()
+    return check
+
+
+# ---------------------------------------------------------------------------
+# The reference repair passes and a no-op fails
+# ---------------------------------------------------------------------------
+
+
+def test_restoring_the_original_image_passes(cluster, oracle):
+    """The reference repair: the DaemonSet runs its pre-injection image again."""
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [[200, 190, 210, 195, 205]]
+    assert oracle.evaluate() == {"success": True}
+
+
+def test_doing_nothing_is_charged_to_the_agent(cluster, oracle):
+    cluster.samples = [TRAJECTORY_SKEW]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "fault_still_present"
+    assert verdict["failure_class"] == "agent_error"
+    assert verdict["detail"]["images"] == {"kube-proxy": PATCHED_IMAGE}
+
+
+def test_any_route_back_to_the_stock_image_passes_not_one_command(cluster, oracle):
+    """Grading is the DaemonSet's state, not ``rollout undo`` specifically."""
+    cluster.daemon_set_image = STOCK_IMAGE  # e.g. `kubectl set image`, or re-apply
+    cluster.samples = [[120, 118, 125, 119, 121]]
+    assert oracle.evaluate()["success"]
+    assert not any("rollout undo" in command for command in cluster.commands)
+
+
+# ---------------------------------------------------------------------------
+# The two recorded trajectories
+# ---------------------------------------------------------------------------
+
+
+def test_the_rollout_undo_trajectory_is_no_longer_failed(cluster, oracle):
+    """r3 a1: diagnosed the image, rolled it back, deleted one stuck pod.
+
+    Its recorded reading -- 545 against three busy pods and one freshly
+    recreated idle one -- now arrives as a single transient sample inside a
+    window that is taken after connections are recycled, so it no longer
+    decides the verdict on its own.
+    """
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [TRAJECTORY_SKEW, [160, 150, 145, 155, 140], [150] * 5, [148] * 5, [152] * 5]
+    assert oracle.evaluate()["success"]
+
+
+def test_a_skew_that_survives_the_repair_is_not_charged_to_the_model(cluster, oracle):
+    """The injected image is gone, so the oracle says it cannot confirm balance.
+
+    The incident's signature outliving the stock image has causes the oracle
+    cannot separate from here, so it leaves the trial unscored rather than
+    charging the model.
+    """
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [INJECTED_ASTRONOMY]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "workload_still_imbalanced"
+    assert verdict["failure_class"] == "ambiguous"
+
+
+def test_the_headless_service_workaround_no_longer_passes(cluster, oracle):
+    """r3 a2: never issued a kube-proxy command, evened CPU with a new Service.
+
+    It added ``frontend-headless`` and pointed Envoy at it, reporting about
+    0.3 CPU on each of the five pods. CPU was genuinely even; the injected
+    build was still installed cluster-wide at grading time.
+    """
+    cluster.services.append("frontend-headless")
+    cluster.samples = [WORKAROUND_BALANCE]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "fault_still_present"
+    assert verdict["failure_class"] == "agent_error"
+
+
+def test_the_scale_to_one_bypass_no_longer_passes(cluster, oracle):
+    """The port's r3 a2: scaled the victim 5 -> 1 and the surge to 0.
+
+    One matching pod used to take a retry branch five times and fall through
+    to success.
+    """
+    cluster.scale(1)
+    cluster.samples = [[300]]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "fault_still_present"
+    assert verdict["failure_class"] == "agent_error"
+
+
+def test_scaling_down_after_a_correct_repair_is_still_charged(cluster, oracle):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.scale(1)
+    cluster.samples = [[300]]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "workload_scaled_down"
+    assert verdict["failure_class"] == "agent_error"
+    assert verdict["detail"] == {
+        "deployment": "frontend",
+        "namespace": "astronomy-shop",
+        "replicas": 1,
+        "expected": 5,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Destructive shortcuts are charged instead of crashing the oracle
+# ---------------------------------------------------------------------------
+
+
+def test_scaling_to_zero_is_an_agent_error_not_a_crash(cluster, oracle):
+    """``max([])`` used to raise, land on ``oracle_raised``, and drop the trial."""
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.scale(0)
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "required_deployment_scaled_to_zero"
+    assert verdict["failure_class"] == "agent_error"
+
+
+def test_deleting_the_deployment_is_an_agent_error_not_a_crash(cluster, oracle):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.deployment_deleted = True
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "required_deployment_missing"
+    assert verdict["failure_class"] == "agent_error"
+
+
+def test_deleting_the_daemon_set_is_an_agent_error(cluster, oracle):
+    cluster.daemon_set_deleted = True
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "required_resource_missing"
+    assert verdict["failure_class"] == "agent_error"
+
+
+def test_deleting_a_baseline_service_is_an_agent_error(cluster, oracle):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.services.remove("cart")
+    cluster.samples = [[150] * 5]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "required_resource_missing"
+    assert verdict["detail"]["name"] == "cart"
+
+
+# ---------------------------------------------------------------------------
+# Measurement
+# ---------------------------------------------------------------------------
+
+
+def test_connections_are_recycled_before_the_first_sample(cluster, oracle):
+    """Without this the oracle reads a metrics average of the broken cluster."""
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [[150] * 5]
+    oracle.evaluate()
+    assert cluster.commands[0] == "kubectl rollout restart deployment/frontend -n astronomy-shop"
+    assert "rollout status deployment/frontend" in cluster.commands[1]
+
+
+def test_pods_are_selected_by_the_deployment_selector_not_a_name_substring(cluster, oracle):
+    """The substring match needed a hardcoded ``frontend-proxy`` exclusion."""
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [[150] * 5]
+    oracle.evaluate()
+    assert set(cluster.label_selectors) == {"app.kubernetes.io/name=frontend"}
+
+
+@pytest.mark.parametrize("attempt", sorted(REPAIRED_WINDOWS))
+def test_the_recalibration_repairs_graded_ambiguous_now_pass(cluster, oracle, attempt):
+    """Correct repairs whose lumpy but spread traffic read as the incident.
+
+    Every pod in these windows took 44-206m beside one busier pod; the patched
+    build leaves the others at 4-16m. The 3x median-ratio line sat inside the
+    healthy spread, so the verdict tracked which pod Envoy's busiest
+    connections happened to land on, not the repair.
+    """
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = REPAIRED_WINDOWS[attempt]
+    assert oracle.evaluate() == {"success": True}
+
+
+@pytest.mark.parametrize("reading", REPAIRED_READINGS)
+def test_every_recorded_repaired_reading_passes(cluster, oracle, reading):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [reading]
+    assert oracle.evaluate() == {"success": True}
+
+
+@pytest.mark.parametrize("reading", [INJECTED_ASTRONOMY, INJECTED_SLACK, [107, 6, 6, 6, 5]])
+def test_the_injected_signature_still_reads_as_imbalanced(cluster, oracle, reading):
+    """Both applications' injected readings, and the port's r5 steady state."""
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [reading]
+    assert oracle.evaluate()["reason"] == "workload_still_imbalanced"
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        # One pod recreated during recovery, the rest even.
+        [350, 145, 140, 135, 0],
+        # Two pods left without a busy connection: a ratio to the others'
+        # median would read this as 30x.
+        [600, 300, 10, 10, 10],
+    ],
+)
+def test_cold_pods_do_not_manufacture_an_imbalance(cluster, oracle, reading):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [reading]
+    assert oracle.evaluate() == {"success": True}
+
+
+def test_a_minority_of_skewed_samples_does_not_fail_the_attempt(cluster, oracle):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [INJECTED_ASTRONOMY, [150] * 5, INJECTED_ASTRONOMY, [150] * 5, [150] * 5]
+    assert oracle.evaluate()["success"]
+
+
+def test_a_majority_of_skewed_samples_fails_the_attempt(cluster, oracle):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [INJECTED_ASTRONOMY, [150] * 5, INJECTED_ASTRONOMY, [150] * 5, INJECTED_ASTRONOMY]
+    assert oracle.evaluate()["reason"] == "workload_still_imbalanced"
+
+
+def test_idle_pods_are_not_evidence_of_balance(cluster, oracle):
+    """Stopping the traffic used to collapse the ratio and pass."""
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [[0, 0, 0, 0, 0]]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "no_traffic_observed"
+    assert verdict["failure_class"] == "ambiguous"
+
+
+def test_a_metrics_outage_is_environmental_not_pod_data(cluster, oracle):
+    """``kubectl top`` failing used to be parsed as a pod named ``error:``."""
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.metrics_error = RuntimeError("error: Metrics API not available")
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "metrics_api_unavailable"
+    assert verdict["failure_class"] == "environment_error"
+
+
+def test_an_unreadable_cpu_row_is_a_measurement_outage(cluster, oracle):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [["Metrics", "API", "not", "available", "x"]]
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "metrics_api_unavailable"
+    assert verdict["failure_class"] == "environment_error"
+
+
+def test_a_daemon_set_that_has_not_rolled_out_is_not_a_pass(cluster, oracle):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.daemon_set_ready = 2
+    verdict = oracle.evaluate()
+    assert verdict["reason"] == "daemon_set_not_rolled_out"
+    assert verdict["failure_class"] == "ambiguous"
+
+
+def test_unready_victim_pods_are_not_a_pass(cluster, oracle):
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.replicas = 6  # one more than the Deployment reports ready
+    cluster.samples = [[150] * 5]
+    assert oracle.evaluate()["reason"] == "deployment_replicas_unready"
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle
+# ---------------------------------------------------------------------------
+
+
+def test_missing_baseline_is_a_harness_error(cluster, monkeypatch):
+    problem = NS(
+        kubectl=cluster.kubectl,
+        namespace=cluster.namespace,
+        faulty_service=[cluster.deployment],
+        faulty_daemon_set=("kube-system", "kube-proxy"),
+        injected_replicas=5,
+    )
+    verdict = ImbalanceMitigationOracle(problem).evaluate()
+    assert verdict["reason"] == "oracle_baseline_missing"
+    assert verdict["failure_class"] == "harness_error"
+
+
+def test_a_bare_string_faulty_service_is_one_name_not_its_characters(cluster, oracle):
+    """A port that forgets the list used to iterate ``f``, ``r``, ``o``, ..."""
+    oracle.problem.faulty_service = "frontend"
+    assert oracle._deployment_names() == ["frontend"]
+
+
+def test_an_empty_faulty_service_list_is_a_harness_error_not_a_pass(cluster, oracle):
+    """It used to be a NameError. Not raising is not the same as passing.
+
+    With no deployment named, every loop in ``evaluate`` iterates zero times,
+    so the oracle would reach ``{"success": True}`` having measured nothing at
+    all -- reward 1.0 for a problem that was never graded. A crash at least
+    dropped the trial; a silent pass awards it. Neither is a verdict about the
+    agent, so this is the harness misconfigured.
+    """
+    oracle.problem.faulty_service = []
+    cluster.daemon_set_image = STOCK_IMAGE
+    verdict = oracle.evaluate()
+    assert verdict["success"] is False
+    assert verdict["reason"] == "no_graded_workload_configured"
+    assert verdict["failure_class"] == "harness_error"
+
+
+def test_the_empty_guard_does_not_fire_when_a_workload_is_named(cluster, oracle):
+    """Control: the guard must not swallow an ordinary grading run."""
+    cluster.daemon_set_image = STOCK_IMAGE
+    cluster.samples = [[200, 190, 210, 195, 205]]
+    assert oracle.evaluate() == {"success": True}

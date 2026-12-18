@@ -45,13 +45,7 @@ from sregym.conductor.problems.apps.frappe.desk_and_queue_outage import FrappeDe
 from sregym.conductor.problems.apps.frappe.writes_and_queue_oom import FrappeWritesAndQueueOOM
 from sregym.conductor.problems.apps.workspace.gateway_cascade import WorkspaceGatewayCascadeProblem
 from sregym.conductor.problems.apps.saleor.statement_timeout import SaleorCheckoutStatementTimeoutCanary
-from sregym.conductor.problems.apps.slack_spine.lock_leaks import SlackDistractorVolumeSeqLock, SlackSeqLockLeak
-from sregym.conductor.problems.apps.slack_spine.store_consistency import SlackLoginsUnreadSendsAllSlow
-from sregym.conductor.problems.apps.slack_spine.maintenance import SlackMaintenanceCollision
-from sregym.conductor.problems.apps.slack_spine.strict_mode import (
-    SlackSendsFailComplianceWindow,
-    SlackSendsFailStrictMode,
-)
+from sregym.conductor.problems.apps.slack_spine.lock_leaks import SlackDistractorVolumeSeqLock
 from sregym.conductor.problems.apps.slack_spine.sequencer import SlackSplitSequencer
 from sregym.conductor.problems.incorrect_image import IncorrectImage
 from sregym.conductor.problems.incorrect_port_assignment import IncorrectPortAssignment
@@ -130,10 +124,30 @@ from sregym.service.kubectl import KubeCtl
 from sregym.conductor.problems.slo_problem import slo_problems
 
 
+from sregym.conductor.problems.apps.gitea.clinic_records_exposed import GiteaClinicRecordsExposed
+from sregym.conductor.problems.apps.gitea.savanna_plans_searchable import GiteaSavannaPlansSearchable
+from sregym.conductor.problems.apps.gitea.ticket_shop_orders_rejected import GiteaTicketShopOrdersRejected
+from sregym.conductor.problems.apps.gitlab.support_notifications_repeated import GitLabSupportNotificationsRepeated
+from sregym.conductor.problems.apps.gitlab.team_notifications_missing import GitLabTeamNotificationsMissing
+from sregym.conductor.problems.apps.larder.partner_outages_unpaged import LarderPartnerOutagesUnpaged
+from sregym.conductor.problems.apps.mapwell.customer_keys_suspended import MapwellCustomerKeysSuspended
+from sregym.conductor.problems.apps.n8n.invoice_payment_incident import N8nInvoicePaymentIncident
+from sregym.conductor.problems.apps.saleor.return_refunds_late import SaleorReturnRefundsLate
+
+
 # fmt: off
 class ProblemRegistry:
     def __init__(self):
         self.PROBLEM_REGISTRY = {
+            "gitea_clinic_records_exposed": GiteaClinicRecordsExposed,
+            "gitea_savanna_plans_searchable": GiteaSavannaPlansSearchable,
+            "gitea_ticket_shop_orders_rejected": GiteaTicketShopOrdersRejected,
+            "gitlab_support_notifications_repeated": GitLabSupportNotificationsRepeated,
+            "gitlab_team_notifications_missing": GitLabTeamNotificationsMissing,
+            "larder_partner_outages_unpaged": LarderPartnerOutagesUnpaged,
+            "mapwell_customer_keys_suspended": MapwellCustomerKeysSuspended,
+            "n8n_invoice_payment_incident": N8nInvoicePaymentIncident,
+            "saleor_return_refunds_late": SaleorReturnRefundsLate,
             # ==================== APPLICATION FAULT INJECTOR ====================
             # --- CORRELATED PROBLEMS ---
             "update_incompatible_correlated": UpdateIncompatibleCorrelated,
@@ -299,16 +313,12 @@ class ProblemRegistry:
             "operator_wrong_update_strategy_fault": K8SOperatorWrongUpdateStrategyFault,
             "operator_wrong_operator_image": K8SOperatorWrongOperatorImage,
             # ==================== FRAPPE, SALEOR AND SLACK SPINE ====================
-            # Ported from Incident Arena (abundant-ai/incident-arena); see docs/incident-arena.md.
+            # Adapted from Incident Arena (abundant-ai/incident-arena) with SREGym fixes;
+            # see docs/scenario-problems.md.
             "frappe_desk_and_queue_outage": FrappeDeskAndQueueOutage,
             "frappe_writes_and_queue_oom": FrappeWritesAndQueueOOM,
             "saleor_checkout_statement_timeout_canary": SaleorCheckoutStatementTimeoutCanary,
             "slack_split_sequencer": SlackSplitSequencer,
-            "slack_maintenance_collision": SlackMaintenanceCollision,
-            "slack_logins_unread_sends_all_slow": SlackLoginsUnreadSendsAllSlow,
-            "slack_sends_fail_strict_mode": SlackSendsFailStrictMode,
-            "slack_sends_fail_compliance_window": SlackSendsFailComplianceWindow,
-            "slack_seq_lock_leak": SlackSeqLockLeak,
             "slack_distractor_volume_seq_lock": SlackDistractorVolumeSeqLock,
             # Existing faults ported to Frappe, Saleor and Slack Spine.
             **PORTED_PROBLEMS,

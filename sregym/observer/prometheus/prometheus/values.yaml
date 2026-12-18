@@ -1293,7 +1293,6 @@ extraScrapeConfigs: |
         regex: 'unknown_service:(.+)_process'
         target_label: service_name
         replacement: '$1'
-      # Drop wlgen metrics — not a real service
       - source_labels: [service_name]
         regex: 'unknown_service:wlgen_proc'
         action: drop
@@ -1323,9 +1322,8 @@ extraScrapeConfigs: |
           - basic-tidb.tidb-cluster.svc.cluster.local:10080
           - basic-pd.tidb-cluster.svc.cluster.local:2379
   # ---- Frappe, Saleor and Slack Spine ----
-  # The charts' own Prometheus is not deployed under SREGym; these jobs scrape the
-  # same targets it did. Targets of a namespace that is not deployed are simply down.
-  - job_name: 'incident-arena-slack-spine-app'
+  # Targets of a namespace that is not deployed are simply down.
+  - job_name: 'slack-spine-app'
     scrape_interval: 15s
     static_configs:
       - targets:
@@ -1340,7 +1338,7 @@ extraScrapeConfigs: |
           - svc-platform.slack-spine.svc.cluster.local:8000
         labels:
           namespace: slack-spine
-  - job_name: 'incident-arena-slack-spine-services'
+  - job_name: 'slack-spine-services'
     scrape_interval: 15s
     static_configs:
       - targets:
@@ -1365,7 +1363,7 @@ extraScrapeConfigs: |
           - postgres-exporter.slack-spine.svc.cluster.local:9187
         labels:
           namespace: slack-spine
-  - job_name: 'incident-arena-slack-spine-envoy'
+  - job_name: 'slack-spine-envoy'
     scrape_interval: 15s
     metrics_path: /stats/prometheus
     static_configs:
@@ -1373,7 +1371,7 @@ extraScrapeConfigs: |
           - envoy-edge.slack-spine.svc.cluster.local:9901
         labels:
           namespace: slack-spine
-  - job_name: 'incident-arena-slack-spine-redpanda'
+  - job_name: 'slack-spine-redpanda'
     scrape_interval: 15s
     metrics_path: /public_metrics
     static_configs:
@@ -1399,7 +1397,7 @@ extraScrapeConfigs: |
         target_label: app
       - source_labels: [__meta_kubernetes_pod_label_region]
         target_label: region
-  - job_name: 'incident-arena-frappe'
+  - job_name: 'frappe'
     scrape_interval: 15s
     static_configs:
       - targets:
@@ -1409,7 +1407,7 @@ extraScrapeConfigs: |
           - frappe-admin.frappe.svc.cluster.local:8000
         labels:
           namespace: frappe
-  - job_name: 'incident-arena-saleor'
+  - job_name: 'saleor'
     scrape_interval: 15s
     static_configs:
       - targets:

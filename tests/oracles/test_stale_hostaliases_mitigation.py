@@ -225,3 +225,108 @@ def test_fails_when_service_has_no_ready_endpoint():
 
     assert result["success"] is False
     assert result["ready_endpoint"] is False
+
+
+# ── migration mode: the oracle measures, it never drains the traffic thread ──
+#
+# In migration mode (``problem._prepared``) the oracle used to open its
+# evaluation with ``problem.stop_traffic()``. Harbor evaluates this oracle as
+# its pre-agent readiness gate, so that joined the customer-traffic thread for
+# the whole session: ``storefront-operations.status`` then never leaves
+# ``running``, and the ticket's documented ``acceptWrites=false`` pause
+# protocol could not complete. Draining is ``Problem.end_attempt()`` now.
+
+
+class _MigrationProblem(SimpleNamespace):
+    EDGES = ("frontend-proxy",)
+    RETIRED_ROUTES = ("frontend-retained", "cart-retained")
+    OPERATIONS = "storefront-operations"
+
+    def __init__(self, kubectl, **overrides):
+        super().__init__(
+            **{
+                "kubectl": kubectl,
+                "namespace": NAMESPACE,
+                "faulty_service": DEPLOYMENT,
+                "target_backend": BACKEND,
+                "_prepared": True,
+                "fault_injected": False,
+                "traffic_error": "",
+                "cart_mismatches": [],
+                "traffic_running": True,
+                "restarts": 0,
+                **overrides,
+            }
+        )
+
+    def stop_traffic(self):
+        self.traffic_running = False
+
+    def end_attempt(self):
+        if self._prepared:
+            self.stop_traffic()
+
+    def _get(self, kind, name):
+        return {"data": {"acceptWrites": "true"}}
+
+    def fresh_operations_work(self):
+        return True
+
+    def carts_match(self):
+        return not self.cart_mismatches
+
+    def restart_callers(self):
+        self.restarts += 1
+
+
+def _migration_oracle(probe_ok=True, **overrides):
+    kubectl = _KubeCtl(_deployment(), pods=[_pod("frontend-proxy-new")])
+    problem = _MigrationProblem(kubectl, **overrides)
+    oracle = StaleHostAliasesMitigationOracle(problem)
+    oracle.rollout_timeout_seconds = 0
+    oracle._run_product_probe = lambda: probe_ok
+    # Namespace health has its own coverage and needs a full pod status fake.
+    oracle._namespace_health = lambda: None
+    return oracle, problem
+
+
+def test_migration_mode_passes_a_repaired_cluster_without_draining_traffic():
+    oracle, problem = _migration_oracle(probe_ok=True)
+
+    result = oracle.evaluate()
+
+    assert result["success"] is True
+    assert result["customer_state_restored"] is True
+    assert result["persistent_after_replacement"] is True
+    assert problem.restarts == 1  # the replacement check still runs
+    assert problem.traffic_running
+
+
+def test_migration_mode_fails_an_untouched_cluster_without_draining_traffic():
+    oracle, problem = _migration_oracle(probe_ok=False, cart_mismatches=["cart-1"])
+
+    result = oracle.evaluate()
+
+    assert result["success"] is False
+    assert result["reason_code"] == "fault_still_present"
+    assert "acknowledged customer carts" in result["reason"]
+    assert problem.traffic_running
+
+
+def test_migration_mode_still_fails_a_cluster_left_with_intake_paused():
+    oracle, problem = _migration_oracle(probe_ok=True)
+    problem._get = lambda kind, name: {"data": {"acceptWrites": "false"}}
+
+    result = oracle.evaluate()
+
+    assert result["success"] is False
+    assert result["reason_code"] == "fault_still_present"
+    assert problem.traffic_running
+
+
+def test_ending_the_attempt_drains_traffic_before_the_final_grade():
+    oracle, problem = _migration_oracle(probe_ok=True)
+
+    problem.end_attempt()
+    assert not problem.traffic_running
+    assert oracle.evaluate()["success"] is True

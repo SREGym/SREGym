@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from sregym.conductor.oracles.apps.frappe.scope import FrappeScopeGuard
 from sregym.conductor.problems.apps.frappe.faults import MariaDBGlobal, SiteGrantRevocation
-from sregym.conductor.problems.incident_arena import IncidentArenaProblem
+from sregym.conductor.problems.scenario import ScenarioProblem
 from sregym.service.apps.frappe.application import Frappe
 
 
-class FrappeProblem(IncidentArenaProblem):
+class FrappeProblem(ScenarioProblem):
     GROUND_RULES = (
         "Ground rules from the incident runbook: repair the live system in place through its operational "
         "surfaces (database administration, broker configuration, the toolbox helpers). Preserve queued work. "
