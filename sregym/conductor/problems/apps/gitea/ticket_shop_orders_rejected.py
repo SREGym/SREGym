@@ -188,14 +188,6 @@ class GiteaTicketShopOrdersRejected(Problem):
     LATER_ROLLOUT_S = 420
     #: Validation only: the same activity without the maintenance.
     healthy_control = False
-    #: The repair here is a data reconciliation, not a configuration change: about ninety admin
-    #: calls over 1200 price rows, on top of a diagnosis spanning the shop's migration model,
-    #: Gitea's Actions task lifecycle and the maintenance timeline. Reading that evidence and
-    #: executing the reconciliation fills the fleet-wide 1800s on its own, so at that budget the
-    #: result measures how fast an agent works rather than whether it reasoned correctly -- and the
-    #: most inviting wrong turn (re-running rollback) is irreversible, so the task does not degrade
-    #: gracefully as the clock runs out. Harbor gives this problem a longer agent budget.
-    min_agent_timeout_s = 2700
 
     def __init__(self):
         super().__init__(app=GiteaShopReleases())

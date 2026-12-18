@@ -513,7 +513,15 @@ def test_a_fleet_wide_budget_above_the_problem_s_minimum_still_wins(tmp_path):
     assert tomllib.loads((task / "task.toml").read_text())["agent"]["timeout_sec"] == 3600.0
 
 
-def test_the_ticket_shop_reconciliation_declares_its_minimum():
-    from sregym.conductor.problems.apps.gitea.ticket_shop_orders_rejected import GiteaTicketShopOrdersRejected
+def test_2_0_harbor_tasks_give_every_agent_30_minutes(tmp_path):
+    from sregym.conductor.problem_sets import SREGYM_2_0_HARBOR_PROBLEMS
 
-    assert GiteaTicketShopOrdersRejected.min_agent_timeout_s > adapter.DEFAULT_AGENT_TIMEOUT_S
+    inspection = adapter.inspect_problems(list(SREGYM_2_0_HARBOR_PROBLEMS))
+    assert not inspection.skipped
+    assert {info.problem_id for info in inspection.eligible} == set(SREGYM_2_0_HARBOR_PROBLEMS)
+    generator = SREGymAdapter(tmp_path, backend_image="example.test/sregym:1")
+    for info in inspection.eligible:
+        task = generator.generate_task(info)
+        config = tomllib.loads((task / "task.toml").read_text())
+        assert config["agent"]["timeout_sec"] == 1800, info.problem_id
+        assert config["verifier"]["timeout_sec"] == info.grade_timeout_s + 60, info.problem_id
