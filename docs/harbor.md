@@ -199,7 +199,7 @@ the cluster uses it directly.
 
 ## Generate tasks
 
-SREGym 2.0 has 21 problems. `--suite 2.0-harbor` generates the 17 Harbor
+SREGym 2.0 has 18 problems. `--suite 2.0-harbor` generates the 14 Harbor
 tasks. The full suite (`main.py --suite 2.0`) adds four native problems.
 Two use Chaos Mesh to delay network responses and two replace kube-proxy.
 The six postmortem recreations now use `--suite 3.0`.

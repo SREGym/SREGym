@@ -131,10 +131,7 @@ from sregym.conductor.problems.apps.gitlab.support_notifications_repeated import
 from sregym.conductor.problems.apps.gitlab.team_notifications_missing import GitLabTeamNotificationsMissing
 from sregym.conductor.problems.apps.larder.partner_outages_unpaged import LarderPartnerOutagesUnpaged
 from sregym.conductor.problems.apps.mapwell.customer_keys_suspended import MapwellCustomerKeysSuspended
-from sregym.conductor.problems.apps.mattermost.channel_counts_unread import MattermostIncidentPostsNotUnread
-from sregym.conductor.problems.apps.mattermost.debrief_scorecards_missing import MattermostDebriefScorecardsMissing
 from sregym.conductor.problems.apps.n8n.invoice_payment_incident import N8nInvoicePaymentIncident
-from sregym.conductor.problems.apps.saleor.card_orders_held import SaleorCardOrdersHeld
 from sregym.conductor.problems.apps.saleor.return_refunds_late import SaleorReturnRefundsLate
 
 
@@ -149,10 +146,7 @@ class ProblemRegistry:
             "gitlab_team_notifications_missing": GitLabTeamNotificationsMissing,
             "larder_partner_outages_unpaged": LarderPartnerOutagesUnpaged,
             "mapwell_customer_keys_suspended": MapwellCustomerKeysSuspended,
-            "mattermost_debrief_scorecards_missing": MattermostDebriefScorecardsMissing,
-            "mattermost_incident_posts_not_unread": MattermostIncidentPostsNotUnread,
             "n8n_invoice_payment_incident": N8nInvoicePaymentIncident,
-            "saleor_card_orders_held": SaleorCardOrdersHeld,
             "saleor_return_refunds_late": SaleorReturnRefundsLate,
             # ==================== APPLICATION FAULT INJECTOR ====================
             # --- CORRELATED PROBLEMS ---

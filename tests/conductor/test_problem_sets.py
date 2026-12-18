@@ -41,8 +41,8 @@ def test_2_0_is_the_calibrated_harbor_set_plus_native_only_problems():
     assert "1.2" not in PROBLEM_SETS and "1.2-harbor" not in PROBLEM_SETS
     assert PROBLEM_SETS["2.0"] == SREGYM_2_0_PROBLEMS
     assert PROBLEM_SETS["2.0-harbor"] == SREGYM_2_0_HARBOR_PROBLEMS
-    assert len(set(SREGYM_2_0_PROBLEMS)) == len(SREGYM_2_0_PROBLEMS) == 21
-    assert len(set(SREGYM_2_0_HARBOR_PROBLEMS)) == len(SREGYM_2_0_HARBOR_PROBLEMS) == 17
+    assert len(set(SREGYM_2_0_PROBLEMS)) == len(SREGYM_2_0_PROBLEMS) == 18
+    assert len(set(SREGYM_2_0_HARBOR_PROBLEMS)) == len(SREGYM_2_0_HARBOR_PROBLEMS) == 14
     assert len(set(SREGYM_2_0_NATIVE_ONLY_PROBLEMS)) == len(SREGYM_2_0_NATIVE_ONLY_PROBLEMS) == 4
     assert set(SREGYM_2_0_HARBOR_PROBLEMS) == {
         "gitea_clinic_records_exposed",
@@ -53,12 +53,9 @@ def test_2_0_is_the_calibrated_harbor_set_plus_native_only_problems():
         "gitlab_team_notifications_missing",
         "larder_partner_outages_unpaged",
         "mapwell_customer_keys_suspended",
-        "mattermost_debrief_scorecards_missing",
-        "mattermost_incident_posts_not_unread",
         "n8n_invoice_payment_incident",
         "priority_preemption_cascade_hotel_reservation",
         "priority_preemption_cascade_saleor",
-        "saleor_card_orders_held",
         "saleor_return_refunds_late",
         "slack_distractor_volume_seq_lock",
         "timeline_redis_acl_key_restriction_social_network",
