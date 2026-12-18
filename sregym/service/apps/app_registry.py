@@ -30,6 +30,7 @@ from sregym.service.apps.gitea.application import GiteaApplication
 from sregym.service.apps.gitlab.application import GitLabApplication
 from sregym.service.apps.hotel_reservation import HotelReservation
 from sregym.service.apps.larder.application import LarderApplication
+from sregym.service.apps.mapwell.application import MapwellApplication
 from sregym.service.apps.mattermost.application import MattermostApplication
 from sregym.service.apps.n8n.invoice_payment import N8nInvoicePayment
 from sregym.service.apps.saleor.application import Saleor
@@ -78,6 +79,7 @@ class AppDefinition:
 
 APPLICATIONS = (
     AppDefinition("larder", LarderApplication, LarderApplication.metadata_file, service_port=8080),
+    AppDefinition("mapwell", MapwellApplication, MapwellApplication.metadata_file, service_port=8080),
     AppDefinition("n8n", N8nInvoicePayment, N8nInvoicePayment.metadata_file, service_port=5678),
     AppDefinition("astronomy-shop", AstronomyShop, ASTRONOMY_SHOP_METADATA, ("astronomy_shop",)),
     AppDefinition(

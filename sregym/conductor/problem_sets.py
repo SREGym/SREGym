@@ -157,6 +157,7 @@ SREGYM_2_0_HARBOR_PROBLEMS = (
     "gitlab_notification_intermittent_replicated",
     "gitlab_team_notifications_missing",
     "larder_partner_outages_unpaged",
+    "mapwell_customer_keys_suspended",
     "mattermost_debrief_scorecards_missing",
     "mattermost_incident_posts_not_unread",
     "n8n_invoice_payment_incident",
