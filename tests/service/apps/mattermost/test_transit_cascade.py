@@ -1,3 +1,5 @@
+import base64
+import binascii
 import json
 import re
 import subprocess
@@ -6,7 +8,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from sregym.service.agent_visibility_policy import HIDDEN_NAMESPACES
+from sregym.service.agent_visibility_policy import (
+    HIDDEN_LABELS,
+    HIDDEN_NAMESPACES,
+    is_hidden_resource,
+    names_hidden_object,
+)
 from sregym.service.apps.mattermost import transit_cascade
 from sregym.service.apps.mattermost.cascade import MattermostCascadeApplication
 from sregym.service.apps.mattermost.transit_cascade import PROVIDER_NAMESPACE
@@ -96,6 +103,32 @@ def test_nothing_rendered_names_the_benchmark(app):
     rendered = json.dumps(without_images([*app.render(), *app.provider_documents()])).lower()
     for marker in ("sregym", "chaos", "inject", r"\bfault", "benchmark"):
         assert not re.search(marker, rendered), marker
+
+
+def readable_text(value):
+    """Every string in an object, with base64 values also decoded, as a reader of its data would see them."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from readable_text(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from readable_text(item)
+    elif isinstance(value, str):
+        yield value
+        try:
+            decoded = base64.b64decode(value, validate=True).decode("utf-8", "ignore")
+        except (binascii.Error, ValueError):
+            return
+        yield decoded
+
+
+def test_the_agent_can_read_everything_it_is_meant_to(app):
+    """Text that names a provider object as namespace/name is hidden, so the agent would lose the whole object."""
+    assert any(PROVIDER_NAMESPACE in text for document in app.render() for text in readable_text(document))
+    for document in app.render():
+        assert not is_hidden_resource(document, HIDDEN_NAMESPACES, HIDDEN_LABELS), document["metadata"]["name"]
+        for text in readable_text(document):
+            assert not names_hidden_object(text), (document["kind"], document["metadata"]["name"])
 
 
 # ---- problem -----------------------------------------------------------
