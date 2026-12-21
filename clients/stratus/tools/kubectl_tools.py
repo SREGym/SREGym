@@ -55,7 +55,7 @@ async def _call_mcp_with_retry(
             await _connect_client(client, exit_stack)
             kwargs = {"arguments": arguments} if arguments else {}
             result = await client.call_tool(mcp_tool_name, **kwargs)
-            return "\n".join([part.text for part in result])
+            return "\n".join([part.text for part in result.content])
         except (
             RuntimeError,
             ConnectionError,

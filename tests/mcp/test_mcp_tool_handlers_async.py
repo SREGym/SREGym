@@ -54,7 +54,7 @@ async def _run_and_probe(client, tool_name, arguments):
         events.append(("call_start", time.monotonic()))
         result = await client.call_tool(tool_name, arguments)
         events.append(("call_end", time.monotonic()))
-        events.append(("result", result[0].text))
+        events.append(("result", result.content[0].text))
 
     async def probe():
         # No I/O, so only a blocked event loop can delay it.

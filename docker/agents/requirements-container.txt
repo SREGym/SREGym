@@ -19,10 +19,10 @@ litellm==1.91.0
 boto3==1.42.56
 pandas==2.2.3
 kubernetes==30.1.0
-pydantic==2.11.5
+pydantic==2.14.4
 rich==13.9.4
 anthropic==0.84.0
 tiktoken==0.13.0
 nest-asyncio==1.6.0
-fastmcp==2.9.2
-mcp[cli]==1.9.4
+fastmcp==2.12.4
+mcp[cli]==1.27.2
