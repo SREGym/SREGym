@@ -438,6 +438,9 @@ class _TLSThreadingHTTPServer(ThreadingHTTPServer):
     no other connection, and shutdown() does not return.
     """
 
+    # Python's default listen backlog of 5 refuses part of one client-go discovery burst.
+    request_queue_size = 128
+
     def __init__(self, server_address, handler_class, tls_context: ssl.SSLContext):
         super().__init__(server_address, handler_class)
         self._tls_context = tls_context

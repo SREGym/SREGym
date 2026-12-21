@@ -1306,3 +1306,8 @@ def test_ipam_blocks_do_not_name_pods_in_hidden_namespaces():
     attributes = sanitize_visible_resource(block)["spec"]["attributes"]
     assert attributes[0]["secondary"] == {}
     assert attributes[1]["secondary"]["pod"] == "gitea"
+
+
+def test_listen_backlog_holds_a_discovery_burst(proxy):
+    # client-go discovers every API group at once, one connection per request.
+    assert proxy.server.request_queue_size >= 128
