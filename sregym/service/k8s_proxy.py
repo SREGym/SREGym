@@ -428,6 +428,8 @@ def _relay_upgraded_connection(
 
 
 _TLS_HANDSHAKE_TIMEOUT_SECONDS = 30
+# Python's default of 5 refuses part of one client-go discovery burst, which opens a connection per API group.
+_LISTEN_BACKLOG = 128
 
 
 class _TLSThreadingHTTPServer(ThreadingHTTPServer):
@@ -438,8 +440,7 @@ class _TLSThreadingHTTPServer(ThreadingHTTPServer):
     no other connection, and shutdown() does not return.
     """
 
-    # Python's default listen backlog of 5 refuses part of one client-go discovery burst.
-    request_queue_size = 128
+    request_queue_size = _LISTEN_BACKLOG
 
     def __init__(self, server_address, handler_class, tls_context: ssl.SSLContext):
         super().__init__(server_address, handler_class)
