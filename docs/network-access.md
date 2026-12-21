@@ -19,6 +19,12 @@ The option accepts multiple occurrences. It has no effect with `--internet-acces
 
 Use `--internet-access open` for unrestricted internet access.
 
+## Host access
+
+Filtered mode also keeps the agent inside the pod network. The Kubernetes API proxy rejects any workload the agent creates or edits that sets `hostNetwork`, `hostPID` or `hostIPC`, or runs a privileged container, with `403 Forbidden: Workloads cannot escape pod network isolation`.
+
+Problems whose repair has to happen on a node, such as `node_clock_drift_hotel_reservation`, can't be solved in filtered mode. Run them with `--internet-access open`, which lifts this check along with the internet filter. The Harbor runtime always uses open mode, because Harbor controls the agent's network access itself.
+
 ## Cluster maintenance
 
 Filtered mode requires Calico 3.29 or later with policy tiers. The [kind setup script](../kind/setup_kind_cluster.sh) installs Calico 3.29.3.
