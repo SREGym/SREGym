@@ -30,7 +30,7 @@ async def perform_rollback(commands: list[str], session_id: str | None = None) -
         try:
             async with client:
                 result = await client.call_tool("rollback_command")
-            result_text = "\n".join(part.text for part in result)
+            result_text = "\n".join(part.text for part in result.content)
         except Exception as e:
             result_text = f"Error during rollback step {i + 1}: {e}"
             logger.error(f"[ROLLBACK] Step {i + 1}/{n} error: {e}")

@@ -777,6 +777,7 @@ class Conductor:
         self.logger.info("Undeploying app leftovers...")
         with self._phase("undeploy_leftovers"):
             self.undeploy_app()  # Cleanup any leftovers
+            self.reconcile_leftovers()
         self.logger.info("App leftovers undeployed.")
         self.logger.info("Deploying app...")
         with self._phase("deploy"):
@@ -1257,6 +1258,48 @@ class Conductor:
     def _q(value):
         return shlex.quote(str(value))
 
+    def _delete_evicted_pods(self, skip_namespace: str):
+        """Delete the pods an eviction leaves behind outside skip_namespace.
+
+        Most evicted pods end Failed. A container that exits 0 on SIGTERM ends
+        Succeeded instead (openebs-ndm-operator does), and wait_for_ready only
+        excuses Succeeded pods a Job owns, so the next deploy's openebs wait
+        times out on it. A ReplicaSet, StatefulSet or DaemonSet replaces a
+        terminated pod, so a Succeeded pod one of them owns is stale. Completed
+        Job pods are left alone.
+        """
+        self.kubectl.exec_command(
+            f"kubectl delete pods --all-namespaces "
+            f"--field-selector=status.phase=Failed,metadata.namespace!={skip_namespace} "
+            "--ignore-not-found=true"
+        )
+        output = self.kubectl.exec_command(
+            f"kubectl get pods --all-namespaces "
+            f"--field-selector=status.phase=Succeeded,metadata.namespace!={skip_namespace} -o json"
+        )
+        try:
+            pods = json.loads(output).get("items", [])
+        except (json.JSONDecodeError, AttributeError):
+            self.logger.warning(f"Could not list Succeeded pods to clean up: {output}")
+            return
+        for pod in pods:
+            metadata = pod.get("metadata", {})
+            owners = metadata.get("ownerReferences") or []
+            if not any(owner.get("kind") in ("ReplicaSet", "StatefulSet", "DaemonSet") for owner in owners):
+                continue
+            try:
+                # A StatefulSet can replace a terminal pod under the same name
+                # after the list. Delete only the instance we actually observed.
+                self.kubectl.core_v1_api.delete_namespaced_pod(
+                    name=metadata["name"],
+                    namespace=metadata["namespace"],
+                    body={"preconditions": {"uid": metadata["uid"]}},
+                    _request_timeout=30,
+                )
+            except ApiException as exc:
+                if exc.status not in (404, 409):
+                    raise
+
     def _fix_calico_route_reflector_label_drift(self):
         self.logger.info("[FIX] Calico route-reflector label drift leftovers if any")
         try:
@@ -1400,15 +1443,11 @@ class Conductor:
 
         self.logger.info("[FIX] KubeletEvictionThresholdMisconfig leftover if any")
         injector.recover_disk_pressure_all()
-        # Delete Failed pods left by the eviction loop. Skip the app namespace
+        # Delete pods left by the eviction loop. Skip the app namespace
         # because undeploy_app() tears down the application namespace anyway.
         from sregym.conductor.problems.kubelet_eviction_threshold_misconfig import KubeletEvictionThresholdMisconfig
 
-        self.kubectl.exec_command(
-            f"kubectl delete pods --all-namespaces "
-            f"--field-selector=status.phase=Failed,metadata.namespace!={KubeletEvictionThresholdMisconfig.NAMESPACE} "
-            "--ignore-not-found=true"
-        )
+        self._delete_evicted_pods(KubeletEvictionThresholdMisconfig.NAMESPACE)
 
         self.logger.info("[FIX] Calico IPPool/strictAffinity leftover if any")
         try:
@@ -1449,6 +1488,14 @@ class Conductor:
             NightlyRebalanceOOM.cleanup_leftover_actor()
         except Exception as e:
             self.logger.warning(f"Could not clean up NightlyRebalanceOOM actor: {e}")
+
+        self.logger.info("[FIX] CapacityGraceExpiry controller leftover if any")
+        try:
+            from sregym.conductor.problems.capacity_grace_expiry import CapacityGraceExpiry
+
+            CapacityGraceExpiry.cleanup_leftover_controller()
+        except Exception as e:
+            self.logger.warning(f"Could not clean up CapacityGraceExpiry controller: {e}")
 
         self.logger.info("[FIX] Clock drift leftover if any")
         try:
@@ -1535,20 +1582,25 @@ class Conductor:
                     [{"op": "add", "path": "/spec/template/spec/nodeSelector", "value": {}}],
                     _request_timeout=10,
                 )
+        self._ensure_openebs_liveness_timeouts(svelte)
         # Idempotent and cheap; also covers an `openebs` left over from an
         # earlier full-profile run on the same cluster.
         if svelte:
             self._trim_openebs_ndm()
-        # An interrupted preload can leave completed non-Job pods behind.
-        # Remove only our disposable helpers before checking OpenEBS readiness.
+        # An interrupted preload or restarted provisioner can leave completed
+        # non-Job pods behind. Remove only disposable helpers before checking
+        # OpenEBS readiness.
         self.kubectl.exec_command_checked(
             "kubectl delete pods -n openebs -l app=sregym-image-preload "
             "--ignore-not-found=true --grace-period=0 --wait=true "
             f"--timeout={WAIT_FOR_POD_READY_TIMEOUT}s",
             timeout=WAIT_FOR_POD_READY_TIMEOUT + 10,
         )
+        self._wait_for_infrastructure_ready(
+            "OpenEBS", lambda: self._openebs_ready(svelte), timeout=WAIT_FOR_POD_READY_TIMEOUT
+        )
+        self._cleanup_openebs_helper_pods()
         self.kubectl.wait_for_ready("openebs")
-        self._wait_for_infrastructure_ready("OpenEBS", lambda: self._openebs_ready(svelte))
         self._preload_openebs_helper_image()
         if not svelte:
             self._ensure_openebs_device_storageclass()
@@ -1606,6 +1658,23 @@ class Conductor:
         """Teardown problem.app and, if no other apps running, OpenEBS/Prometheus."""
         if self.problem:
             self.problem.app.cleanup()
+
+    def reconcile_leftovers(self):
+        """Reset the cluster to the saved baseline before deploying.
+
+        A teardown cut short (a killed or stalled run) skips the end-of-problem
+        reconcile, leaving an earlier problem's apps, cluster-scoped objects and
+        observe telemetry to look like part of the next incident. Only a saved
+        baseline is used: capturing one now would record those leftovers as baseline.
+        """
+        if not self._baseline_captured:
+            if not self.cluster_state.load_baseline_state(CLUSTER_BASELINE_STATE_FILE):
+                self.logger.info("No saved cluster baseline yet; skipping leftover reconcile")
+                return
+            self._baseline_captured = True
+        changes = self.cluster_state.reconcile_to_baseline()
+        if any(changes.values()):
+            self.logger.info(f"Reconciled leftovers to baseline: {changes}")
 
     def _wait_for_infrastructure_ready(self, name: str, is_ready: Callable[[], bool], timeout: float = 180) -> None:
         """Require functional infrastructure, not just Ready surviving pods."""
@@ -1730,6 +1799,104 @@ class Conductor:
             and status.number_available == desired
             and (status.number_misscheduled or 0) == 0
         )
+
+    _OPENEBS_PROVISIONER = "openebs-localpv-provisioner"
+    _OPENEBS_PROVISIONER_CONTAINER = "openebs-provisioner-hostpath"
+    _OPENEBS_HELPER_PREFIXES = ("init-pvc-", "cleanup-pvc-")
+    _OPENEBS_HELPER_CONTAINERS = frozenset({"local-path-init", "local-path-cleanup"})
+
+    def _ensure_openebs_liveness_timeouts(self, svelte: bool) -> None:
+        """Repair the one-second default on new and reused OpenEBS workloads."""
+        apps = self.kubectl.apps_v1_api
+        workloads = [
+            (
+                self._OPENEBS_PROVISIONER,
+                self._OPENEBS_PROVISIONER_CONTAINER,
+                apps.read_namespaced_deployment,
+                apps.patch_namespaced_deployment,
+            )
+        ]
+        if not svelte:
+            workloads.append(
+                ("openebs-ndm", "node-disk-manager", apps.read_namespaced_daemon_set, apps.patch_namespaced_daemon_set)
+            )
+        for name, container_name, read, patch in workloads:
+            workload = read(name, "openebs", _request_timeout=10)
+            for index, container in enumerate(workload.spec.template.spec.containers):
+                probe = container.liveness_probe
+                if container.name != container_name or probe is None or (probe.timeout_seconds or 1) >= 10:
+                    continue
+                path = f"/spec/template/spec/containers/{index}"
+                patch(
+                    name,
+                    "openebs",
+                    [
+                        {"op": "test", "path": f"{path}/name", "value": container_name},
+                        {"op": "add", "path": f"{path}/livenessProbe/timeoutSeconds", "value": 10},
+                    ],
+                    _request_timeout=10,
+                )
+                break
+
+    def _cleanup_openebs_helper_pods(self) -> None:
+        """Remove terminal LocalPV helpers left by an earlier provisioner.
+
+        The running provisioner still polls its own completed pods. Only reap
+        pods created before every current provisioner container started.
+        """
+        try:
+            pod_list = self.kubectl.core_v1_api.list_namespaced_pod("openebs", _request_timeout=10)
+        except ApiException as exc:
+            if exc.status == 404:
+                return
+            raise
+        pods = getattr(pod_list, "items", None) or []
+        starts = []
+        for pod in pods:
+            metadata = pod.metadata
+            if (metadata.labels or {}).get("name") != self._OPENEBS_PROVISIONER:
+                continue
+            if pod.status.phase in {"Succeeded", "Failed"}:
+                continue
+            statuses = [
+                item for item in pod.status.container_statuses or [] if item.name == self._OPENEBS_PROVISIONER_CONTAINER
+            ]
+            running = statuses[0].state.running if statuses and statuses[0].state else None
+            if running is None or running.started_at is None:
+                return  # Cannot establish which helpers are safe to remove.
+            starts.append(running.started_at)
+        if not starts:
+            return
+        oldest_start = min(starts)
+        for pod in pods:
+            metadata = getattr(pod, "metadata", None)
+            status = getattr(pod, "status", None)
+            spec = getattr(pod, "spec", None)
+            name = getattr(metadata, "name", "") or ""
+            uid = getattr(metadata, "uid", None)
+            created_at = getattr(metadata, "creation_timestamp", None)
+            if not uid or created_at is None or created_at >= oldest_start:
+                continue
+            if getattr(metadata, "owner_references", None):
+                continue
+            if getattr(status, "phase", None) not in {"Succeeded", "Failed"}:
+                continue
+            if not name.startswith(self._OPENEBS_HELPER_PREFIXES):
+                continue
+            containers = getattr(spec, "containers", None) or []
+            container_names = {getattr(c, "name", "") for c in containers}
+            if not container_names or not container_names.issubset(self._OPENEBS_HELPER_CONTAINERS):
+                continue
+            try:
+                self.kubectl.core_v1_api.delete_namespaced_pod(
+                    name=name,
+                    namespace="openebs",
+                    body={"preconditions": {"uid": uid}},
+                    _request_timeout=30,
+                )
+            except ApiException as exc:
+                if exc.status not in (404, 409):
+                    raise
 
     def _preload_openebs_helper_image(self) -> None:
         """Make LocalPV's helper image available before workload PVC creation."""
