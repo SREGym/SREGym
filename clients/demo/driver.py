@@ -226,7 +226,7 @@ async def run_demo_agent():
                 start_time = time.perf_counter()
                 try:
                     result = await client.call_tool("exec_kubectl_cmd_safely", arguments={"cmd": cmd})
-                    text_result = "\n".join([part.text for part in result])
+                    text_result = "\n".join([part.text for part in result.content])
                     logger.info(f"[Turn {idx + 1}] Result: {text_result}")
                     status = "success"
                 except Exception as e:
