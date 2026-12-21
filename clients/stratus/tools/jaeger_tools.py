@@ -1,12 +1,14 @@
 import logging
-from contextlib import AsyncExitStack
 from typing import Annotated
 
+import anyio
+import httpx
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import InjectedToolCallId, tool
 from langgraph.types import Command
-from mcp import ClientSession
+from mcp import ClientSession, McpError
 from mcp.client.sse import sse_client
+from mcp.types import TextContent
 
 from clients.stratus.configs.langgraph_tool_configs import LanggraphToolConfig
 from clients.stratus.stratus_utils.truncate_by_token import truncate_to_tokens
@@ -16,6 +18,44 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(level
 logger = logging.getLogger("all.stratus.tools.jaeger")
 
 langgraph_tool_config = LanggraphToolConfig()
+# Bound the whole call, including setup. SSE keep-alives do not guarantee a tool reply.
+JAEGER_MCP_TIMEOUT_SECONDS = 120
+
+
+async def _run_jaeger_tool(
+    name: str,
+    tool_call_id: str,
+    arguments: dict[str, str | int] | None = None,
+    *,
+    truncate: bool = False,
+) -> Command:
+    logger.info("Calling Jaeger MCP tool %s", name)
+    try:
+        with anyio.fail_after(JAEGER_MCP_TIMEOUT_SECONDS):
+            async with (
+                sse_client(url=langgraph_tool_config.jaeger_mcp_url) as streams,
+                ClientSession(*streams) as session,
+            ):
+                await session.initialize()
+                result = await session.call_tool(name, arguments=arguments)
+    except* (httpx.HTTPError, McpError, anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream) as exc:
+        logger.warning("Jaeger MCP request for %s failed: %s", name, exc)
+        text = f"Error: Jaeger {name} could not complete its MCP request."
+    except* TimeoutError:
+        logger.warning("Jaeger MCP request for %s timed out", name)
+        text = f"Error: Jaeger {name} timed out after {JAEGER_MCP_TIMEOUT_SECONDS:g} seconds."
+    else:
+        text = "\n".join(part.text for part in result.content if isinstance(part, TextContent) and part.text)
+        if result.isError:
+            text = f"Error: Jaeger {name} failed." + (f" {text}" if text.strip() else "")
+        elif not text.strip():
+            text = f"Error: Jaeger {name} returned no text."
+        elif truncate:
+            truncated = truncate_to_tokens(text)
+            text = truncated[0] if isinstance(truncated, tuple) else truncated
+
+    return Command(update={"messages": [ToolMessage(content=text, tool_call_id=tool_call_id)]})
+
 
 get_traces_docstring = """Get Jaeger traces for a given service in the last n minutes.
 
@@ -27,41 +67,11 @@ get_traces_docstring = """Get Jaeger traces for a given service in the last n mi
 
 @tool(description=get_traces_docstring)
 async def get_traces(service: str, last_n_minutes: int, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
-    logging.info(f"Getting traces for service {service} in the last {last_n_minutes} minutes")
-
-    exit_stack = AsyncExitStack()
-    logger.info("Using HTTP, connecting to server.")
-    server_url = langgraph_tool_config.jaeger_mcp_url
-    http_transport = await exit_stack.enter_async_context(sse_client(url=server_url))
-    session = await exit_stack.enter_async_context(ClientSession(*http_transport))
-
-    await session.initialize()
-
-    result = await session.call_tool(
+    return await _run_jaeger_tool(
         "get_traces",
-        arguments={
-            "service": service,
-            "last_n_minutes": last_n_minutes,
-        },
-    )
-    try:
-        await exit_stack.aclose()
-    except Exception as e:
-        logger.debug(f"{type(e).__name__} ignored, as it's expected")
-    result = result.content[0].text
-    # if langgraph_tool_config.use_summaries and len(traces) >= langgraph_tool_config.min_len_to_sum:
-    #     logger.info("Using summaries for traces.")
-    #     traces = _summarize_traces(traces)
-    result = truncate_to_tokens(result)
-    return Command(
-        update={
-            "messages": [
-                ToolMessage(
-                    content=str(result),
-                    tool_call_id=tool_call_id,
-                ),
-            ]
-        }
+        tool_call_id,
+        {"service": service, "last_n_minutes": last_n_minutes},
+        truncate=True,
     )
 
 
@@ -132,31 +142,7 @@ Retrieve the list of service names from the Grafana instance.
 
 @tool(description=get_services_docstring)
 async def get_services(tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
-    logger.info("calling mcp get_services from langchain get_services")
-    exit_stack = AsyncExitStack()
-    logger.info("Using HTTP, connecting to server.")
-    server_url = langgraph_tool_config.jaeger_mcp_url
-    http_transport = await exit_stack.enter_async_context(sse_client(url=server_url))
-    session = await exit_stack.enter_async_context(ClientSession(*http_transport))
-
-    await session.initialize()
-
-    result = await session.call_tool("get_services")
-    try:
-        await exit_stack.aclose()
-    except Exception as e:
-        logger.debug(f"{type(e).__name__} ignored, as it's expected")
-    logger.debug(f"Result from get_services mcp tools: f{result}")
-    return Command(
-        update={
-            "messages": [
-                ToolMessage(
-                    content=result.content[0].text,
-                    tool_call_id=tool_call_id,
-                ),
-            ]
-        }
-    )
+    return await _run_jaeger_tool("get_services", tool_call_id)
 
 
 get_operations_docstring = """
@@ -175,33 +161,7 @@ async def get_operations(
     service: str,
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> Command:
-    logger.info(f"calling mcp get_operations from langchain get_operations with service {service}")
-    exit_stack = AsyncExitStack()
-    logger.info("Using HTTP, connecting to server.")
-    server_url = langgraph_tool_config.jaeger_mcp_url
-    http_transport = await exit_stack.enter_async_context(sse_client(url=server_url))
-    session = await exit_stack.enter_async_context(ClientSession(*http_transport))
-
-    await session.initialize()
-
-    result = await session.call_tool(
-        "get_operations",
-        arguments={"service": service},
-    )
-    try:
-        await exit_stack.aclose()
-    except Exception as e:
-        logger.debug(f"{type(e).__name__} ignored, as it's expected")
-    # if langgraph_tool_config.use_summaries and len(operations) >= langgraph_tool_config.min_len_to_sum:
-    #     logger.info("Using summaries for operations.")
-    #     operations = _summarize_operations(operations)
-    return Command(
-        update={
-            "messages": [
-                ToolMessage(content=result.content[0].text, tool_call_id=tool_call_id),
-            ]
-        }
-    )
+    return await _run_jaeger_tool("get_operations", tool_call_id, {"service": service})
 
 
 get_dependency_graph_docstring = """
@@ -218,30 +178,4 @@ async def get_dependency_graph(
     last_n_minutes: int,
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> Command:
-    logger.info("calling mcp get_dependency_graph from langchain get_dependency_graph")
-    exit_stack = AsyncExitStack()
-    logger.info("Using HTTP, connecting to server.")
-    server_url = langgraph_tool_config.jaeger_mcp_url
-    http_transport = await exit_stack.enter_async_context(sse_client(url=server_url))
-    session = await exit_stack.enter_async_context(ClientSession(*http_transport))
-
-    await session.initialize()
-
-    result = await session.call_tool(
-        "get_dependency_graph",
-        arguments={"last_n_minutes": last_n_minutes},
-    )
-    try:
-        await exit_stack.aclose()
-    except Exception as e:
-        logger.debug(f"{type(e).__name__} ignored, as it's expected")
-    # if langgraph_tool_config.use_summaries and len(operations) >= langgraph_tool_config.min_len_to_sum:
-    #     logger.info("Using summaries for operations.")
-    #     operations = _summarize_operations(operations)
-    return Command(
-        update={
-            "messages": [
-                ToolMessage(content=result.content[0].text, tool_call_id=tool_call_id),
-            ]
-        }
-    )
+    return await _run_jaeger_tool("get_dependency_graph", tool_call_id, {"last_n_minutes": last_n_minutes})
