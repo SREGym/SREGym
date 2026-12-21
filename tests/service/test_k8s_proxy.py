@@ -15,6 +15,7 @@ from kubernetes import config
 from sregym.service.agent_visibility_policy import (
     HELM_RELEASE_SECRET_NAME_PREFIX,
     HELM_RELEASE_SECRET_TYPE,
+    filter_namespace_list,
     filter_resource_list,
     is_helm_release_secret,
     sanitize_visible_resource,
@@ -325,6 +326,21 @@ def test_uninspectable_table_rows_fail_closed():
     )
 
     assert result["rows"] == []
+
+
+@pytest.mark.parametrize("field", ["rows", "items"])
+def test_null_list_field_is_treated_as_empty_in_resource_lists(field):
+    # Kubernetes answers some empty lists, such as LimitRanges, with a Table whose rows are null.
+    result = filter_resource_list({"kind": "Table", field: None}, set(), {})
+
+    assert result[field] == []
+
+
+@pytest.mark.parametrize("field", ["rows", "items"])
+def test_null_list_field_is_treated_as_empty_in_namespace_lists(field):
+    result = filter_namespace_list({"kind": "Table", field: None}, set())
+
+    assert result[field] == []
 
 
 @pytest.mark.parametrize(

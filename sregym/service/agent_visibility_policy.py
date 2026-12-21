@@ -117,12 +117,12 @@ def filter_namespace_list(data: dict, hidden_namespaces: set[str]) -> dict:
     """Remove hidden namespaces from standard and Table list responses."""
     if "items" in data:
         data["items"] = [
-            item for item in data["items"] if item.get("metadata", {}).get("name") not in hidden_namespaces
+            item for item in data["items"] or [] if item.get("metadata", {}).get("name") not in hidden_namespaces
         ]
     if "rows" in data:
         data["rows"] = [
             row
-            for row in data["rows"]
+            for row in data["rows"] or []
             if isinstance(row.get("object"), dict)
             and row["object"].get("metadata", {}).get("name") not in hidden_namespaces
         ]
@@ -143,10 +143,10 @@ def filter_resource_list(
             return is_hidden_resource(item, hidden_namespaces, hidden_labels)
 
     if "items" in data:
-        data["items"] = [sanitize_visible_resource(item) for item in data["items"] if not is_hidden(item)]
+        data["items"] = [sanitize_visible_resource(item) for item in data["items"] or [] if not is_hidden(item)]
     if "rows" in data:
         data["rows"] = [
-            row for row in data["rows"] if isinstance(row.get("object"), dict) and not is_hidden(row["object"])
+            row for row in data["rows"] or [] if isinstance(row.get("object"), dict) and not is_hidden(row["object"])
         ]
         for row in data["rows"]:
             sanitize_visible_resource(row["object"])
