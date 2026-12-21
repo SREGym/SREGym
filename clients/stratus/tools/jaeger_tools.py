@@ -146,13 +146,12 @@ async def get_services(tool_call_id: Annotated[str, InjectedToolCallId]) -> Comm
         await exit_stack.aclose()
     except Exception as e:
         logger.debug(f"{type(e).__name__} ignored, as it's expected")
-    # services = result.content[0].text
     logger.debug(f"Result from get_services mcp tools: f{result}")
     return Command(
         update={
             "messages": [
                 ToolMessage(
-                    content=result,
+                    content=result.content[0].text,
                     tool_call_id=tool_call_id,
                 ),
             ]
@@ -193,14 +192,13 @@ async def get_operations(
         await exit_stack.aclose()
     except Exception as e:
         logger.debug(f"{type(e).__name__} ignored, as it's expected")
-    # operations = result.content[0].text
     # if langgraph_tool_config.use_summaries and len(operations) >= langgraph_tool_config.min_len_to_sum:
     #     logger.info("Using summaries for operations.")
     #     operations = _summarize_operations(operations)
     return Command(
         update={
             "messages": [
-                ToolMessage(content=result, tool_call_id=tool_call_id),
+                ToolMessage(content=result.content[0].text, tool_call_id=tool_call_id),
             ]
         }
     )
@@ -237,14 +235,13 @@ async def get_dependency_graph(
         await exit_stack.aclose()
     except Exception as e:
         logger.debug(f"{type(e).__name__} ignored, as it's expected")
-    # operations = result.content[0].text
     # if langgraph_tool_config.use_summaries and len(operations) >= langgraph_tool_config.min_len_to_sum:
     #     logger.info("Using summaries for operations.")
     #     operations = _summarize_operations(operations)
     return Command(
         update={
             "messages": [
-                ToolMessage(content=result, tool_call_id=tool_call_id),
+                ToolMessage(content=result.content[0].text, tool_call_id=tool_call_id),
             ]
         }
     )
