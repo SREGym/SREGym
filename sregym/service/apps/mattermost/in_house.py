@@ -5,11 +5,11 @@ yaml``; one baked into an image can be read only from inside the container,
 which is where a real service's code is. Each image's build context is generated
 from the runtime sources into ``docker/apps/mattermost/<name>`` and built with
 the repository's other images (``docker/images.hcl``, group
-``mattermost-fleets``). A released image is read from
-``docker/images.lock.json``; until one is recorded, pods use the tag a local
-``docker buildx bake`` gives it.
+``mattermost-fleets``). Pods use the released image recorded in
+``docker/images.lock.json``.
 
-Regenerate the contexts after changing a runtime program:
+After changing a runtime program, regenerate the contexts, publish the group
+again and record the new digests in the lock file:
 
     uv run python -m sregym.service.apps.mattermost.in_house
 """
@@ -23,9 +23,6 @@ from sregym.service.apps.helpers import image_reference
 
 BASE_IMAGE = "python:3.12.13-alpine3.23"
 CONTEXTS = BASE_PARENT_DIR / "docker" / "apps" / "mattermost"
-REPOSITORY = "ghcr.io/sregym/mattermost"
-#: ``IMAGE_TAG`` in ``docker/images.hcl`` when nothing overrides it.
-LOCAL_TAG = "local"
 
 
 @dataclass(frozen=True)
@@ -41,10 +38,7 @@ class InHouseImage:
 
     @property
     def reference(self):
-        try:
-            return image_reference(f"mattermost-{self.name}")
-        except ValueError:
-            return f"{REPOSITORY}:{LOCAL_TAG}-{self.name}"
+        return image_reference(f"mattermost-{self.name}")
 
     def dockerfile(self):
         if self.recipe:

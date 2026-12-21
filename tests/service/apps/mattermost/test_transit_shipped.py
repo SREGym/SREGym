@@ -107,7 +107,8 @@ def test_committed_build_contexts_match_the_runtime_sources():
         )
 
 
-def test_in_house_pods_pull_released_or_locally_baked_images(app):
+def test_in_house_pods_pull_the_released_images(app):
+    """A fresh cluster has no local build, so every in-house image must be a pinned release."""
     references = {image.reference for image in app.in_house_images()}
     used = set()
     for document in app.render():
@@ -117,7 +118,7 @@ def test_in_house_pods_pull_released_or_locally_baked_images(app):
             used.add(container["image"])
     assert references <= used
     for reference in references:
-        assert reference.startswith("ghcr.io/sregym/mattermost:"), reference
+        assert reference.startswith("ghcr.io/sregym/mattermost:") and "@sha256:" in reference, reference
 
 
 def test_no_pod_installs_anything_when_it_starts(app):
