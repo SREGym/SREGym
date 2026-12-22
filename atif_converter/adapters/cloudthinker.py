@@ -43,7 +43,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from ..atif import (
+from atif.v1 import (
     Agent,
     FinalMetrics,
     Observation,

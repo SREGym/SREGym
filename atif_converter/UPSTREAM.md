@@ -1,39 +1,17 @@
-# Vendored ATIF v1.7 models
+# Upstream provenance
 
-These Pydantic models are vendored verbatim from the Harbor project's
-Agent Trajectory Interchange Format (ATIF) reference implementation.
+## ATIF models
 
-| Field | Value |
-| :-- | :-- |
-| **Upstream repo** | https://github.com/harbor-framework/harbor |
-| **Source path** | `src/harbor/models/trajectories/` |
-| **Commit** | `fd1a8ea6d411b336c9f377aafae1818fe7b18c8d` (2026-06-26) |
-| **ATIF version** | v1.7 |
-| **RFC** | https://github.com/harbor-framework/harbor/blob/main/rfcs/0001-trajectory-format.md |
+The ATIF v1 Pydantic models come from the official `atif` package (`atif.v1`),
+published by the Harbor project. They used to be vendored here verbatim from
+Harbor commit `fd1a8ea6d411b336c9f377aafae1818fe7b18c8d` (ATIF v1.7).
+The SDK adds audio support in v1.8. Direct `atif.v1.Trajectory(...)`
+construction defaults to `ATIF-v1.8`.
 
-## What was changed
+If you need a v1.7 model, pass `schema_version="ATIF-v1.7"`.
 
-The only modification is the import rewrite:
-
-    harbor.models.trajectories  ->  atif_converter.atif
-
-All model logic, field definitions, validators, and `to_json_dict()` are kept
-**verbatim**. Do not hand-edit these files; to update, re-vendor from a newer
-upstream commit and re-apply the import rewrite, then bump the commit above.
-
-## Files
-
-- `__init__.py` — re-exports
-- `agent.py` — `Agent`
-- `content.py` — `ContentPart`, `ImageSource`
-- `final_metrics.py` — `FinalMetrics`
-- `metrics.py` — `Metrics`
-- `observation.py` — `Observation`
-- `observation_result.py` — `ObservationResult`
-- `step.py` — `Step`
-- `subagent_trajectory_ref.py` — `SubagentTrajectoryRef`
-- `tool_call.py` — `ToolCall`
-- `trajectory.py` — `Trajectory` (root model, `extra="forbid"`)
+The adapters still create ATIF v1.7 models. SREGym converts these models to
+ATIF v2 before it writes `trajectory.atif.jsonl`.
 
 ## Ported adapters (`atif_converter/adapters/`)
 
@@ -67,7 +45,7 @@ matching, with positional fallback for older runs) and `usage_metadata` /
 ### Deliberate deviations from Harbor
 
 - **`copilot.py` emits `ATIF-v1.7`**, not Harbor's hardcoded `ATIF-v1.6` — to
-  match the other adapters and the vendored models (the converter uses
+  match the other adapters and the `atif.v1` models (the converter uses
   `ObservationResult.extra`, a v1.7 field).
 - **`copilot.py` maps reasoning to first-class `reasoning_content`**: real
   Copilot output carries the turn's reasoning in `assistant.message.data.reasoningText`

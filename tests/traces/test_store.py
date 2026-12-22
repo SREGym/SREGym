@@ -1,9 +1,11 @@
 """Tests for the SQLite ATIF trajectory store."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import atif
 import pytest
+from pydantic import BaseModel, Field
 
 from atif_converter import Trajectory
 from sregym.traces import store
@@ -105,6 +107,44 @@ def test_upsert_and_get_roundtrip_fidelity(tmp_path):
     # Reconstructed model must equal the original, byte-for-byte at the model
     # level -- proves the normalized shape drops nothing.
     assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
+
+
+def test_upsert_does_not_serialize_the_validated_trajectory(tmp_path, monkeypatch):
+    db = tmp_path / "traces.db"
+    trajectory = Trajectory.model_validate(_sample_atif("t1"))
+
+    def reject_serialization(self):
+        pytest.fail("upsert must not serialize the entire trajectory before inserting it")
+
+    monkeypatch.setattr(Trajectory, "to_json_dict", reject_serialization)
+
+    assert store.upsert(trajectory, db) == "t1"
+    assert store.get("t1", db) == trajectory
+
+
+def test_upsert_normalizes_python_values_in_json_fields(tmp_path):
+    class Attachment(BaseModel):
+        path: Path = Field(serialization_alias="file")
+        note: str | None = None
+
+    db = tmp_path / "traces.db"
+    doc = _sample_atif("t1")
+    doc["extra"]["attachment"] = Path("log.txt")
+    doc["extra"]["structured_attachment"] = Attachment(path=Path("details.txt"))
+    results_path = Path(doc["extra"]["sregym"]["results_path"])
+    doc["extra"]["sregym"]["results_path"] = results_path
+    doc["steps"][1]["tool_calls"][0]["arguments"]["cwd"] = Path("/tmp/logs")
+    doc["steps"][1]["extra"]["recorded_at"] = datetime(2026, 1, 1, tzinfo=UTC)
+    trajectory = Trajectory.model_validate(doc)
+    expected = trajectory.to_json_dict()
+
+    assert store.upsert(trajectory, db) == "t1"
+
+    assert store.get("t1", db).to_json_dict() == expected
+    with store.connect(db) as conn:
+        index = conn.execute("SELECT results_path, batch FROM trajectories WHERE trajectory_id = ?", ("t1",)).fetchone()
+    assert tuple(index) == (str(results_path), results_path.parts[0])
+    assert trajectory.extra["attachment"] == Path("log.txt")
 
 
 def test_get_exposes_granular_fields(tmp_path):
