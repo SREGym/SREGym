@@ -59,7 +59,6 @@ from atif.v1 import (
     Trajectory,
 )
 
-from atif_converter import Trajectory as AdapterTrajectory
 from sregym.traces import atif_v2
 
 logger = logging.getLogger(__name__)
@@ -386,10 +385,8 @@ def _insert_step(conn: sqlite3.Connection, trajectory_id: str, step: Step) -> No
             )
 
 
-def upsert(trajectory: Trajectory | AdapterTrajectory, db_path: Path | str = DEFAULT_DB_PATH) -> str:
+def upsert(trajectory: Trajectory, db_path: Path | str = DEFAULT_DB_PATH) -> str:
     """Insert or replace one trajectory (and its subagents); return its id."""
-    if isinstance(trajectory, AdapterTrajectory):
-        trajectory = Trajectory.model_validate(trajectory.to_json_dict())
     with connect(db_path) as conn:
         # Delete-then-insert (child rows cascade) so a rerun is a clean replace.
         conn.execute("DELETE FROM trajectories WHERE trajectory_id = ?", (trajectory.trajectory_id,))

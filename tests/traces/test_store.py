@@ -107,6 +107,19 @@ def test_upsert_and_get_roundtrip_fidelity(tmp_path):
     assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
 
 
+def test_upsert_does_not_serialize_the_validated_trajectory(tmp_path, monkeypatch):
+    db = tmp_path / "traces.db"
+    trajectory = Trajectory.model_validate(_sample_atif("t1"))
+
+    def reject_serialization(self):
+        pytest.fail("upsert must not serialize the entire trajectory before inserting it")
+
+    monkeypatch.setattr(Trajectory, "to_json_dict", reject_serialization)
+
+    assert store.upsert(trajectory, db) == "t1"
+    assert store.get("t1", db) == trajectory
+
+
 def test_get_exposes_granular_fields(tmp_path):
     db = tmp_path / "traces.db"
     store.upsert(Trajectory.model_validate(_sample_atif("t1")), db)
