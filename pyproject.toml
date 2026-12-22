@@ -9,6 +9,7 @@ dependencies = [
     "anyio==4.9.0",
     "apscheduler>=3.11.0",
     "asgiref==3.8.1",
+    "atif[pydantic]==2.0.0",
     "attrs==25.3.0",
     "autogen-agentchat==0.2.40",
     "azure-ai-ml==1.27.1",
@@ -162,6 +163,8 @@ dependencies = [
 [tool.uv]
 required-version = ">=0.11.8"
 exclude-newer = "7 days"
+# atif 2.0.0 (2026-12-18) is needed for ATIF v2 output (#1272). It should be removed once it is older than 7 days.
+exclude-newer-package = { atif = "2026-12-19T00:00:00Z" }
 
 [tool.black]
 line-length = 120
