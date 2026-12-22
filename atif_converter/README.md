@@ -77,6 +77,7 @@ After converting a run, SREGym also writes an ATIF v2 copy next to it:
 trajectory with the official [`atif`](https://pypi.org/project/atif/) package
 (`sregym/traces/atif_v2.py`). Its status is `completed`, since runs are only
 converted after they end. `trajectory.json` (v1.7) is unchanged and is still
-what the trace store and viewer read. Like Harbor, SREGym writes both formats
-during the move to v2. If the v2 copy fails, the run keeps its
-`trajectory.json` and a warning is logged.
+what the trace store reads. The viewer (`sregym/viewer`) opens the v2 copy when
+a run has one and falls back to `trajectory.json` for older runs. Like Harbor,
+SREGym writes both formats during the move to v2. If the v2 copy fails, the run
+keeps its `trajectory.json` and a warning is logged.

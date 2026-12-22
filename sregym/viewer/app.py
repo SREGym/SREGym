@@ -76,7 +76,8 @@ def create_app(source: Path) -> FastAPI:
     @app.get("/download")
     def download(run: str):
         record = load_record(run)
-        return FileResponse(record.path, media_type="application/json", filename=record.path.name)
+        media_type = "application/x-ndjson" if record.path.name.endswith(".jsonl") else "application/json"
+        return FileResponse(record.path, media_type=media_type, filename=record.path.name)
 
     @app.get("/jump")
     def jump(request: Request, focus: int = 1):
