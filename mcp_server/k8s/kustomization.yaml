@@ -18,5 +18,5 @@ commonLabels:
 images:
   - name: sregym
     newName: ghcr.io/sregym/sregym-mcp
-    newTag: sha-302fadbcd14705b061142dc1403c74608253c1b0
-    digest: sha256:62bf3df75b595fb999cfaac1e70192371d52b05edbe18e93bcfc9b10f8b9b5f0
+    newTag: sha-0a339199a5fd28d635a75fa8283e450b863bd61c
+    digest: sha256:35f798771a89d0391d8d29dfcfb17c5abf22c9bca7170704674864c09dcc11ba
