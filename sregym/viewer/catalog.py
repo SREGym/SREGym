@@ -9,14 +9,12 @@ from threading import RLock
 from typing import Any
 
 import atif
-from atif.v2.documents import AtifTrajectoriesDocument
 from pydantic import ValidationError
 
 from atif_converter.atif.trajectory import Trajectory
+from sregym.traces.atif_v2 import V2_FILENAME, load_v1
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
-V1_NAME = "trajectory.json"
-V2_NAME = "trajectory.atif.jsonl"
 
 
 @dataclass
@@ -56,25 +54,6 @@ def campaign_path(key: str, problem: str, agent: str) -> str:
     if prefix and prefix[-1] == agent:
         prefix.pop()
     return "/".join(prefix) or "."
-
-
-def read_v2(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Return an ATIF v2 file's records and the same trajectory as v1, which the rest of the viewer reads."""
-    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    doc = atif.load(path)
-    if not isinstance(doc, AtifTrajectoriesDocument):
-        raise ValueError("Only ATIF v2 trajectory documents are supported.")
-    trajectories = atif.downgrade_to_v1(doc)
-    if len(trajectories) != 1:
-        raise ValueError(f"The file holds {len(trajectories)} top-level trajectories, the viewer shows one.")
-    return records, trajectories[0].model_dump(mode="json", exclude_none=True)
-
-
-def preferred_traces(paths: list[Path]) -> list[Path]:
-    """One trace per run directory: the v2 file when both formats were written, else whichever exists."""
-    by_dir = {path.parent: path for path in paths if path.name == V1_NAME}
-    by_dir.update({path.parent: path for path in paths if path.name == V2_NAME})
-    return sorted(by_dir.values())
 
 
 def grade(value: str | None) -> str:
@@ -154,14 +133,9 @@ class Catalog:
             try:
                 if signature[1] > MAX_FILE_BYTES:
                     raise ValueError("This file exceeds the 64 MiB viewer limit. Download it for external inspection.")
-                if path.name.endswith(".atif.jsonl"):
-                    record.data, data = read_v2(path)
-                else:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    if not isinstance(data, dict):
-                        raise ValueError("An ATIF trajectory must be a JSON object.")
-                    record.data = data
-                record.trajectory = Trajectory.model_validate(data)
+                text = path.read_text(encoding="utf-8")
+                record.data = [json.loads(line) for line in text.splitlines() if line.strip()]
+                record.trajectory = Trajectory.model_validate(load_v1(path))
             except (OSError, UnicodeError, ValueError, RecursionError, atif.AtifError) as exc:
                 if isinstance(exc, ValidationError):
                     errors = exc.errors(include_input=False, include_url=False)
@@ -180,10 +154,7 @@ class Catalog:
 
     def runs(self) -> list[Run]:
         with self._lock:
-            if self.single_file:
-                paths = [self.single_file]
-            else:
-                paths = preferred_traces([*self.root.rglob(V1_NAME), *self.root.rglob(V2_NAME)])
+            paths = [self.single_file] if self.single_file else sorted(self.root.rglob(V2_FILENAME))
             keys = []
             for path in paths:
                 resolved = path.resolve()
@@ -207,7 +178,7 @@ class Catalog:
                         result.append(cached[1])
                         continue
                     record = self.load(key)
-                    run = Run(key, path.parent.name if path.name in (V1_NAME, V2_NAME) else path.name)
+                    run = Run(key, path.parent.name if path.name == V2_FILENAME else path.name)
                     if record.trajectory:
                         trajectory = record.trajectory
                         metadata = sregym_metadata(trajectory)

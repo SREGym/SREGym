@@ -58,4 +58,4 @@ The agent writes these files in the run's log folder:
 | `steps/step_NN/`            | The messages sent at each step, the reply, and its reasoning                        |
 
 
-SREGym also writes `trajectory.json` (ATIF), as it does for every agent. Its first two steps are the system prompt and the first message.
+SREGym also writes `trajectory.atif.jsonl` (ATIF v2), as it does for every agent. Its first two steps are the system prompt and the first message.

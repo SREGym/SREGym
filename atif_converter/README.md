@@ -70,14 +70,12 @@ SREGym keeps its run-directory discovery, metadata enrichment, post-processing,
 and SQLite storage outside this folder. The vendored ATIF model provenance and
 adapter deviations are recorded in `atif/UPSTREAM.md`.
 
-## ATIF v2 copy
+## ATIF v2 output
 
-After converting a run, SREGym also writes an ATIF v2 copy next to it:
-`<run_dir>/trajectory.atif.jsonl`, one JSON record per line, made from the v1
-trajectory with the official [`atif`](https://pypi.org/project/atif/) package
-(`sregym/traces/atif_v2.py`). Its status is `completed`, since runs are only
-converted after they end. `trajectory.json` (v1.7) is unchanged and is still
-what the trace store reads. The viewer (`sregym/viewer`) opens the v2 copy when
-a run has one and falls back to `trajectory.json` for older runs. Like Harbor,
-SREGym writes both formats during the move to v2. If the v2 copy fails, the run
-keeps its `trajectory.json` and a warning is logged.
+SREGym saves each run as ATIF v2: `<run_dir>/trajectory.atif.jsonl`, one JSON
+record per line, written with the official [`atif`](https://pypi.org/project/atif/)
+package (`sregym/traces/atif_v2.py`). The adapters in this folder still build a
+v1.7 `Trajectory`, which is upgraded to v2 before it is written. Its status is
+`completed`, since runs are only converted after they end. The trace store and
+the viewer read `trajectory.atif.jsonl`. Older runs that only have a v1
+`trajectory.json` are not picked up.

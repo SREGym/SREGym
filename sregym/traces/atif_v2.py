@@ -1,23 +1,23 @@
 """
-Write an ATIF v2 copy of a run's trajectory next to ``trajectory.json``.
+Read and write SREGym trajectories as ATIF v2 (``trajectory.atif.jsonl``).
 
-v2 stores one JSON record per line (``trajectory.atif.jsonl``). Harbor writes v1
-and v2 side by side until 2027-03-31, and so do we. ``trajectory.json`` (v1)
-stays what the trace store and the viewer read.
+v2 stores one JSON record per line. The agent adapters in ``atif_converter``
+still build an ATIF v1 trajectory, which ``to_v2`` upgrades with the official
+``atif`` SDK. ``load_v1`` goes the other way for code that still works on the v1
+models (the trace store and the viewer), until the adapters produce v2 directly.
 """
 
-import logging
 from pathlib import Path
+from typing import Any
 
 import atif
 import atif.v1
-
-logger = logging.getLogger(__name__)
+from atif.v2.documents import AtifTrajectoriesDocument
 
 V2_FILENAME = "trajectory.atif.jsonl"
 
 
-def to_v2(payload: dict):
+def to_v2(payload: dict[str, Any]) -> AtifTrajectoriesDocument:
     """
     Upgrade a v1 trajectory dict to an ATIF v2 document.
 
@@ -31,18 +31,17 @@ def to_v2(payload: dict):
     return doc
 
 
-def write_v2(payload: dict, run_dir: Path) -> Path | None:
+def load_v1(path: Path) -> dict[str, Any]:
     """
-    Write ``trajectory.atif.jsonl`` and return its path, or None on any failure.
+    Read a ``trajectory.atif.jsonl`` and return its trajectory as a v1 dict.
 
-    Never raises: the v2 file is an extra copy, so a problem here must not cost
-    the run its ``trajectory.json``.
+    Raises ``ValueError`` or ``atif.AtifError`` when the file is not a v2
+    trajectory document holding exactly one top-level trajectory.
     """
-    out_path = run_dir / V2_FILENAME
-    try:
-        atif.dump(to_v2(payload), out_path)
-    except Exception as exc:
-        logger.warning("Could not write %s: %s", out_path, exc)
-        return None
-    logger.debug("Wrote %s", out_path)
-    return out_path
+    doc = atif.load(path)
+    if not isinstance(doc, AtifTrajectoriesDocument):
+        raise ValueError("Only ATIF v2 trajectory documents are supported.")
+    trajectories = atif.downgrade_to_v1(doc)
+    if len(trajectories) != 1:
+        raise ValueError(f"The file holds {len(trajectories)} top-level trajectories, expected one.")
+    return trajectories[0].model_dump(mode="json", exclude_none=True)

@@ -111,7 +111,7 @@ exactly as by `clients/claudecode`.
 
 ## Artifacts
 
-The stock client's artifacts (`claude-code.txt` stream, `sessions/`, results JSON, ATIF
-`trajectory.json`; `sregym/traces` reads this client's output as `claudecode`), plus
+The stock client's artifacts (`claude-code.txt` stream, `sessions/`, results JSON, ATIF v2
+`trajectory.atif.jsonl`; `sregym/traces` reads this client's output as `claudecode`), plus
 `radar-mcp-config.json`, the MCP configuration passed to the CLI. Radar's tool calls and responses are
 in the transcript like any other tool call.

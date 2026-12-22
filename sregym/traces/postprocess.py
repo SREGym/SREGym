@@ -1,8 +1,9 @@
-"""Host-side postprocess: convert raw run logs to ATIF ``trajectory.json``.
+"""
+Host-side postprocess: convert raw run logs to ATIF v2 ``trajectory.atif.jsonl``.
 
 Walks a ``results/`` tree (or a single ``run_<n>`` directory), converts each run
-to a validated ATIF trajectory, and writes ``<run_dir>/trajectory.json`` plus an
-ATIF v2 copy, ``trajectory.atif.jsonl`` (see ``atif_v2.py``).
+to a validated ATIF trajectory, and writes ``<run_dir>/trajectory.atif.jsonl``
+(see ``atif_v2.py``).
 Idempotent: re-running overwrites with byte-identical output.
 
 Must run host-side, AFTER ``RunArtifacts.finalize_and_publish`` (which restores
@@ -18,18 +19,19 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import re
 import sys
 from pathlib import Path
+
+import atif
 
 from sregym.traces import atif_v2, convert
 
 logger = logging.getLogger(__name__)
 
 _RUN_DIR_RE = re.compile(r"run_\d+")
-OUTPUT_FILENAME = "trajectory.json"
+OUTPUT_FILENAME = atif_v2.V2_FILENAME
 
 
 def _is_run_dir(path: Path) -> bool:
@@ -47,7 +49,8 @@ def _iter_run_dirs(root: Path):
 
 
 def write_trajectory(run_dir: Path) -> Path | None:
-    """Convert one run dir and write ``trajectory.json``; return the path or None.
+    """
+    Convert one run dir and write ``trajectory.atif.jsonl``; return the path or None.
 
     Safe to call from the run pipeline: never raises on conversion/IO failure,
     and returns ``None`` for unknown tools or runs without a convertible session.
@@ -66,22 +69,20 @@ def write_trajectory(run_dir: Path) -> Path | None:
         return None
 
     out_path = run_dir / OUTPUT_FILENAME
-    payload = trajectory.to_json_dict()
-    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     try:
-        out_path.write_text(text, encoding="utf-8")
-    except OSError as exc:
+        atif.dump(atif_v2.to_v2(trajectory.to_json_dict()), out_path)
+    except Exception as exc:  # defensive: an SDK or disk error must not break the run
         logger.warning("Could not write %s: %s", out_path, exc)
         return None
     logger.debug("Wrote %s", out_path)
-    atif_v2.write_v2(payload, run_dir)
     return out_path
 
 
 def postprocess(root: Path | str) -> list[Path]:
-    """Convert every run under ``root`` (tree or single run dir).
+    """
+    Convert every run under ``root`` (tree or single run dir).
 
-    Returns the list of written ``trajectory.json`` paths.
+    Returns the list of written ``trajectory.atif.jsonl`` paths.
     """
     root = Path(root)
     written: list[Path] = []
@@ -95,7 +96,7 @@ def postprocess(root: Path | str) -> list[Path]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m sregym.traces.postprocess",
-        description="Convert raw agent run logs into ATIF trajectory.json files.",
+        description="Convert raw agent run logs into ATIF v2 trajectory.atif.jsonl files.",
     )
     parser.add_argument(
         "path",
