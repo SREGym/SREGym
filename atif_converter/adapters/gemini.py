@@ -1,4 +1,5 @@
-"""Gemini CLI -> ATIF v1.7 adapter.
+"""
+Gemini CLI -> ATIF v2 adapter.
 
 A clean port of Harbor's ``GeminiCli._convert_gemini_to_atif`` and
 ``_load_gemini_session`` (see ``atif_converter/UPSTREAM.md``) into
@@ -32,6 +33,11 @@ Deliberate simplifications vs. Harbor (matching our other adapters):
   ``[image]`` text placeholder to keep the adapter pure/side-effect-free.
 - No cost computation (Harbor backs cost out of LiteLLM pricing). ``total_cost_usd``
   is left ``None`` (session has no cost field), same as codex.
+
+Tokens: ``output_tokens`` counts output plus thoughts (as Harbor's completion
+count did) and ``reasoning_tokens`` reports the thoughts part; ``input_tokens``
+includes tool-use prompt tokens, whose own count is kept in the
+``org.sregym.gemini`` step extension.
 """
 
 from __future__ import annotations
@@ -41,21 +47,25 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from atif.v1 import (
-    Agent,
-    Metrics,
-    Observation,
-    ObservationResult,
+from atif.v2 import (
+    Action,
+    AgentMetadata,
+    AtifTrajectoriesDocument,
+    ContentPart,
+    ModelMetadata,
+    ReasoningContent,
     Step,
-    ToolCall,
-    Trajectory,
+    StepMetrics,
 )
 
-from ._common import _aggregate_final_metrics, _stringify, _sum_tokens
+from ._common import _stringify, _sum_tokens
+from ._v2 import build_document, timestamp, unique_id
 
 logger = logging.getLogger(__name__)
 
 AGENT_NAME = "gemini"
+# Token counts v2 has no field for (tool-use prompt tokens).
+GEMINI_EXTENSION = "org.sregym.gemini"
 
 
 # --------------------------------------------------------------------------- #
@@ -218,125 +228,115 @@ def _observation_content(result: list[Any] | None) -> str | None:
 # --------------------------------------------------------------------------- #
 # Conversion — ported from Harbor's _convert_gemini_to_atif
 # --------------------------------------------------------------------------- #
-def _convert(gemini_trajectory: dict[str, Any]) -> Trajectory | None:
+def _metrics(tokens: Any) -> tuple[StepMetrics | None, dict[str, Any] | None]:
+    """Step metrics from a message's ``tokens``, plus counts v2 has no field for"""
+    if not isinstance(tokens, dict) or not tokens:
+        return None, None
+    thoughts_tokens = tokens.get("thoughts")
+    tool_tokens = tokens.get("tool")
+    values = {
+        # toolUsePromptTokenCount describes tool results used as input.
+        "input_tokens": _sum_tokens(tokens.get("input"), tool_tokens),
+        "output_tokens": _sum_tokens(tokens.get("output"), thoughts_tokens),
+        "cache_read_tokens": _sum_tokens(tokens.get("cached")),
+        "reasoning_tokens": _sum_tokens(thoughts_tokens),
+    }
+    metrics = StepMetrics(**values) if any(v is not None for v in values.values()) else None
+    tool = _sum_tokens(tool_tokens)
+    return metrics, ({GEMINI_EXTENSION: {"tool_tokens": tool}} if tool is not None else None)
+
+
+def _convert(gemini_trajectory: dict[str, Any], trajectory_id: str | None) -> AtifTrajectoriesDocument | None:
     session_id = gemini_trajectory.get("sessionId", "unknown")
     messages = gemini_trajectory.get("messages", [])
     if not messages:
         return None
 
     steps: list[Step] = []
-    step_id = 1
+    used_ids: set[str] = set()
 
     for message in messages:
+        if not isinstance(message, dict):
+            continue
         msg_type = message.get("type")
-        timestamp = message.get("timestamp")
+        created = timestamp(message.get("timestamp"))
+        step_id = len(steps) + 1
 
         if msg_type == "user":
+            text = _extract_text(message.get("content", ""))
             steps.append(
                 Step(
                     step_id=step_id,
-                    timestamp=timestamp,
+                    start_time=created,
                     source="user",
-                    message=_extract_text(message.get("content", "")),
+                    content=[ContentPart(type="text", text=text)] if text else [],
                 )
             )
-            step_id += 1
 
         elif msg_type == "gemini":
-            content = _extract_text(message.get("content", ""))
-            reasoning_content = _reasoning_from_thoughts(message.get("thoughts"))
-            tool_calls_data = message.get("toolCalls", [])
-            tokens = message.get("tokens", {})
-            model_name = message.get("model")
-
-            tool_calls: list[ToolCall] | None = None
-            observation: Observation | None = None
-            if tool_calls_data:
-                tool_calls = []
-                observation_results: list[ObservationResult] = []
-                for tc in tool_calls_data:
-                    tool_call_id = tc.get("id", "")
-                    tool_calls.append(
-                        ToolCall(
-                            tool_call_id=tool_call_id,
-                            function_name=tc.get("name", ""),
-                            arguments=tc.get("args", {}) or {},
-                        )
+            actions: list[Action] = []
+            for position, tc in enumerate(message.get("toolCalls") or []):
+                raw_id = tc.get("id") if isinstance(tc.get("id"), str) else ""
+                output = _observation_content(tc.get("result"))
+                args = tc.get("args")
+                actions.append(
+                    Action(
+                        action_id=unique_id(raw_id or f"{AGENT_NAME}_call_{step_id}_{position}", used_ids),
+                        name=tc.get("name", "") or "",
+                        arguments=args if isinstance(args, dict) else ({} if not args else {"value": args}),
+                        output=[ContentPart(type="text", text=output)] if output else [],
                     )
-                    observation_results.append(
-                        ObservationResult(
-                            source_call_id=tool_call_id or None,
-                            content=_observation_content(tc.get("result")),
-                        )
-                    )
-                if observation_results:
-                    observation = Observation(results=observation_results)
-
-            metrics: Metrics | None = None
-            if tokens:
-                input_tokens = tokens.get("input")
-                output_tokens = tokens.get("output")
-                cached_tokens = tokens.get("cached")
-                thoughts_tokens = tokens.get("thoughts")
-                tool_tokens = tokens.get("tool")
-                # toolUsePromptTokenCount describes tool results used as input.
-                completion_tokens = _sum_tokens(output_tokens, thoughts_tokens)
-                metrics = Metrics(
-                    prompt_tokens=_sum_tokens(input_tokens, tool_tokens),
-                    completion_tokens=completion_tokens,
-                    cached_tokens=cached_tokens,
-                    extra={"thoughts_tokens": thoughts_tokens, "tool_tokens": tool_tokens},
                 )
 
+            content: list[ContentPart] = []
+            reasoning = _reasoning_from_thoughts(message.get("thoughts"))
+            if reasoning:
+                content.append(ContentPart(type="reasoning", reasoning=ReasoningContent(text=reasoning)))
+            text = _extract_text(message.get("content", ""))
+            if text:
+                content.append(ContentPart(type="text", text=text))
+            content += [ContentPart(type="action", action_id=a.action_id) for a in actions]
+
+            metrics, extensions = _metrics(message.get("tokens"))
+            model_name = message.get("model")
             steps.append(
                 Step(
                     step_id=step_id,
-                    timestamp=timestamp,
+                    start_time=created,
                     source="agent",
-                    model_name=model_name,
-                    message=content,
-                    reasoning_content=reasoning_content,
-                    tool_calls=tool_calls,
-                    observation=observation,
+                    model=ModelMetadata(name=model_name) if isinstance(model_name, str) and model_name else None,
+                    content=content,
+                    actions=actions,
                     metrics=metrics,
-                    llm_call_count=1,
+                    extensions=extensions,
                 )
             )
-            step_id += 1
 
     if not steps:
         return None
 
-    default_model: str | None = None
-    for step in steps:
-        if step.source == "agent" and step.model_name:
-            default_model = step.model_name
-            break
-
-    return Trajectory(
-        schema_version="ATIF-v1.7",
-        session_id=session_id,
-        agent=Agent(name=AGENT_NAME, version="unknown", model_name=default_model),
-        steps=steps,
-        final_metrics=_aggregate_final_metrics(
-            steps,
-            extra={
-                "reasoning_tokens": _sum_tokens(
-                    *(s.metrics.extra.get("thoughts_tokens") for s in steps if s.metrics and s.metrics.extra)
-                )
-            },
+    default_model = next((s.model for s in steps if s.source == "agent" and s.model), None)
+    session = session_id if isinstance(session_id, str) and session_id else "unknown"
+    return build_document(
+        steps,
+        agent=AgentMetadata(
+            name=AGENT_NAME,
+            version="unknown",
+            model=default_model.model_copy() if default_model else None,
         ),
+        trajectory_id=trajectory_id or session,
+        session_id=session,
     )
 
 
 # --------------------------------------------------------------------------- #
 # Public entrypoint
 # --------------------------------------------------------------------------- #
-def convert_file(session_file: Path | str) -> Trajectory | None:
-    """Convert one Gemini CLI session JSON or JSONL file to ATIF."""
+def convert_file(session_file: Path | str, *, trajectory_id: str | None = None) -> AtifTrajectoriesDocument | None:
+    """Convert one Gemini CLI session JSON or JSONL file to an ATIF v2 document."""
     session_file = Path(session_file)
     gemini_trajectory = _load_gemini_session(session_file)
     if gemini_trajectory is None:
         logger.debug("Could not parse Gemini session at %s", session_file)
         return None
-    return _convert(gemini_trajectory)
+    return _convert(gemini_trajectory, trajectory_id)

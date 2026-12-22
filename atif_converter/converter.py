@@ -37,10 +37,10 @@ _V2_CONVERTERS = {
     "stratus": stratus.convert_file,
     "cloudthinker": cloudthinker.convert_file,
     "copilot": copilot.convert_file,
+    "gemini": gemini.convert_file,
 }
 # These adapters still build ATIF v1, which convert() upgrades to v2.
 _V1_CONVERTERS = {
-    "gemini": gemini.convert_file,
     "mini-sre": mini_sre.convert_file,
     "opencode": opencode.convert_file,
 }
