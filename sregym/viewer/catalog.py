@@ -8,9 +8,11 @@ from pathlib import Path
 from threading import RLock
 from typing import Any
 
+import atif
+from atif.v1 import Trajectory
 from pydantic import ValidationError
 
-from atif_converter.atif.trajectory import Trajectory
+from sregym.traces.atif_v2 import V2_FILENAME, load_v1
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
 
@@ -18,7 +20,7 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 @dataclass
 class Record:
     path: Path
-    data: dict[str, Any] | None = None
+    data: dict[str, Any] | list[dict[str, Any]] | None = None
     trajectory: Trajectory | None = None
     error: str | None = None
 
@@ -131,12 +133,11 @@ class Catalog:
             try:
                 if signature[1] > MAX_FILE_BYTES:
                     raise ValueError("This file exceeds the 64 MiB viewer limit. Download it for external inspection.")
-                data = json.loads(path.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    raise ValueError("An ATIF trajectory must be a JSON object.")
-                record.data = data
-                record.trajectory = Trajectory.model_validate(data)
-            except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+                text = path.read_text(encoding="utf-8-sig")
+                # Unicode line separators inside JSON strings are not record delimiters.
+                record.data = [json.loads(line) for line in text.split("\n") if line.strip()]
+                record.trajectory = load_v1(path)
+            except (OSError, UnicodeError, ValueError, RecursionError, atif.AtifError) as exc:
                 if isinstance(exc, ValidationError):
                     errors = exc.errors(include_input=False, include_url=False)
                     record.error = "ATIF validation failed: " + json.dumps(errors[:5], ensure_ascii=False, default=str)
@@ -154,7 +155,7 @@ class Catalog:
 
     def runs(self) -> list[Run]:
         with self._lock:
-            paths = [self.single_file] if self.single_file else sorted(self.root.rglob("trajectory.json"))
+            paths = [self.single_file] if self.single_file else sorted(self.root.rglob(V2_FILENAME))
             keys = []
             for path in paths:
                 resolved = path.resolve()
@@ -178,7 +179,7 @@ class Catalog:
                         result.append(cached[1])
                         continue
                     record = self.load(key)
-                    run = Run(key, path.parent.name if path.name == "trajectory.json" else path.name)
+                    run = Run(key, path.parent.name if path.name == V2_FILENAME else path.name)
                     if record.trajectory:
                         trajectory = record.trajectory
                         metadata = sregym_metadata(trajectory)

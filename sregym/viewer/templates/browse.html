@@ -152,7 +152,7 @@
       </tr>
       {% else %}
       <tr><td colspan="{{ 5 if query.get('campaign') else 6 }}" class="table-empty">
-        {% if not total %}<strong>No trajectories found.</strong><p>This directory has no <code>trajectory.json</code> files. Select a results directory, or refresh after an attempt saves its trajectory.</p>
+        {% if not total %}<strong>No trajectories found.</strong><p>This directory has no <code>trajectory.atif.jsonl</code> files. Select a results directory, or refresh after an attempt saves its trajectory.</p>
         {% else %}<strong>No attempts match these filters.</strong><p><a href="{{ browse_url(q=none, agent=none, model=none, diagnosis=none, mitigation=none, status=none, fault=none, sort=none, run_page=none) }}">Clear current filters</a>{% if query.get('campaign') %} to see this campaign again. <a href="/">All campaigns</a>{% else %} to see all recorded campaigns.{% endif %}</p>{% endif %}
       </td></tr>
       {% endfor %}
