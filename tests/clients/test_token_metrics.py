@@ -96,9 +96,11 @@ def test_opencode_split_tokens(tokens, tmp_path):
     assert usage["output_tokens"] == tokens["output"] + tokens["reasoning"]
     assert usage["reasoning_output_tokens"] == tokens["reasoning"]
     assert usage["cache_creation_input_tokens"] == tokens["cache"]["write"]
-    assert metrics.prompt_tokens == usage["input_tokens"]
-    assert metrics.completion_tokens == usage["output_tokens"]
-    assert metrics.cached_tokens == usage["cached_input_tokens"]
+    assert metrics.input_tokens == usage["input_tokens"]
+    assert metrics.output_tokens == usage["output_tokens"]
+    assert metrics.cache_read_tokens == usage["cached_input_tokens"]
+    assert metrics.reasoning_tokens == usage["reasoning_output_tokens"]
+    assert metrics.cache_write_tokens == usage["cache_creation_input_tokens"]
 
 
 def test_claude_streaming_usage_counted_once(tmp_path):
