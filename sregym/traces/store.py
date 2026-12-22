@@ -58,6 +58,7 @@ from atif.v1 import (
     ToolCall,
     Trajectory,
 )
+from pydantic import TypeAdapter
 
 from sregym.traces import atif_v2
 
@@ -210,12 +211,19 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
 # pull it back with json() -> text -> json.loads. Callers doing SQL drill-down
 # use json_extract(col, '$.path') / col ->> '$.path' directly on the blob.
 
+_JSON_VALUE = TypeAdapter(Any)
+
+
+def _json_compatible(value: Any) -> Any:
+    """Apply the SDK model's JSON mode to an individual stored value."""
+    return _JSON_VALUE.dump_python(value, mode="json", exclude_none=True)
+
 
 def _dump(value: Any) -> str | None:
     """JSON-encode a value for a ``jsonb(?)`` bind, or None to store SQL NULL."""
     if value is None:
         return None
-    return json.dumps(value, ensure_ascii=False)
+    return json.dumps(_json_compatible(value), ensure_ascii=False)
 
 
 def _batch_from_results_path(results_path: str | None) -> str | None:
@@ -257,7 +265,8 @@ def _insert_trajectory(
     if not trajectory.trajectory_id:
         raise ValueError("Trajectory.trajectory_id is required for storage")
 
-    sregym = (trajectory.extra or {}).get("sregym", {})
+    # The index also reads values from this JSON metadata into scalar columns.
+    sregym = _json_compatible((trajectory.extra or {}).get("sregym"))
     if not isinstance(sregym, dict):
         sregym = {}
     agent = trajectory.agent

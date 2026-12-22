@@ -4,9 +4,14 @@
 
 The ATIF v1 Pydantic models come from the official `atif` package (`atif.v1`),
 published by the Harbor project. They used to be vendored here verbatim from
-Harbor commit `fd1a8ea6d411b336c9f377aafae1818fe7b18c8d` (ATIF v1.7). The
-package's models have the same fields, so the adapters import them directly.
-Output is upgraded to ATIF v2 before it is written (see `README.md`).
+Harbor commit `fd1a8ea6d411b336c9f377aafae1818fe7b18c8d` (ATIF v1.7).
+The SDK adds audio support in v1.8. Direct `atif.v1.Trajectory(...)`
+construction defaults to `ATIF-v1.8`.
+
+If you need a v1.7 model, pass `schema_version="ATIF-v1.7"`.
+
+The adapters still create ATIF v1.7 models. SREGym converts these models to
+ATIF v2 before it writes `trajectory.atif.jsonl`.
 
 ## Ported adapters (`atif_converter/adapters/`)
 
