@@ -374,7 +374,7 @@ def convert_run(run_dir: Path | str, *, outcome: RunOutcome | None = None) -> At
 
     # Same for CloudThinker: `stages`, `selection` and the diagnosis boundary
     # belong to this run's SREGym metadata, not to a second namespace.
-    cloudthinker_meta = adapter_extra.pop("cloudthinker", None)
+    cloudthinker_meta = extensions.pop(cloudthinker.CLOUDTHINKER_EXTENSION, None)
     if isinstance(cloudthinker_meta, dict):
         sregym_meta = {**cloudthinker_meta, **sregym_meta}
 
