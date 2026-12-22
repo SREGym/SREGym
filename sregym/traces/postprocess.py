@@ -1,7 +1,8 @@
 """Host-side postprocess: convert raw run logs to ATIF ``trajectory.json``.
 
 Walks a ``results/`` tree (or a single ``run_<n>`` directory), converts each run
-to a validated ATIF trajectory, and writes ``<run_dir>/trajectory.json``.
+to a validated ATIF trajectory, and writes ``<run_dir>/trajectory.json`` plus an
+ATIF v2 copy, ``trajectory.atif.jsonl`` (see ``atif_v2.py``).
 Idempotent: re-running overwrites with byte-identical output.
 
 Must run host-side, AFTER ``RunArtifacts.finalize_and_publish`` (which restores
@@ -23,7 +24,7 @@ import re
 import sys
 from pathlib import Path
 
-from sregym.traces import convert
+from sregym.traces import atif_v2, convert
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,7 @@ def write_trajectory(run_dir: Path) -> Path | None:
         logger.warning("Could not write %s: %s", out_path, exc)
         return None
     logger.debug("Wrote %s", out_path)
+    atif_v2.write_v2(payload, run_dir)
     return out_path
 
 
