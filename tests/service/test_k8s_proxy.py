@@ -6,6 +6,7 @@ import ssl
 import threading
 import time
 from datetime import timedelta
+from http.server import ThreadingHTTPServer
 
 import pytest
 import yaml
@@ -1309,5 +1310,5 @@ def test_ipam_blocks_do_not_name_pods_in_hidden_namespaces():
 
 
 def test_listen_backlog_holds_a_discovery_burst(proxy):
-    # client-go discovers every API group at once, one connection per request.
-    assert proxy.server.request_queue_size >= 128
+    # Allow a client-go discovery burst without lowering larger Python defaults.
+    assert proxy.server.request_queue_size == max(128, ThreadingHTTPServer.request_queue_size)
