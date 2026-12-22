@@ -9,9 +9,9 @@ from threading import RLock
 from typing import Any
 
 import atif
+from atif.v1 import Trajectory
 from pydantic import ValidationError
 
-from atif_converter.atif.trajectory import Trajectory
 from sregym.traces.atif_v2 import V2_FILENAME, load_v1
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
@@ -134,8 +134,9 @@ class Catalog:
                 if signature[1] > MAX_FILE_BYTES:
                     raise ValueError("This file exceeds the 64 MiB viewer limit. Download it for external inspection.")
                 text = path.read_text(encoding="utf-8")
-                record.data = [json.loads(line) for line in text.splitlines() if line.strip()]
-                record.trajectory = Trajectory.model_validate(load_v1(path))
+                # Unicode line separators inside JSON strings are not record delimiters.
+                record.data = [json.loads(line) for line in text.split("\n") if line.strip()]
+                record.trajectory = load_v1(path)
             except (OSError, UnicodeError, ValueError, RecursionError, atif.AtifError) as exc:
                 if isinstance(exc, ValidationError):
                     errors = exc.errors(include_input=False, include_url=False)

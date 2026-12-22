@@ -19,6 +19,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import csv
 import logging
 import re
 import sys
@@ -32,6 +33,12 @@ logger = logging.getLogger(__name__)
 
 _RUN_DIR_RE = re.compile(r"run_\d+")
 OUTPUT_FILENAME = atif_v2.V2_FILENAME
+_AGENT_FAILURE_REASONS = {
+    "agent_timeout",
+    "agent_exited_before_all_stages_completed",
+    "evaluation_timeout_after_agent_timeout",
+    "evaluation_failed_after_agent_timeout",
+}
 
 
 def _is_run_dir(path: Path) -> bool:
@@ -46,6 +53,35 @@ def _iter_run_dirs(root: Path):
     for path in sorted(root.rglob("run_*")):
         if _is_run_dir(path):
             yield path
+
+
+def _published_outcome(run_dir: Path) -> atif_v2.RunOutcome | None:
+    """Read the runner's per-attempt result, without inferring an outcome from grades."""
+    try:
+        info = convert.parse_run_path(run_dir)
+        path = run_dir / f"{info.problem_id}_results.csv"
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open(newline="", encoding="utf-8-sig") as stream:
+            results = csv.DictReader(stream, strict=True)
+            row = next(results, None)
+            if row is None or next(results, None) is not None:
+                return None
+    except (OSError, ValueError, csv.Error):
+        return None
+
+    if row.get("problem_id") != info.problem_id or row.get("attempt") != str(info.run):
+        return None
+
+    if (row.get("timed_out") or "").lower() in {"true", "1"} or row.get("incomplete_reason") in _AGENT_FAILURE_REASONS:
+        return "failed"
+    if row.get("run_status") == "incomplete":
+        try:
+            if int(row.get("agent_return_code") or "0") != 0:
+                return "failed"
+        except ValueError:
+            pass
+    return "completed" if row.get("run_status") == "complete" else None
 
 
 def write_trajectory(run_dir: Path) -> Path | None:
@@ -70,7 +106,8 @@ def write_trajectory(run_dir: Path) -> Path | None:
 
     out_path = run_dir / OUTPUT_FILENAME
     try:
-        atif.dump(atif_v2.to_v2(trajectory.to_json_dict()), out_path)
+        doc = atif_v2.to_v2(trajectory.to_json_dict(), outcome=_published_outcome(run_dir))
+        atif.dump(doc, out_path)
     except Exception as exc:  # defensive: an SDK or disk error must not break the run
         logger.warning("Could not write %s: %s", out_path, exc)
         return None

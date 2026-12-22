@@ -6,9 +6,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from atif_converter.atif.content import ContentPart
-from atif_converter.atif.step import Step
-from atif_converter.atif.trajectory import Trajectory
+from atif.v1 import ContentPart, Step, Trajectory
 
 from .catalog import Catalog, sregym_metadata
 
@@ -37,7 +35,10 @@ def positive_integer(value: str | int | None, default: int = 1) -> int:
 def content_text(value: str | list[ContentPart] | None) -> str:
     if isinstance(value, str):
         return value
-    return "\n".join(part.text if part.type == "text" else f"[Image: {part.source.path}]" for part in (value or []))
+    return "\n".join(
+        part.text if part.type == "text" else f"[{part.type.capitalize()}: {part.source.path}]"
+        for part in (value or [])
+    )
 
 
 def primary_argument(arguments: dict[str, Any]) -> dict[str, str] | None:

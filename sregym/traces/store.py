@@ -13,8 +13,8 @@ Design:
   step has many tool_calls and many observation_results. Everything ATIF fixes
   (a defined name and type) is a real typed column; the irreducibly variable /
   array-of-scalar leaves live in ``JSONB`` columns (SQLite 3.45+ binary JSON).
-  No trajectory data is dropped -- every ATIF field maps to a column or a JSONB
-  column, and ``get()`` reconstructs an identical ``Trajectory``.
+  Each field of the SDK's v1 projection maps to a column or a JSONB column.
+  ``get()`` reconstructs that projection. The original file retains v2-only data.
 * Embedded ``subagent_trajectories`` are stored as their own trajectory rows
   linked by ``parent_trajectory_id`` and re-nested on read.
 * Idempotent: ``trajectory_id`` (the canonical results path) is the primary key;
@@ -46,8 +46,7 @@ from pathlib import Path
 from typing import Any
 
 import atif
-
-from atif_converter import (
+from atif.v1 import (
     Agent,
     ContentPart,
     FinalMetrics,
@@ -59,6 +58,8 @@ from atif_converter import (
     ToolCall,
     Trajectory,
 )
+
+from atif_converter import Trajectory as AdapterTrajectory
 from sregym.traces import atif_v2
 
 logger = logging.getLogger(__name__)
@@ -74,7 +75,7 @@ CLI_DEFAULT_DB_PATH = Path("results") / DEFAULT_DB_PATH
 # type) are typed columns; the JSONB columns below hold the leaves that CANNOT
 # be fixed columns -- not omissions, just the irreducibly variable shapes:
 #   * arguments / *_extra      -> free-form / open-ended objects (per tool, custom)
-#   * message_parts / content_parts -> multimodal ContentPart[] (mixed text+image)
+#   * message_parts / content_parts -> multimodal ContentPart[]
 #   * subagent_ref             -> SubagentTrajectoryRef[]
 #   * tool_definitions         -> OpenAI-style function defs (variable)
 #   * prompt/completion_token_ids, logprobs -> variable-length per-token arrays
@@ -385,8 +386,10 @@ def _insert_step(conn: sqlite3.Connection, trajectory_id: str, step: Step) -> No
             )
 
 
-def upsert(trajectory: Trajectory, db_path: Path | str = DEFAULT_DB_PATH) -> str:
+def upsert(trajectory: Trajectory | AdapterTrajectory, db_path: Path | str = DEFAULT_DB_PATH) -> str:
     """Insert or replace one trajectory (and its subagents); return its id."""
+    if isinstance(trajectory, AdapterTrajectory):
+        trajectory = Trajectory.model_validate(trajectory.to_json_dict())
     with connect(db_path) as conn:
         # Delete-then-insert (child rows cascade) so a rerun is a clean replace.
         conn.execute("DELETE FROM trajectories WHERE trajectory_id = ?", (trajectory.trajectory_id,))
@@ -398,7 +401,7 @@ def ingest_trajectory_file(path: Path | str, db_path: Path | str = DEFAULT_DB_PA
     """Load, validate, and store one ``trajectory.atif.jsonl``; return its id or None."""
     path = Path(path)
     try:
-        trajectory = Trajectory.model_validate(atif_v2.load_v1(path))
+        trajectory = atif_v2.load_v1(path)
     except (OSError, ValueError, atif.AtifError) as exc:
         logger.warning("Skipping %s: %s", path, exc)
         return None

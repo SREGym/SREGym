@@ -1,5 +1,6 @@
 """Tests for writing and reading SREGym trajectories as ATIF v2 (trajectory.atif.jsonl)."""
 
+import csv
 import json
 import shutil
 from datetime import datetime
@@ -7,9 +8,12 @@ from pathlib import Path
 
 import atif
 import pytest
+from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
+from atif.v2.models import AgentMetadata, DocumentMeta, Step, Trajectory
 
 from atif_converter import convert
-from sregym.traces import atif_v2, postprocess
+from sregym.traces import atif_v2, postprocess, store
+from sregym.viewer.catalog import Catalog
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -59,18 +63,74 @@ def test_v2_file_round_trip_loses_nothing(tmp_path, agent):
     atif.dump(doc, path)
 
     assert atif.validate_document(doc) == []
-    assert _comparable(atif_v2.load_v1(path)) == _comparable(payload)
+    assert _comparable(atif_v2.load_v1(path).to_json_dict()) == _comparable(payload)
 
 
-def test_written_file_marks_the_finished_run_completed(tmp_path):
+@pytest.mark.parametrize(
+    ("result", "status"),
+    [
+        ({"run_status": "complete", "Diagnosis.success": "True"}, "completed"),
+        ({"run_status": "complete", "Diagnosis.success": "False"}, "completed"),
+        ({"run_status": "incomplete", "incomplete_reason": "agent_timeout"}, "failed"),
+        ({"run_status": "complete", "timed_out": "True"}, "failed"),
+        ({"run_status": "incomplete", "incomplete_reason": "agent_exited_before_all_stages_completed"}, "failed"),
+        ({"run_status": "incomplete", "agent_return_code": "-9"}, "failed"),
+        ({"run_status": "incomplete", "incomplete_reason": "unscored_stage_results"}, None),
+        ({"run_status": "incomplete", "incomplete_reason": "cleanup_failed"}, None),
+        ({"run_status": "complete", "problem_id": "another_problem"}, None),
+        ({"run_status": "complete", "attempt": 2}, None),
+        (None, None),
+    ],
+)
+def test_written_file_uses_the_matching_attempt_outcome(tmp_path, result, status):
     run_dir = _run_dir(tmp_path)
+    if result is not None:
+        row = {"problem_id": run_dir.parent.name, "attempt": 1, **result}
+        with (run_dir / f"{run_dir.parent.name}_results.csv").open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerow(row)
 
     out = postprocess.write_trajectory(run_dir)
 
-    records = [json.loads(line) for line in out.read_text().splitlines()]
-    trajectories = [r for r in records if r["type"] == "trajectory"]
-    assert [t["trajectory"]["status"] for t in trajectories] == ["completed"]
-    assert sum(r["type"] == "step" for r in records) == len(atif_v2.load_v1(out)["steps"])
+    doc = atif.load(out)
+    assert [entry.trajectory.status for entry in doc.trajectories] == [status]
+    assert len(doc.trajectories[0].steps) == len(atif_v2.load_v1(out).steps)
+
+
+@pytest.mark.parametrize("malformed", [True, False], ids=["malformed", "duplicate"])
+def test_invalid_or_ambiguous_result_leaves_status_unset(tmp_path, malformed):
+    run_dir = _run_dir(tmp_path)
+    problem = run_dir.parent.name
+    rows = '"unterminated\n' if malformed else f"{problem},1,complete\n" * 2
+    (run_dir / f"{problem}_results.csv").write_text("problem_id,attempt,run_status\n" + rows, encoding="utf-8")
+
+    out = postprocess.write_trajectory(run_dir)
+
+    assert atif.load(out).trajectories[0].trajectory.status is None
+
+
+def test_root_outcome_does_not_mark_subagent_completed():
+    root = _v1_payload("codex")
+    root["trajectory_id"] = "root"
+    root["subagent_trajectories"] = [
+        {
+            "schema_version": root["schema_version"],
+            "session_id": "worker",
+            "trajectory_id": "worker",
+            "agent": root["agent"],
+            "steps": [{"step_id": 1, "source": "agent", "message": "Still running"}],
+        },
+    ]
+
+    baseline = atif_v2.to_v2(root)
+    doc = atif_v2.to_v2(root, outcome="completed")
+
+    assert len(doc.trajectories) == 2
+    root_entry, child_entry = doc.trajectories
+    assert root_entry.trajectory.status == "completed"
+    assert child_entry.trajectory.parent_trajectory_id == "root"
+    assert child_entry.trajectory.status == baseline.trajectories[1].trajectory.status
 
 
 def test_write_failure_is_logged_not_raised(tmp_path, monkeypatch):
@@ -83,6 +143,72 @@ def test_write_failure_is_logged_not_raised(tmp_path, monkeypatch):
 
     assert postprocess.write_trajectory(run_dir) is None
     assert not (run_dir / atif_v2.V2_FILENAME).exists()
+
+
+def test_failed_rewrite_leaves_previous_v2_file_readable(tmp_path, monkeypatch):
+    run_dir = _run_dir(tmp_path)
+    path = postprocess.write_trajectory(run_dir)
+    original = path.read_bytes()
+
+    def fail_replace(*args, **kwargs):
+        raise OSError("simulated atomic replacement failure")
+
+    monkeypatch.setattr(atif.codec.os, "replace", fail_replace)
+
+    assert postprocess.write_trajectory(run_dir) is None
+    assert path.read_bytes() == original
+    assert atif_v2.load_v1(path).steps
+    assert not list(run_dir.glob(".trajectory.atif.jsonl.*.tmp"))
+
+
+def test_native_v2_opens_in_the_viewer_and_round_trips_through_the_store(tmp_path):
+    doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="trajectories"),
+        trajectories=[
+            TrajectoryWithSteps(
+                trajectory_id="native",
+                trajectory=Trajectory(agent=AgentMetadata(name="native-adapter", version="1"), status="completed"),
+                steps=[
+                    Step(
+                        step_id=1,
+                        source="agent",
+                        content=[
+                            {"type": "text", "text": "Read the logs"},
+                            {"type": "action", "action_id": "a1"},
+                        ],
+                        actions=[
+                            {
+                                "action_id": "a1",
+                                "name": "get_logs",
+                                "arguments": {"component": "frontend"},
+                                "output": [{"type": "text", "text": "All clear"}],
+                            },
+                        ],
+                        metrics={"input_tokens": 10, "output_tokens": 5},
+                    ),
+                ],
+            ),
+        ],
+    )
+    path = tmp_path / atif_v2.V2_FILENAME
+    atif.dump(doc, path)
+
+    assert atif.validate_document(atif.load(path)) == []
+    catalog = Catalog(tmp_path)
+    (run,) = catalog.runs()
+    assert run.error is None
+    projection = catalog.load(run.key).trajectory
+    assert projection.schema_version == "ATIF-v1.8"
+
+    db = tmp_path / "traces.db"
+    assert store.ingest_trajectory_file(path, db) == "native"
+    stored = store.get("native", db)
+    assert stored.to_json_dict() == projection.to_json_dict()
+    (step,) = stored.steps
+    assert step.message == "Read the logs"
+    assert step.tool_calls[0].arguments == {"component": "frontend"}
+    assert step.observation.results[0].content == "All clear"
+    assert (step.metrics.prompt_tokens, step.metrics.completion_tokens) == (10, 5)
 
 
 def test_load_v1_rejects_a_v1_file(tmp_path):

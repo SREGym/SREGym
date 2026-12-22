@@ -72,10 +72,22 @@ adapter deviations are recorded in `atif/UPSTREAM.md`.
 
 ## ATIF v2 output
 
-SREGym saves each run as ATIF v2: `<run_dir>/trajectory.atif.jsonl`, one JSON
-record per line, written with the official [`atif`](https://pypi.org/project/atif/)
-package (`sregym/traces/atif_v2.py`). The adapters in this folder still build a
-v1.7 `Trajectory`, which is upgraded to v2 before it is written. Its status is
-`completed`, since runs are only converted after they end. The trace store and
-the viewer read `trajectory.atif.jsonl`. Older runs that only have a v1
-`trajectory.json` are not picked up.
+SREGym writes `<run_dir>/trajectory.atif.jsonl` with the official
+[`atif`](https://pypi.org/project/atif/) package. Each line contains one JSON
+record. The adapters in this folder still build an ATIF v1.7 trajectory.
+SREGym converts that trajectory to v2 before it writes the file.
+If the per-attempt result gives an outcome, SREGym sets the trajectory status.
+
+The trace store and viewer read `trajectory.atif.jsonl`. They do not read older
+`trajectory.json` files directly.
+
+### Convert an older trajectory
+
+From the SREGym checkout, replace `path/to/run_1` with the path to the run.
+Then run this command:
+
+```sh
+uv run atif migrate path/to/run_1/trajectory.json --to v2 -o path/to/run_1/trajectory.atif.jsonl
+```
+
+The command keeps the original file. It does not need the raw agent logs.

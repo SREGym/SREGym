@@ -3,13 +3,11 @@
 from functools import partial
 from pathlib import Path
 
+from atif.v1 import ContentPart, Trajectory
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-
-from atif_converter.atif.content import ContentPart
-from atif_converter.atif.trajectory import Trajectory
 
 from .browse import attempt_order, campaign_groups, fault_groups, filter_runs, grade_counts
 from .catalog import Catalog, Record, Run

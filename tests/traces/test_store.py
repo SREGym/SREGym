@@ -214,7 +214,7 @@ def test_roundtrip_real_fixtures(tmp_path, fixture):
     agent shapes is caught, not just synthetic ones.
     """
     db = tmp_path / "traces.db"
-    orig = Trajectory.model_validate(load_v1(fixture))
+    orig = load_v1(fixture)
     store.upsert(orig, db)
     got = store.get(orig.trajectory_id, db)
     assert got is not None

@@ -70,6 +70,22 @@ def client(tmp_path):
     return TestClient(create_app(tmp_path))
 
 
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\u0085"])
+def test_unicode_line_separators_in_message_are_not_record_boundaries(tmp_path, separator):
+    message = f"First paragraph{separator}Second paragraph"
+    path = write_trace(tmp_path, trajectory(steps=[{"step_id": 1, "source": "agent", "message": message}]))
+    original = path.read_bytes()
+    app = create_app(tmp_path)
+    client = TestClient(app)
+
+    page = client.get("/", params=TRACE)
+
+    assert page.status_code == 200
+    assert message in page.text
+    assert app.state.catalog.runs()[0].error is None
+    assert client.get("/download", params=TRACE).content == original
+
+
 def test_offline_html_no_javascript_and_read_only(client, tmp_path):
     path = tmp_path / "fault/run_1/trajectory.atif.jsonl"
     before = hashlib.sha256(path.read_bytes()).hexdigest()
