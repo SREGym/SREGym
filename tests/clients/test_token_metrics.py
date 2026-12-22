@@ -398,10 +398,9 @@ def test_stratus_keeps_langchain_totals_and_breakdowns():
             "input_token_details": {"cache_read": 50, "cache_creation": 20},
             "output_token_details": {"reasoning": 10},
         },
-        None,
     )
-    assert metrics.prompt_tokens == 100
-    assert metrics.completion_tokens == 40
-    assert metrics.cached_tokens == 50
-    assert metrics.extra["reasoning_tokens"] == 10
-    assert metrics.extra["cache_write_tokens"] == 20
+    assert metrics.input_tokens == 100
+    assert metrics.output_tokens == 40
+    assert metrics.cache_read_tokens == 50
+    assert metrics.reasoning_tokens == 10
+    assert metrics.cache_write_tokens == 20

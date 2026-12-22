@@ -30,10 +30,11 @@ SUPPORTED_AGENTS: tuple[AgentName, ...] = (
     "stratus",
 )
 
-# These agents are converted by the official atif SDK adapters and give ATIF v2.
+# The official atif SDK adapters (Claude Code, Codex) and adapters that build v2 natively.
 _V2_CONVERTERS = {
     "claudecode": claudecode.convert_file,
     "codex": codex.convert_file,
+    "stratus": stratus.convert_file,
 }
 # These adapters still build ATIF v1, which convert() upgrades to v2.
 _V1_CONVERTERS = {
@@ -42,7 +43,6 @@ _V1_CONVERTERS = {
     "gemini": gemini.convert_file,
     "mini-sre": mini_sre.convert_file,
     "opencode": opencode.convert_file,
-    "stratus": stratus.convert_file,
 }
 _CONVERTERS = {**_V2_CONVERTERS, **_V1_CONVERTERS}
 

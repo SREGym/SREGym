@@ -22,7 +22,7 @@ from atif.v2.documents import AtifTrajectoriesDocument
 
 from atif_converter import SUPPORTED_AGENTS, AtifConverterError
 from atif_converter import convert as convert_session
-from atif_converter.adapters import claudecode, cloudthinker
+from atif_converter.adapters import claudecode, cloudthinker, stratus
 from sregym.traces.atif_v2 import SREGYM_EXTENSION, RunOutcome, root_entry, set_outcome
 
 logger = logging.getLogger(__name__)
@@ -366,9 +366,9 @@ def convert_run(run_dir: Path | str, *, outcome: RunOutcome | None = None) -> At
     if isinstance(adapter_sregym, dict):
         sregym_meta = {**adapter_sregym, **sregym_meta}
 
-    # The standalone Stratus adapter exposes neutral stage metadata. SREGym
-    # owns the domain-specific namespace, so fold it into SREGym's metadata here.
-    stratus_meta = adapter_extra.pop("stratus", None)
+    # The Stratus adapter keeps its stage metadata in its own extension. SREGym
+    # owns the run's metadata, so fold it into SREGym's extension here.
+    stratus_meta = extensions.pop(stratus.STRATUS_EXTENSION, None)
     if isinstance(stratus_meta, dict):
         sregym_meta = {**stratus_meta, **sregym_meta}
 
