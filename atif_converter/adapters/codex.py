@@ -1,7 +1,7 @@
 """Codex CLI -> ATIF v1.7 adapter.
 
 A clean port of Harbor's ``Codex._convert_events_to_trajectory`` and its
-helpers (upstream commit ``fd1a8ea``; see ``atif_converter/atif/UPSTREAM.md``)
+helpers (upstream commit ``fd1a8ea``; see ``atif_converter/UPSTREAM.md``)
 into standalone, pure functions with no dependency on ``harbor`` or
 ``BaseInstalledAgent``.
 
@@ -32,7 +32,7 @@ import logging
 from pathlib import Path
 from typing import Any, Literal
 
-from ..atif import (
+from atif.v1 import (
     Agent,
     FinalMetrics,
     Metrics,
@@ -42,6 +42,7 @@ from ..atif import (
     ToolCall,
     Trajectory,
 )
+
 from ._common import TOKEN_METRICS_VERSION, _load_jsonl
 
 logger = logging.getLogger(__name__)

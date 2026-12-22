@@ -67,8 +67,8 @@ SREGym clients or use SREGym result files to calculate token totals.
 
 This is an importable source folder, not a separately published distribution.
 SREGym keeps its run-directory discovery, metadata enrichment, post-processing,
-and SQLite storage outside this folder. The vendored ATIF model provenance and
-adapter deviations are recorded in `atif/UPSTREAM.md`.
+and SQLite storage outside this folder. The ATIF models come from the `atif` package
+(`atif.v1`). Adapter provenance and deviations are recorded in `UPSTREAM.md`.
 
 ## ATIF v2 output
 

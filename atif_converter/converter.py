@@ -7,8 +7,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, cast
 
+from atif.v1 import Trajectory
+
 from .adapters import claudecode, cloudthinker, codex, copilot, gemini, mini_sre, opencode, stratus
-from .atif import Trajectory
 from .errors import (
     AtifConverterError,
     ConversionFailedError,

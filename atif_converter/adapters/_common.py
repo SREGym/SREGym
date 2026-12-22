@@ -12,7 +12,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from ..atif import FinalMetrics, Step
+from atif.v1 import FinalMetrics, Step
 
 logger = logging.getLogger(__name__)
 TOKEN_METRICS_VERSION = 2

@@ -2,7 +2,7 @@
 
 A clean port of Harbor's ``CopilotCli._convert_jsonl_to_trajectory`` and its
 helpers (upstream commit ``fd1a8ea``, ``src/harbor/agents/installed/copilot_cli.py``;
-see ``atif_converter/atif/UPSTREAM.md``) into standalone, pure functions
+see ``atif_converter/UPSTREAM.md``) into standalone, pure functions
 with no dependency on ``harbor`` or ``BaseInstalledAgent``.
 
 The conversion reads the Copilot CLI **JSONL** output (``copilot-cli.jsonl``,
@@ -41,7 +41,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ..atif import (
+from atif.v1 import (
     Agent,
     FinalMetrics,
     Metrics,
@@ -51,6 +51,7 @@ from ..atif import (
     ToolCall,
     Trajectory,
 )
+
 from ._common import TOKEN_METRICS_VERSION, _load_jsonl, _sum_tokens
 
 logger = logging.getLogger(__name__)
