@@ -44,7 +44,7 @@ from typing import Any
 from atif.v2 import Action, AgentMetadata, AtifTrajectoriesDocument, ContentPart, ModelMetadata, Step, StepMetrics
 
 from ._common import _load_jsonl, _stringify
-from ._v2 import build_document
+from ._v2 import build_document, unique_id
 
 logger = logging.getLogger(__name__)
 
@@ -119,15 +119,11 @@ def _actions_from_ai(msg: dict[str, Any], used_ids: set[str]) -> list[Action]:
         if not isinstance(tc, dict):
             continue
         call_id = tc.get("id") or f"stratus_call_{i}"
-        # Action ids must be unique in a trajectory; generated ids repeat per message.
-        unique_id, n = call_id, 1
-        while unique_id in used_ids:
-            unique_id, n = f"{call_id}_{n}", n + 1
-        used_ids.add(unique_id)
+        # Generated ids repeat per message, so make each one unique.
         args = tc.get("args")
         if not isinstance(args, dict):
             args = {} if args is None else {"value": args}
-        actions.append(Action(action_id=unique_id, name=tc.get("name") or "", arguments=args))
+        actions.append(Action(action_id=unique_id(call_id, used_ids), name=tc.get("name") or "", arguments=args))
     return actions
 
 

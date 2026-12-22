@@ -40,7 +40,6 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +53,7 @@ from atif.v2 import (
     Step,
 )
 
-from ._v2 import build_document
+from ._v2 import build_document, timestamp, unique_id
 
 logger = logging.getLogger(__name__)
 
@@ -77,19 +76,6 @@ def _clean(value: Any) -> str:
     if isinstance(value, str):
         return value.strip()
     return json.dumps(value, ensure_ascii=False)
-
-
-def _timestamp(value: Any) -> str | None:
-    """RFC 3339 UTC time ("...Z") for a row's ``created_at``, or None."""
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _arguments(value: Any) -> dict[str, Any]:
@@ -151,7 +137,7 @@ def _steps_from_records(records: list[dict[str, Any]], start_step_id: int, used_
     for rows in _group_by_message(records):
         head = rows[0]
         role = _clean(head.get("role")).lower()
-        timestamp = _timestamp(head.get("created_at"))
+        created = timestamp(head.get("created_at"))
 
         if role == _USER_ROLE:
             text = ""
@@ -166,8 +152,8 @@ def _steps_from_records(records: list[dict[str, Any]], start_step_id: int, used_
                     step_id=step_id,
                     source="user",
                     content=[ContentPart(type="text", text=text)],
-                    start_time=timestamp,
-                    end_time=timestamp,
+                    start_time=created,
+                    end_time=created,
                 )
             )
             step_id += 1
@@ -182,15 +168,10 @@ def _steps_from_records(records: list[dict[str, Any]], start_step_id: int, used_
         actions: list[Action] = []
         for position, row in enumerate(tool_rows):
             call_id = _clean(row.get("tool_call_id")) or f"{AGENT_NAME}_call_{step_id}_{position}"
-            # Action ids must be unique in a trajectory.
-            unique_id, n = call_id, 1
-            while unique_id in used_ids:
-                unique_id, n = f"{call_id}_{n}", n + 1
-            used_ids.add(unique_id)
             output = _clean(row.get("tool_output"))
             actions.append(
                 Action(
-                    action_id=unique_id,
+                    action_id=unique_id(call_id, used_ids),
                     name=_clean(row.get("tool_name")),
                     arguments=_arguments(row.get("tool_input")),
                     output=[ContentPart(type="text", text=output)] if output else [],
@@ -218,8 +199,8 @@ def _steps_from_records(records: list[dict[str, Any]], start_step_id: int, used_
                 source="agent",
                 content=content,
                 actions=actions,
-                start_time=timestamp,
-                end_time=timestamp,
+                start_time=created,
+                end_time=created,
             )
         )
         step_id += 1

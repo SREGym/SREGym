@@ -239,8 +239,7 @@ if kwargs:
     assert root.final_metrics.total_input_tokens == 100
     assert root.final_metrics.total_output_tokens == 40
     assert root.final_metrics.total_cache_read_tokens == 50
-    # Copilot still builds v1, whose reasoning tokens stay in the upgraded v1 extra.
-    assert root.final_metrics.extensions["com.harborframework.v1"]["extra"]["reasoning_tokens"] == 10
+    assert root.final_metrics.total_reasoning_tokens == 10
 assert not any(name == "sregym" or name.startswith("sregym.") for name in sys.modules)
 assert not any(name == "clients" or name.startswith("clients.") for name in sys.modules)
 print(doc.meta.schema_version)

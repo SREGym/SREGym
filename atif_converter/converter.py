@@ -36,10 +36,10 @@ _V2_CONVERTERS = {
     "codex": codex.convert_file,
     "stratus": stratus.convert_file,
     "cloudthinker": cloudthinker.convert_file,
+    "copilot": copilot.convert_file,
 }
 # These adapters still build ATIF v1, which convert() upgrades to v2.
 _V1_CONVERTERS = {
-    "copilot": copilot.convert_file,
     "gemini": gemini.convert_file,
     "mini-sre": mini_sre.convert_file,
     "opencode": opencode.convert_file,
@@ -277,14 +277,12 @@ def convert(
     telemetry = [_require_file(file) for file in telemetry_files] if telemetry_files is not None else []
 
     try:
-        if selected in _V2_CONVERTERS:
+        if selected == "copilot":
+            doc = copilot.convert_file(path, telemetry_files=telemetry, trajectory_id=trajectory_id)
+        elif selected in _V2_CONVERTERS:
             doc = _V2_CONVERTERS[selected](path, trajectory_id=trajectory_id)
         else:
-            trajectory = (
-                copilot.convert_file(path, telemetry_files=telemetry)
-                if telemetry_files is not None
-                else _V1_CONVERTERS[selected](path)
-            )
+            trajectory = _V1_CONVERTERS[selected](path)
             if trajectory is None:
                 doc = None
             else:

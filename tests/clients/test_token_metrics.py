@@ -24,11 +24,6 @@ def _v2_final(doc):
     return next(e for e in doc.trajectories if e.trajectory.parent_trajectory_id is None).trajectory.final_metrics
 
 
-def _v1_extra(doc):
-    """Final-metrics extra a v1 adapter reported, kept by the SDK's upgrade."""
-    return _v2_final(doc).extensions["com.harborframework.v1"]["extra"]
-
-
 def assert_totals_match(usage, trajectory):
     """Compare agent-reported usage to a v1 trajectory or a v2 document's totals."""
     if isinstance(trajectory, AtifTrajectoriesDocument):
@@ -202,9 +197,9 @@ def test_copilot_does_not_add_parent_totals_or_repeated_spans(tmp_path, reasonin
     )
     trajectory = convert(agent.jsonl_path, telemetry_files=[agent.otel_dir / "spans.jsonl"])
     assert_totals_match(usage, trajectory)
-    # Copilot still builds v1, whose extra token counts stay in the upgraded v1 extra.
-    assert _v1_extra(trajectory)["reasoning_tokens"] == 10
-    assert _v1_extra(trajectory)["cache_write_tokens"] == 20
+    # Copilot builds v2, which has its own fields for these counts.
+    assert _v2_final(trajectory).total_reasoning_tokens == 10
+    assert _v2_final(trajectory).total_cache_write_tokens == 20
 
 
 @pytest.mark.parametrize("reported_input", [100, 0])
