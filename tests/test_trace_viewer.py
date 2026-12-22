@@ -521,3 +521,55 @@ def test_recorded_failure_context_does_not_reclassify_incomplete_attempt(tmp_pat
     assert "Recorded incomplete-attempt reason:</strong> grading did not finish" in page
     assert 'class="badge unknown">Unknown' in page
     assert 'class="badge fail">Fail' not in page
+
+
+def write_v2_trace(root: Path, value=None, relative="fault/run_1/trajectory.atif.jsonl"):
+    import atif
+
+    from sregym.traces.atif_v2 import to_v2
+
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atif.dump(to_v2(value or trajectory()), path)
+    return path
+
+
+def test_v2_trace_opens_and_downloads_as_is(tmp_path):
+    path = write_v2_trace(tmp_path, trajectory(steps=2))
+    client = TestClient(create_app(tmp_path))
+    run = {"run": "fault/run_1/trajectory.atif.jsonl"}
+
+    page = client.get("/", params=run).text
+    download = client.get("/download", params=run)
+
+    assert 'id="step-2"' in page and "Message 2" in page
+    assert download.headers["content-type"].startswith("application/x-ndjson")
+    assert download.content == path.read_bytes()
+
+
+def test_run_with_both_formats_is_listed_once_and_reads_v2(tmp_path):
+    value = trajectory(extra={"sregym": {"problem_id": "fault", "run": 1}})
+    value["steps"][0]["message"] = "FROM V1"
+    v1_path = write_trace(tmp_path, value)
+    value["steps"][0]["message"] = "FROM V2"
+    write_v2_trace(tmp_path, value)
+    write_results(v1_path)
+
+    runs = Catalog(tmp_path).runs()
+    page = TestClient(create_app(tmp_path)).get("/", params={"run": runs[0].key}).text
+
+    assert [run.key for run in runs] == ["fault/run_1/trajectory.atif.jsonl"]
+    assert runs[0].diagnosis == "Pass"
+    assert "FROM V2" in page and "FROM V1" not in page
+
+
+def test_invalid_v2_trace_is_visible_not_fatal(tmp_path):
+    path = write_v2_trace(tmp_path)
+    path.write_text('{"type": "meta"}\nnot json\n')
+
+    runs = Catalog(tmp_path).runs()
+    page = TestClient(create_app(tmp_path)).get("/", params={"run": runs[0].key})
+
+    assert runs[0].status == "Invalid trace"
+    assert page.status_code == 200
+    assert "This trace could not be displayed" in page.text
