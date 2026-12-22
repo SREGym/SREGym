@@ -9,10 +9,11 @@ and unreadable/malformed lines.
 import json
 from pathlib import Path
 
-from atif_converter import Trajectory
+import atif
+
 from atif_converter.adapters import claudecode
 from sregym.traces import convert
-from sregym.traces.atif_v2 import sregym_meta
+from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 
 def _write_session(run_dir: Path, records: list[dict], *, project: str = "-app") -> None:
@@ -127,6 +128,10 @@ def test_no_submission_still_has_complete_sregym_meta(tmp_path):
     assert "diagnosis_submitted_step" not in sregym
 
 
+def _assert_valid(doc):
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+
+
 def test_orphan_tool_result_becomes_a_step(tmp_path):
     # A tool_result whose tool_use never appeared (e.g. replayed after
     # compaction) but that carries a tool name is preserved as a synthetic step.
@@ -158,6 +163,7 @@ def test_orphan_tool_result_becomes_a_step(tmp_path):
     )
     traj = claudecode.convert_file(_session_file(run_dir))
     assert traj is not None
-    Trajectory.model_validate(traj.to_json_dict())
-    ghost = [s for s in traj.steps if s.tool_calls and any(tc.tool_call_id == "ghost" for tc in s.tool_calls)]
+    _assert_valid(traj)
+    ghost = [a for s in root_entry(traj).steps for a in s.actions or [] if a.action_id == "ghost"]
     assert len(ghost) == 1
+    assert ghost[0].output[0].text == "orphan output"

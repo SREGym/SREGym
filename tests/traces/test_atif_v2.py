@@ -29,9 +29,14 @@ AGENT_LOGS = {
 }
 
 
-def _v1_payload(agent: str) -> dict:
+def _v2_doc(agent: str) -> AtifTrajectoriesDocument:
     log = next(FIXTURES.glob(AGENT_LOGS[agent]))
-    return convert(log, agent=agent).to_json_dict()
+    return convert(log, agent=agent)
+
+
+def _v1_payload(agent: str) -> dict:
+    (trajectory,) = atif.downgrade_to_v1(_v2_doc(agent))
+    return trajectory.to_json_dict()
 
 
 def _comparable(value):
@@ -64,6 +69,17 @@ def test_v2_file_round_trip_loses_nothing(tmp_path, agent):
 
     assert atif.validate_document(doc) == []
     assert _comparable(atif_v2.load_v1(path).to_json_dict()) == _comparable(payload)
+
+
+@pytest.mark.parametrize("agent", sorted(AGENT_LOGS))
+def test_converted_v2_document_survives_write_and_read(tmp_path, agent):
+    doc = _v2_doc(agent)
+    path = tmp_path / atif_v2.V2_FILENAME
+
+    atif_v2.write_v2(doc, path)
+
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    assert atif.dumps(atif.load(path)) == atif.dumps(doc)
 
 
 @pytest.mark.parametrize(
@@ -291,3 +307,21 @@ def test_load_v1_rejects_a_v1_file(tmp_path):
 
     with pytest.raises((ValueError, atif.AtifError)):
         atif_v2.load_v1(path)
+
+
+@pytest.mark.parametrize("agent", ["claudecode", "stratus"])
+def test_store_ingests_written_runs(tmp_path, agent):
+    """Claude Code is built in v2 by the SDK; Stratus is upgraded from v1. Both keep the run id."""
+    problem = "service_port_conflict_hotel_reservation"
+    run_dir = tmp_path / "results" / "0629_1125" / agent / problem / "run_1"
+    run_dir.parent.mkdir(parents=True)
+    shutil.copytree(FIXTURES / f"{agent}_run", run_dir)
+    out = postprocess.write_trajectory(run_dir)
+    db = tmp_path / "traces.db"
+
+    (stored_id,) = store.ingest_tree(tmp_path / "results", db)
+
+    assert stored_id == f"0629_1125/{agent}/{problem}/run_1"
+    stored = store.get(stored_id, db)
+    assert stored.extra["sregym"]["problem_id"] == problem
+    assert len(stored.steps) == len(atif.load(out).trajectories[0].steps)

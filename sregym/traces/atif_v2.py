@@ -36,9 +36,8 @@ def sregym_meta(doc: AtifTrajectoriesDocument) -> dict[str, Any]:
     return dict((root_entry(doc).trajectory.extensions or {}).get(SREGYM_EXTENSION) or {})
 
 
-def to_v2(payload: dict[str, Any], *, outcome: RunOutcome | None = None) -> AtifTrajectoriesDocument:
-    """Upgrade v1 to v2 and record the root outcome when it is known."""
-    doc = atif.upgrade_v1(Trajectory.model_validate(payload))
+def set_outcome(doc: AtifTrajectoriesDocument, outcome: RunOutcome | None) -> None:
+    """Record the run's published outcome as the root status."""
     root = root_entry(doc)
     # The SDK infers "running" from missing stop reasons, even for a published run.
     root.trajectory.status = outcome
@@ -48,6 +47,12 @@ def to_v2(payload: dict[str, Any], *, outcome: RunOutcome | None = None) -> Atif
             if preview.trajectory_id == root.trajectory_id:
                 preview.trajectory.status = outcome
                 break
+
+
+def to_v2(payload: dict[str, Any], *, outcome: RunOutcome | None = None) -> AtifTrajectoriesDocument:
+    """Upgrade v1 to v2 and record the root outcome when it is known."""
+    doc = atif.upgrade_v1(Trajectory.model_validate(payload))
+    set_outcome(doc, outcome)
     return doc
 
 

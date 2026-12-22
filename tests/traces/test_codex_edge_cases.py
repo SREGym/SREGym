@@ -9,9 +9,9 @@ event types, and empty sessions dir.
 import json
 from pathlib import Path
 
+import atif
 from atif.v2.documents import AtifTrajectoriesDocument
 
-from atif_converter import Trajectory
 from atif_converter.adapters import codex
 from sregym.traces import convert
 from sregym.traces.atif_v2 import root_entry, sregym_meta
@@ -185,9 +185,9 @@ def test_unknown_event_types_are_skipped_gracefully(tmp_path):
         ],
     )
     traj = codex.convert_file(_session_file(run_dir))
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "codex"
-    agent_steps = [s for s in traj.steps if s.source == "agent"]
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.name == "codex"
+    agent_steps = [s for s in root_entry(traj).steps if s.source == "agent"]
     assert len(agent_steps) == 2
 
 
@@ -207,11 +207,10 @@ def test_orphan_function_call_output_becomes_tool_step(tmp_path):
         ],
     )
     traj = codex.convert_file(_session_file(run_dir))
-    assert isinstance(traj, Trajectory)
+    assert isinstance(traj, AtifTrajectoriesDocument)
     # The orphan output creates its own tool_call step within the same API call group.
-    tool_steps = [s for s in traj.steps if s.tool_calls]
-    assert len(tool_steps) >= 1
-    assert tool_steps[0].tool_calls[0].tool_call_id == "orphan_1"
+    actions = [a for s in root_entry(traj).steps for a in s.actions or []]
+    assert [a.action_id for a in actions] == ["orphan_1"]
 
 
 def test_real_submission_envelope_is_detected_as_boundary(tmp_path):
@@ -290,11 +289,11 @@ def test_round_trip_through_model_validate(tmp_path):
         ],
     )
     traj = codex.convert_file(_session_file(run_dir))
-    assert isinstance(traj, Trajectory)
-    # Round-trip: serialize -> validate.
-    data = traj.to_json_dict()
-    assert json.dumps(data)  # must be JSON-serializable
-    Trajectory.model_validate(data)
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    # Round-trip: serialize -> parse -> serialize.
+    path = tmp_path / "trajectory.atif.jsonl"
+    atif.dump(traj, path)
+    assert atif.dumps(atif.load(path)) == atif.dumps(traj)
 
 
 def test_missing_model_name_does_not_crash(tmp_path):
@@ -311,5 +310,5 @@ def test_missing_model_name_does_not_crash(tmp_path):
         ],
     )
     traj = codex.convert_file(_session_file(run_dir))
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.model_name is None
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.model is None

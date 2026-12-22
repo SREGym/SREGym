@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 from atif_converter import Trajectory, detect_agent
-from atif_converter import convert as convert_session
+from atif_converter.adapters import cloudthinker
 from sregym.traces import convert
 from sregym.traces.atif_v2 import root_entry, sregym_meta
 
@@ -29,7 +29,7 @@ def test_detect_agent_reads_the_session_schema():
 
 
 def test_convert_file_builds_sequential_steps():
-    traj = convert_session(FIXTURE, agent="cloudthinker")
+    traj = cloudthinker.convert_file(FIXTURE)
     assert isinstance(traj, Trajectory)
     assert traj.agent.name == "cloudthinker"
     assert traj.session_id == "service_port_conflict_hotel_reservation"
@@ -41,7 +41,7 @@ def test_convert_file_builds_sequential_steps():
 
 
 def test_agent_step_carries_reasoning_and_attached_tool_results():
-    traj = convert_session(FIXTURE, agent="cloudthinker")
+    traj = cloudthinker.convert_file(FIXTURE)
     step = traj.steps[1]
     assert step.reasoning_content
     assert [call.function_name for call in step.tool_calls] == [
