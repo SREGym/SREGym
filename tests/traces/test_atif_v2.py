@@ -1,7 +1,8 @@
-"""Tests for the ATIF v2 copy written next to trajectory.json."""
+"""Tests for writing and reading SREGym trajectories as ATIF v2 (trajectory.atif.jsonl)."""
 
 import json
 import shutil
+from datetime import datetime
 from pathlib import Path
 
 import atif
@@ -30,9 +31,13 @@ def _v1_payload(agent: str) -> dict:
 
 
 def _comparable(value):
-    """Drop empty fields. v1 -> v2 -> v1 may write a timestamp in another format, so ignore its spelling."""
+    """Drop empty fields and compare timestamps as times: v2 may write UTC as ``Z`` instead of ``+00:00``."""
     if isinstance(value, dict):
-        return {k: (None if k == "timestamp" else _comparable(v)) for k, v in value.items() if v is not None}
+        return {
+            k: (datetime.fromisoformat(v) if k == "timestamp" and isinstance(v, str) else _comparable(v))
+            for k, v in value.items()
+            if v is not None
+        }
     if isinstance(value, list):
         return [_comparable(v) for v in value]
     return value
@@ -46,39 +51,43 @@ def _run_dir(tmp_path: Path) -> Path:
 
 
 @pytest.mark.parametrize("agent", sorted(AGENT_LOGS))
-def test_v1_to_v2_and_back_loses_nothing(agent):
+def test_v2_file_round_trip_loses_nothing(tmp_path, agent):
     payload = _v1_payload(agent)
-
     doc = atif_v2.to_v2(payload)
-    back = atif.downgrade_to_v1(doc)[0].model_dump(mode="json", exclude_none=True)
+    path = tmp_path / atif_v2.V2_FILENAME
+
+    atif.dump(doc, path)
 
     assert atif.validate_document(doc) == []
-    assert _comparable(back) == _comparable(payload)
+    assert _comparable(atif_v2.load_v1(path)) == _comparable(payload)
 
 
 def test_written_file_marks_the_finished_run_completed(tmp_path):
     run_dir = _run_dir(tmp_path)
 
-    postprocess.write_trajectory(run_dir)
+    out = postprocess.write_trajectory(run_dir)
 
-    records = [json.loads(line) for line in (run_dir / "trajectory.atif.jsonl").read_text().splitlines()]
+    records = [json.loads(line) for line in out.read_text().splitlines()]
     trajectories = [r for r in records if r["type"] == "trajectory"]
     assert [t["trajectory"]["status"] for t in trajectories] == ["completed"]
-    assert sum(r["type"] == "step" for r in records) == len(
-        json.loads((run_dir / "trajectory.json").read_text())["steps"]
-    )
+    assert sum(r["type"] == "step" for r in records) == len(atif_v2.load_v1(out)["steps"])
 
 
-def test_v2_failure_keeps_trajectory_json(tmp_path, monkeypatch):
+def test_write_failure_is_logged_not_raised(tmp_path, monkeypatch):
     run_dir = _run_dir(tmp_path)
 
     def broken_dump(*args, **kwargs):
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr(atif_v2.atif, "dump", broken_dump)
+    monkeypatch.setattr(postprocess.atif, "dump", broken_dump)
 
-    out = postprocess.write_trajectory(run_dir)
+    assert postprocess.write_trajectory(run_dir) is None
+    assert not (run_dir / atif_v2.V2_FILENAME).exists()
 
-    assert out == run_dir / "trajectory.json"
-    assert out.exists()
-    assert not (run_dir / "trajectory.atif.jsonl").exists()
+
+def test_load_v1_rejects_a_v1_file(tmp_path):
+    path = tmp_path / atif_v2.V2_FILENAME
+    path.write_text(json.dumps(_v1_payload("codex")), encoding="utf-8")
+
+    with pytest.raises((ValueError, atif.AtifError)):
+        atif_v2.load_v1(path)

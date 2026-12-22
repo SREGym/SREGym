@@ -8,14 +8,16 @@ from html import unescape
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import atif
 import pytest
 from fastapi.testclient import TestClient
 
+from sregym.traces.atif_v2 import to_v2
 from sregym.viewer.app import PAGE_SIZE, create_app
 from sregym.viewer.browse import campaign_groups, fault_groups
 from sregym.viewer.catalog import Catalog, campaign_path
 
-TRACE = {"run": "fault/run_1/trajectory.json"}
+TRACE = {"run": "fault/run_1/trajectory.atif.jsonl"}
 
 
 def trajectory(name="codex", steps=1, **extra):
@@ -30,10 +32,20 @@ def trajectory(name="codex", steps=1, **extra):
     }
 
 
-def write_trace(root: Path, value=None, relative="fault/run_1/trajectory.json"):
+def write_trace(root: Path, value=None, relative="fault/run_1/trajectory.atif.jsonl"):
+    """
+    Write ``value`` (a v1 trajectory dict) as ATIF v2, the way runs save it.
+
+    Values that are not valid trajectories are written as plain JSON, so tests can
+    check how the viewer handles files it must reject.
+    """
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value or trajectory()), encoding="utf-8")
+    value = value or trajectory()
+    try:
+        atif.dump(to_v2(value), path)
+    except Exception:
+        path.write_text(json.dumps(value), encoding="utf-8")
     return path
 
 
@@ -59,7 +71,7 @@ def client(tmp_path):
 
 
 def test_offline_html_no_javascript_and_read_only(client, tmp_path):
-    path = tmp_path / "fault/run_1/trajectory.json"
+    path = tmp_path / "fault/run_1/trajectory.atif.jsonl"
     before = hashlib.sha256(path.read_bytes()).hexdigest()
     response = client.get("/")
     assert response.status_code == 200
@@ -77,7 +89,7 @@ def test_grades_join_exact_attempt_and_refresh(tmp_path):
     first = write_trace(tmp_path, trajectory(**metadata))
     write_results(first)
     second = write_trace(
-        tmp_path, trajectory(extra={"sregym": {"problem_id": "fault", "run": 2}}), "fault/run_2/trajectory.json"
+        tmp_path, trajectory(extra={"sregym": {"problem_id": "fault", "run": 2}}), "fault/run_2/trajectory.atif.jsonl"
     )
     write_results(second, attempt="2", diagnosis="False", mitigation="True")
     app = create_app(tmp_path)
@@ -86,7 +98,7 @@ def test_grades_join_exact_attempt_and_refresh(tmp_path):
     runs = app.state.catalog.runs()
     assert [(r.diagnosis, r.mitigation) for r in runs] == [("Pass", "Fail"), ("Fail", "Pass")]
     write_results(first, mitigation="", status="incomplete")
-    response = client.get("/", params={"run": "fault/run_1/trajectory.json", "tab": "evaluation"})
+    response = client.get("/", params={"run": "fault/run_1/trajectory.atif.jsonl", "tab": "evaluation"})
     assert "This attempt is incomplete" in response.text
     assert app.state.catalog.runs()[0].mitigation == "Unknown"
     # A CSV with the wrong attempt cannot confer a grade.
@@ -139,7 +151,7 @@ def test_pagination_search_full_text_and_stage_boundary(tmp_path):
     assert "Read the full text" in page
     assert "END_MARKER" not in page
     assert "hidden reasoning" in page
-    full = client.get("/text", params={"run": "fault/run_1/trajectory.json", "field": "message"})
+    full = client.get("/text", params={"run": "fault/run_1/trajectory.atif.jsonl", "field": "message"})
     assert "END_MARKER</pre>" in full.text
     assert full.headers["Content-Type"].startswith("text/html")
     assert "Back to step 1" in full.text
@@ -203,7 +215,7 @@ def test_invalid_trace_is_visible_and_downloadable(tmp_path, malformed):
     page = client.get("/", params=TRACE)
     assert page.status_code == 200
     assert "This trace could not be displayed" in page.text
-    assert client.get("/download", params={"run": "fault/run_1/trajectory.json"}).text == malformed
+    assert client.get("/download", params={"run": "fault/run_1/trajectory.atif.jsonl"}).text == malformed
 
 
 def test_escape_untrusted_content_and_no_outside_reads(tmp_path):
@@ -222,7 +234,7 @@ def test_escape_untrusted_content_and_no_outside_reads(tmp_path):
         assert client.get("/download", params={"run": key}).status_code == 404
     path.unlink()
     path.symlink_to(outside)
-    assert client.get("/download", params={"run": "fault/run_1/trajectory.json"}).status_code == 404
+    assert client.get("/download", params={"run": "fault/run_1/trajectory.atif.jsonl"}).status_code == 404
 
 
 def test_reference_cannot_expose_arbitrary_json(tmp_path):
@@ -245,7 +257,7 @@ def test_image_reference_is_local_and_correct_type(tmp_path):
     client = TestClient(create_app(tmp_path))
     page = client.get("/", params=TRACE).text
     assert "External image not loaded" in page
-    params = {"run": "fault/run_1/trajectory.json", "doc": "", "step": "1", "field": "message", "part": "0"}
+    params = {"run": "fault/run_1/trajectory.atif.jsonl", "doc": "", "step": "1", "field": "message", "part": "0"}
     assert client.get("/image", params=params).status_code == 200
     (image_dir / "picture.png").write_text("SECRET")
     assert client.get("/image", params=params).status_code == 415
@@ -257,7 +269,7 @@ def test_single_arbitrarily_named_file_empty_directory_and_refresh(tmp_path):
     assert 'id="step-1"' in client.get("/").text
     value = trajectory()
     value["steps"][0]["message"] = "UPDATED"
-    path.write_text(json.dumps(value))
+    write_trace(tmp_path, value, "my-trace.json")
     assert "UPDATED" in client.get("/").text
     directory_client = TestClient(create_app(tmp_path))
     assert "No trajectories found" in directory_client.get("/").text
@@ -294,13 +306,15 @@ def test_generated_reader_links_pin_selection_and_jump_to_anchor(client):
     links = [parse_qs(urlsplit(unescape(link)).query) for link in re.findall(r'href="([^"]+)"', page)]
     evaluation = next(link for link in links if link.get("tab") == ["evaluation"])
     assert evaluation["run"] == [TRACE["run"]]
-    response = client.get("/jump", params={"run": "fault/run_1/trajectory.json", "focus": 1}, follow_redirects=False)
+    response = client.get(
+        "/jump", params={"run": "fault/run_1/trajectory.atif.jsonl", "focus": 1}, follow_redirects=False
+    )
     assert response.status_code == 303 and response.headers["location"].endswith("#step-1")
 
 
 def test_campaign_pagination_does_not_open_a_trace(tmp_path):
     for i in range(PAGE_SIZE + 3):
-        write_trace(tmp_path, relative=f"campaign_{i}/codex/fault/run_1/trajectory.json")
+        write_trace(tmp_path, relative=f"campaign_{i}/codex/fault/run_1/trajectory.atif.jsonl")
     client = TestClient(create_app(tmp_path))
     page = client.get("/", params={"run_page": "2"}).text
     assert "Page 2 of 2" in page
@@ -313,14 +327,20 @@ def test_full_text_escapes_markup(client, tmp_path):
     value["steps"][0]["message"] = '<script>alert("x")</script>' + "x" * 10000
     write_trace(tmp_path, value)
     client.get("/")
-    page = client.get("/text", params={"run": "fault/run_1/trajectory.json"}).text
+    page = client.get("/text", params={"run": "fault/run_1/trajectory.atif.jsonl"}).text
     assert "&lt;script&gt;" in page and "<script>" not in page
 
 
 def test_jump_clears_filters_that_could_hide_destination(client):
     response = client.get(
         "/jump",
-        params={"run": "fault/run_1/trajectory.json", "focus": 1, "search": "missing", "role": "user", "q": "fault"},
+        params={
+            "run": "fault/run_1/trajectory.atif.jsonl",
+            "focus": 1,
+            "search": "missing",
+            "role": "user",
+            "q": "fault",
+        },
         follow_redirects=False,
     )
     params = parse_qs(urlsplit(response.headers["location"]).query)
@@ -340,20 +360,21 @@ def test_search_opens_matching_reasoning_and_full_text_preserves_filters(tmp_pat
     assert "search=MATCH" in page
     full = client.get(
         "/text",
-        params={"run": "fault/run_1/trajectory.json", "field": "reasoning", "search": "MATCH", "agent": "codex"},
+        params={"run": "fault/run_1/trajectory.atif.jsonl", "field": "reasoning", "search": "MATCH", "agent": "codex"},
     ).text
     assert "search=MATCH" in full and "agent=codex" in full
 
 
 def test_nested_campaigns_are_not_conflated():
     assert (
-        campaign_path("batch/sol-max/date/codex/fault/run_1/trajectory.json", "fault", "codex") == "batch/sol-max/date"
+        campaign_path("batch/sol-max/date/codex/fault/run_1/trajectory.atif.jsonl", "fault", "codex")
+        == "batch/sol-max/date"
     )
     assert (
-        campaign_path("batch/sol-medium/date/codex/fault/run_1/trajectory.json", "fault", "codex")
+        campaign_path("batch/sol-medium/date/codex/fault/run_1/trajectory.atif.jsonl", "fault", "codex")
         == "batch/sol-medium/date"
     )
-    assert campaign_path("codex/fault/run_1/trajectory.json", "fault", "codex") == "."
+    assert campaign_path("codex/fault/run_1/trajectory.atif.jsonl", "fault", "codex") == "."
     assert campaign_path("my-trace.json", "", "worker") == "."
 
 
@@ -363,7 +384,7 @@ def test_campaign_to_fault_to_attempt_navigation(tmp_path):
             path = write_trace(
                 tmp_path,
                 trajectory(extra={"sregym": {"problem_id": "fault", "run": attempt}}),
-                f"{campaign}/codex/fault/run_{attempt}/trajectory.json",
+                f"{campaign}/codex/fault/run_{attempt}/trajectory.atif.jsonl",
             )
             write_results(path, attempt=str(attempt), mitigation="True" if attempt == 2 else "False")
     app = create_app(tmp_path)
@@ -379,7 +400,7 @@ def test_campaign_to_fault_to_attempt_navigation(tmp_path):
     assert "1 fault/model groups · 3 matching attempts" in faults
     assert faults.count('class="attempt-link ') == 3
     assert "sol-max" not in faults
-    key = f"{campaign}/codex/fault/run_2/trajectory.json"
+    key = f"{campaign}/codex/fault/run_2/trajectory.atif.jsonl"
     reader = client.get("/", params={"run": key}).text
     assert 'id="step-1"' in reader
     assert "Step navigation" in reader and "Recorded attempts" not in reader
@@ -392,7 +413,7 @@ def test_grouping_separates_models_and_sorts_attempts_numerically(tmp_path):
     for attempt, model in ((10, "first"), (2, "first"), (1, "second")):
         value = trajectory(extra={"sregym": {"problem_id": "fault", "run": attempt}})
         value["agent"]["model_name"] = model
-        write_trace(tmp_path, value, f"date/codex/fault/run_{attempt}/trajectory.json")
+        write_trace(tmp_path, value, f"date/codex/fault/run_{attempt}/trajectory.atif.jsonl")
     groups = fault_groups(Catalog(tmp_path).runs())
     assert len(groups) == 2
     assert [run.attempt for run in groups[0]["runs"]] == ["2", "10"]
@@ -403,7 +424,7 @@ def test_browse_filters_counts_unknown_and_incomplete(tmp_path):
         path = write_trace(
             tmp_path,
             trajectory(extra={"sregym": {"problem_id": "fault", "run": attempt}}),
-            f"date/codex/fault/run_{attempt}/trajectory.json",
+            f"date/codex/fault/run_{attempt}/trajectory.atif.jsonl",
         )
         write_results(path, attempt=str(attempt), mitigation=mitigation, status=status)
     app = create_app(tmp_path)
@@ -426,7 +447,7 @@ def test_recent_campaigns_use_recorded_time_not_file_copy_time(tmp_path):
     for campaign, timestamp in (("aaa", "2026-10-08T12:00:00Z"), ("zzz", "2026-10-01T12:00:00Z")):
         value = trajectory(extra={"sregym": {"problem_id": "fault", "run": 1}})
         value["steps"][0]["timestamp"] = timestamp
-        write_trace(tmp_path, value, f"{campaign}/codex/fault/run_1/trajectory.json")
+        write_trace(tmp_path, value, f"{campaign}/codex/fault/run_1/trajectory.atif.jsonl")
     assert [group["key"] for group in campaign_groups(Catalog(tmp_path).runs())] == ["aaa", "zzz"]
 
 
@@ -455,7 +476,7 @@ def test_result_drilldown_and_filter_recovery_keep_exact_scope(tmp_path):
         path = write_trace(
             tmp_path,
             trajectory(extra={"sregym": {"problem_id": fault, "run": 1}}),
-            f"date/codex/{fault}/run_1/trajectory.json",
+            f"date/codex/{fault}/run_1/trajectory.atif.jsonl",
         )
         write_results(path, problem=fault)
     client = TestClient(create_app(tmp_path))
@@ -500,14 +521,14 @@ def test_long_primary_payload_is_bounded_but_full_arguments_remain_available(tmp
     value["steps"][0]["tool_calls"] = [
         {"tool_call_id": "call", "function_name": "Bash", "arguments": {"command": command}}
     ]
-    write_trace(tmp_path, value)
+    path = write_trace(tmp_path, value)
     client = TestClient(create_app(tmp_path))
     page = client.get("/", params=TRACE).text
     assert "TAIL_NOT_PREVIEW" not in page
     assert "Preview ends after 8,000 characters" in page
     full = client.get("/text", params={**TRACE, "step": 1, "field": "arguments-0"}).text
     assert "TAIL_NOT_PREVIEW" in full
-    assert client.get("/download", params=TRACE).json() == value
+    assert client.get("/download", params=TRACE).content == path.read_bytes()
 
 
 def test_recorded_failure_context_does_not_reclassify_incomplete_attempt(tmp_path):
@@ -523,53 +544,27 @@ def test_recorded_failure_context_does_not_reclassify_incomplete_attempt(tmp_pat
     assert 'class="badge fail">Fail' not in page
 
 
-def write_v2_trace(root: Path, value=None, relative="fault/run_1/trajectory.atif.jsonl"):
-    import atif
-
-    from sregym.traces.atif_v2 import to_v2
-
-    path = root / relative
-    path.parent.mkdir(parents=True, exist_ok=True)
-    atif.dump(to_v2(value or trajectory()), path)
-    return path
-
-
-def test_v2_trace_opens_and_downloads_as_is(tmp_path):
-    path = write_v2_trace(tmp_path, trajectory(steps=2))
+def test_download_is_the_v2_file(tmp_path):
+    path = write_trace(tmp_path, trajectory(steps=2))
     client = TestClient(create_app(tmp_path))
-    run = {"run": "fault/run_1/trajectory.atif.jsonl"}
-
-    page = client.get("/", params=run).text
-    download = client.get("/download", params=run)
-
-    assert 'id="step-2"' in page and "Message 2" in page
+    assert 'id="step-2"' in client.get("/", params=TRACE).text
+    download = client.get("/download", params=TRACE)
     assert download.headers["content-type"].startswith("application/x-ndjson")
     assert download.content == path.read_bytes()
 
 
-def test_run_with_both_formats_is_listed_once_and_reads_v2(tmp_path):
-    value = trajectory(extra={"sregym": {"problem_id": "fault", "run": 1}})
-    value["steps"][0]["message"] = "FROM V1"
-    v1_path = write_trace(tmp_path, value)
-    value["steps"][0]["message"] = "FROM V2"
-    write_v2_trace(tmp_path, value)
-    write_results(v1_path)
-
-    runs = Catalog(tmp_path).runs()
-    page = TestClient(create_app(tmp_path)).get("/", params={"run": runs[0].key}).text
-
-    assert [run.key for run in runs] == ["fault/run_1/trajectory.atif.jsonl"]
-    assert runs[0].diagnosis == "Pass"
-    assert "FROM V2" in page and "FROM V1" not in page
+def test_v1_trajectory_json_is_not_listed(tmp_path):
+    legacy = tmp_path / "fault/run_1/trajectory.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps(trajectory()), encoding="utf-8")
+    assert Catalog(tmp_path).runs() == []
 
 
 def test_invalid_v2_trace_is_visible_not_fatal(tmp_path):
-    path = write_v2_trace(tmp_path)
+    path = write_trace(tmp_path)
     path.write_text('{"type": "meta"}\nnot json\n')
-
     runs = Catalog(tmp_path).runs()
-    page = TestClient(create_app(tmp_path)).get("/", params={"run": runs[0].key})
-
+    page = TestClient(create_app(tmp_path)).get("/", params=TRACE)
     assert runs[0].status == "Invalid trace"
     assert page.status_code == 200
     assert "This trace could not be displayed" in page.text
