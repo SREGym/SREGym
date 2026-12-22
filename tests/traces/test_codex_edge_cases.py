@@ -9,9 +9,12 @@ event types, and empty sessions dir.
 import json
 from pathlib import Path
 
+from atif.v2.documents import AtifTrajectoriesDocument
+
 from atif_converter import Trajectory
 from atif_converter.adapters import codex
 from sregym.traces import convert
+from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 
 def _write_session(run_dir: Path, records: list[dict]) -> None:
@@ -236,14 +239,13 @@ def test_real_submission_envelope_is_detected_as_boundary(tmp_path):
         ],
     )
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    sregym = traj.extra["sregym"]
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    sregym = sregym_meta(traj)
     # The diagnosis_submitted_step should be set (step containing the submit output).
     assert "diagnosis_submitted_step" in sregym
     boundary = sregym["diagnosis_submitted_step"]
-    step = next(s for s in traj.steps if s.step_id == boundary)
-    assert step.observation is not None
-    blob = json.dumps([r.content for r in step.observation.results], default=str)
+    step = next(s for s in root_entry(traj).steps if s.step_id == boundary)
+    blob = " ".join(part.text or "" for action in step.actions or [] for part in action.output or [])
     assert "Submission received" in blob
 
 
@@ -264,8 +266,8 @@ def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path):
         ],
     )
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    sregym = traj.extra["sregym"]
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    sregym = sregym_meta(traj)
     # No structured envelope -> no boundary detected.
     assert "diagnosis_submitted_step" not in sregym
 

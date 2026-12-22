@@ -7,6 +7,7 @@ from pathlib import Path
 from atif_converter import Trajectory, detect_agent
 from atif_converter import convert as convert_session
 from sregym.traces import convert
+from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cloudthinker_run" / "cloudthinker_session.json"
 
@@ -59,10 +60,10 @@ def test_agent_step_carries_reasoning_and_attached_tool_results():
 def test_convert_run_dispatches_the_lane_name(tmp_path):
     traj = convert.convert_run(_canonical_run_dir(tmp_path))
     assert traj is not None
-    assert traj.agent.name == "cloudthinker"
-    assert traj.trajectory_id.endswith("cloudthinker_rca/service_port_conflict_hotel_reservation/run_1")
+    assert root_entry(traj).trajectory.agent.name == "cloudthinker"
+    assert root_entry(traj).trajectory_id.endswith("cloudthinker_rca/service_port_conflict_hotel_reservation/run_1")
 
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["application"] == "Hotel Reservation"
     stages = sregym["stages"]
     assert [stage["stage"] for stage in stages] == ["diagnosis", "mitigation"]
@@ -84,8 +85,8 @@ def test_single_stage_session_has_no_diagnosis_boundary(tmp_path):
 
     traj = convert.convert_run(run_dir)
     assert traj is not None
-    assert len(traj.steps) == 2
-    assert "diagnosis_submitted_step" not in traj.extra["sregym"]
+    assert len(root_entry(traj).steps) == 2
+    assert "diagnosis_submitted_step" not in sregym_meta(traj)
 
 
 def test_missing_or_empty_session_is_non_fatal(tmp_path):

@@ -3,9 +3,12 @@
 import json
 from pathlib import Path
 
+from atif.v2.documents import AtifTrajectoriesDocument
+
 from atif_converter import Trajectory
 from atif_converter.adapters import opencode
 from sregym.traces import convert
+from sregym.traces.atif_v2 import sregym_meta
 
 
 def _canonical_run_dir(tmp_path: Path) -> Path:
@@ -204,8 +207,8 @@ def test_submission_envelope_detected_as_boundary(tmp_path):
         ],
     )
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    assert "diagnosis_submitted_step" in traj.extra["sregym"]
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert "diagnosis_submitted_step" in sregym_meta(traj)
 
 
 def test_submission_substring_not_a_boundary(tmp_path):
@@ -222,8 +225,8 @@ def test_submission_substring_not_a_boundary(tmp_path):
         ],
     )
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    assert "diagnosis_submitted_step" not in traj.extra["sregym"]
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert "diagnosis_submitted_step" not in sregym_meta(traj)
 
 
 def test_final_metrics_from_info_tokens(tmp_path):

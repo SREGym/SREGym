@@ -4,6 +4,7 @@ import json
 import shutil
 from pathlib import Path
 
+import atif
 import pytest
 
 from atif_converter import convert
@@ -220,7 +221,8 @@ def test_copilot_telemetry_replaces_stream_totals_without_losing_unreported_fiel
     usage = agent.get_usage_metrics()
     assert usage["input_tokens"] == reported_input
     assert usage["output_tokens"] == 40
-    trajectory = convert_run(run)
+    # Compare against the v1 totals the adapter reported, via the SDK's projection.
+    trajectory = atif.downgrade_to_v1(convert_run(run))[0]
     assert_totals_match(usage, trajectory)
     assert trajectory.final_metrics.total_prompt_tokens == reported_input
 

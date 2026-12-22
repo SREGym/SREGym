@@ -12,6 +12,7 @@ from pathlib import Path
 from atif_converter import Trajectory
 from atif_converter.adapters import claudecode
 from sregym.traces import convert
+from sregym.traces.atif_v2 import sregym_meta
 
 
 def _write_session(run_dir: Path, records: list[dict], *, project: str = "-app") -> None:
@@ -83,7 +84,7 @@ def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path):
     )
     traj = convert.convert_run(run_dir)
     assert traj is not None
-    assert "diagnosis_submitted_step" not in traj.extra["sregym"]
+    assert "diagnosis_submitted_step" not in sregym_meta(traj)
 
 
 def test_real_submission_envelope_is_detected(tmp_path):
@@ -105,7 +106,7 @@ def test_real_submission_envelope_is_detected(tmp_path):
         ],
     )
     traj = convert.convert_run(run_dir)
-    assert traj.extra["sregym"]["diagnosis_submitted_step"] == 1
+    assert sregym_meta(traj)["diagnosis_submitted_step"] == 1
 
 
 def test_no_submission_still_has_complete_sregym_meta(tmp_path):
@@ -119,7 +120,7 @@ def test_no_submission_still_has_complete_sregym_meta(tmp_path):
         [_assistant("m1", [{"type": "text", "text": "thinking..."}], ts="2026-06-29T05:00:00.000Z")],
     )
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["problem_id"] == "p_social_network"
     assert sregym["application"] == "Social Network"
     assert sregym["run"] == 2
