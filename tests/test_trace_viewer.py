@@ -4,6 +4,7 @@ import csv
 import hashlib
 import json
 import re
+from codecs import BOM_UTF8
 from html import unescape
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -83,6 +84,19 @@ def test_unicode_line_separators_in_message_are_not_record_boundaries(tmp_path, 
     assert page.status_code == 200
     assert message in page.text
     assert app.state.catalog.runs()[0].error is None
+    assert client.get("/download", params=TRACE).content == original
+
+
+def test_utf8_bom_does_not_prevent_viewing_or_change_the_download(tmp_path):
+    path = write_trace(tmp_path)
+    original = BOM_UTF8 + path.read_bytes()
+    path.write_bytes(original)
+    client = TestClient(create_app(tmp_path))
+
+    response = client.get("/", params=TRACE)
+
+    assert response.status_code == 200
+    assert "Message 1" in response.text
     assert client.get("/download", params=TRACE).content == original
 
 

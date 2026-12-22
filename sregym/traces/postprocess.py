@@ -25,8 +25,6 @@ import re
 import sys
 from pathlib import Path
 
-import atif
-
 from sregym.traces import atif_v2, convert
 
 logger = logging.getLogger(__name__)
@@ -107,7 +105,7 @@ def write_trajectory(run_dir: Path) -> Path | None:
     out_path = run_dir / OUTPUT_FILENAME
     try:
         doc = atif_v2.to_v2(trajectory.to_json_dict(), outcome=_published_outcome(run_dir))
-        atif.dump(doc, out_path)
+        atif_v2.write_v2(doc, out_path)
     except Exception as exc:  # defensive: an SDK or disk error must not break the run
         logger.warning("Could not write %s: %s", out_path, exc)
         return None

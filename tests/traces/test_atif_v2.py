@@ -94,8 +94,11 @@ def test_written_file_uses_the_matching_attempt_outcome(tmp_path, result, status
     out = postprocess.write_trajectory(run_dir)
 
     doc = atif.load(out)
-    assert [entry.trajectory.status for entry in doc.trajectories] == [status]
-    assert len(doc.trajectories[0].steps) == len(atif_v2.load_v1(out).steps)
+    (root,) = doc.trajectories
+    (preview,) = doc.meta.manifest.trajectories
+    assert preview.trajectory_id == root.trajectory_id
+    assert preview.trajectory.status == root.trajectory.status == status
+    assert len(root.steps) == len(atif_v2.load_v1(out).steps)
 
 
 @pytest.mark.parametrize("malformed", [True, False], ids=["malformed", "duplicate"])
@@ -131,6 +134,9 @@ def test_root_outcome_does_not_mark_subagent_completed():
     assert root_entry.trajectory.status == "completed"
     assert child_entry.trajectory.parent_trajectory_id == "root"
     assert child_entry.trajectory.status == baseline.trajectories[1].trajectory.status
+    assert {entry.trajectory_id: entry.trajectory.status for entry in doc.meta.manifest.trajectories} == {
+        entry.trajectory_id: entry.trajectory.status for entry in doc.trajectories
+    }
 
 
 def test_write_failure_is_logged_not_raised(tmp_path, monkeypatch):
@@ -139,7 +145,7 @@ def test_write_failure_is_logged_not_raised(tmp_path, monkeypatch):
     def broken_dump(*args, **kwargs):
         raise RuntimeError("disk full")
 
-    monkeypatch.setattr(postprocess.atif, "dump", broken_dump)
+    monkeypatch.setattr(atif_v2.atif, "write_records", broken_dump)
 
     assert postprocess.write_trajectory(run_dir) is None
     assert not (run_dir / atif_v2.V2_FILENAME).exists()
@@ -156,6 +162,23 @@ def test_failed_rewrite_leaves_previous_v2_file_readable(tmp_path, monkeypatch):
     monkeypatch.setattr(atif.codec.os, "replace", fail_replace)
 
     assert postprocess.write_trajectory(run_dir) is None
+    assert path.read_bytes() == original
+    assert atif_v2.load_v1(path).steps
+    assert not list(run_dir.glob(".trajectory.atif.jsonl.*.tmp"))
+
+
+@pytest.mark.parametrize("limit", ["max_line_bytes", "max_document_bytes", "max_total_bytes"])
+def test_export_that_exceeds_read_limits_keeps_previous_file(tmp_path, monkeypatch, caplog, limit):
+    run_dir = _run_dir(tmp_path)
+    path = postprocess.write_trajectory(run_dir)
+    original = path.read_bytes()
+    size = max(map(len, original.split(b"\n"))) if limit == "max_line_bytes" else len(original)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(atif_v2, "_READ_LIMITS", atif.ReadLimits(**{limit: size - 1}))
+        assert postprocess.write_trajectory(run_dir) is None
+
+    assert f"{size - 1}-byte limit" in caplog.text
     assert path.read_bytes() == original
     assert atif_v2.load_v1(path).steps
     assert not list(run_dir.glob(".trajectory.atif.jsonl.*.tmp"))
@@ -209,6 +232,57 @@ def test_native_v2_opens_in_the_viewer_and_round_trips_through_the_store(tmp_pat
     assert step.tool_calls[0].arguments == {"component": "frontend"}
     assert step.observation.results[0].content == "All clear"
     assert (step.metrics.prompt_tokens, step.metrics.completion_tokens) == (10, 5)
+
+
+def test_invalid_v2_step_ids_are_rejected_before_projection(tmp_path):
+    payload = _v1_payload("codex")
+    payload["trajectory_id"] = "duplicate-steps"
+    doc = atif_v2.to_v2(payload)
+    steps = doc.trajectories[0].steps
+    steps[1].step_id = steps[0].step_id
+    path = tmp_path / atif_v2.V2_FILENAME
+    atif.dump(doc, path)
+
+    with pytest.raises(ValueError, match="non-contiguous-step-id"):
+        atif_v2.load_v1(path)
+    (run,) = Catalog(tmp_path).runs()
+    assert run.status == "Invalid trace"
+    assert "non-contiguous-step-id" in run.error
+    db = tmp_path / "traces.db"
+    assert store.ingest_trajectory_file(path, db) is None
+    assert not db.exists()
+
+
+def test_large_codex_tool_result_round_trips_through_writer_and_readers(tmp_path):
+    run_dir = tmp_path / "results" / "batch" / "codex" / "test_fault" / "run_1"
+    sessions = run_dir / "sessions" / "fixture"
+    sessions.mkdir(parents=True)
+    output = "x" * (17 * 1024 * 1024)
+    events = [
+        {"type": "session_meta", "payload": {"id": "large-tool-result", "cli_version": "1"}},
+        {
+            "type": "response_item",
+            "payload": {"type": "function_call", "call_id": "1", "name": "read_logs", "arguments": "{}"},
+        },
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "1", "output": output}},
+    ]
+    with (sessions / "session.jsonl").open("w", encoding="utf-8") as stream:
+        for event in events:
+            stream.write(json.dumps(event) + "\n")
+
+    path = postprocess.write_trajectory(run_dir)
+
+    assert path is not None
+    assert 16 * 1024 * 1024 < path.stat().st_size < 64 * 1024 * 1024
+    catalog = Catalog(run_dir)
+    (run,) = catalog.runs()
+    assert run.error is None
+    trajectory = catalog.load(run.key).trajectory
+    db = tmp_path / "trace.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert tid is not None
+    for recovered in (trajectory, store.get(tid, db)):
+        assert recovered.steps[0].observation.results[0].content == output
 
 
 def test_load_v1_rejects_a_v1_file(tmp_path):

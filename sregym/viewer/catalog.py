@@ -133,7 +133,7 @@ class Catalog:
             try:
                 if signature[1] > MAX_FILE_BYTES:
                     raise ValueError("This file exceeds the 64 MiB viewer limit. Download it for external inspection.")
-                text = path.read_text(encoding="utf-8")
+                text = path.read_text(encoding="utf-8-sig")
                 # Unicode line separators inside JSON strings are not record delimiters.
                 record.data = [json.loads(line) for line in text.split("\n") if line.strip()]
                 record.trajectory = load_v1(path)
