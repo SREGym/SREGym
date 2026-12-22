@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, cast
 
-import atif
 from atif.v2.documents import AtifTrajectoriesDocument
 
 from .adapters import claudecode, cloudthinker, codex, copilot, gemini, mini_sre, opencode, stratus
@@ -30,21 +29,18 @@ SUPPORTED_AGENTS: tuple[AgentName, ...] = (
     "stratus",
 )
 
-# The official atif SDK adapters (Claude Code, Codex) and adapters that build v2 natively.
-_V2_CONVERTERS = {
+# Every adapter gives ATIF v2: the official atif SDK adapters (Claude Code, Codex)
+# and the adapters that build v2 natively.
+_CONVERTERS = {
     "claudecode": claudecode.convert_file,
-    "codex": codex.convert_file,
-    "stratus": stratus.convert_file,
     "cloudthinker": cloudthinker.convert_file,
+    "codex": codex.convert_file,
     "copilot": copilot.convert_file,
     "gemini": gemini.convert_file,
-    "opencode": opencode.convert_file,
-}
-# These adapters still build ATIF v1, which convert() upgrades to v2.
-_V1_CONVERTERS = {
     "mini-sre": mini_sre.convert_file,
+    "opencode": opencode.convert_file,
+    "stratus": stratus.convert_file,
 }
-_CONVERTERS = {**_V2_CONVERTERS, **_V1_CONVERTERS}
 
 
 def _require_file(session_file: Path | str) -> Path:
@@ -279,18 +275,8 @@ def convert(
     try:
         if selected == "copilot":
             doc = copilot.convert_file(path, telemetry_files=telemetry, trajectory_id=trajectory_id)
-        elif selected in _V2_CONVERTERS:
-            doc = _V2_CONVERTERS[selected](path, trajectory_id=trajectory_id)
         else:
-            trajectory = _V1_CONVERTERS[selected](path)
-            if trajectory is None:
-                doc = None
-            else:
-                # Set the id on the v1 trajectory itself. An upgrade override would
-                # record that the v1 original had none, and downgrading drops it again.
-                if trajectory_id is not None and not trajectory.trajectory_id:
-                    trajectory.trajectory_id = trajectory_id
-                doc = atif.upgrade_v1(trajectory)
+            doc = _CONVERTERS[selected](path, trajectory_id=trajectory_id)
     except AtifConverterError:
         raise
     except Exception as exc:

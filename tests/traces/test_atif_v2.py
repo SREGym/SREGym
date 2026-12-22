@@ -26,6 +26,7 @@ AGENT_LOGS = {
     "opencode": "opencode_run/sessions/**/*.json",
     "stratus": "stratus_run/*.jsonl",
     "cloudthinker": "cloudthinker_run/*.json",
+    "mini-sre": "mini_sre_run/*.jsonl",
 }
 
 

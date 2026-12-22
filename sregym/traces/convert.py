@@ -28,7 +28,6 @@ from sregym.traces.atif_v2 import SREGYM_EXTENSION, RunOutcome, root_entry, set_
 logger = logging.getLogger(__name__)
 
 # Where the atif SDK keeps a v1 trajectory's ``extra`` after upgrading it.
-_V1_EXTENSION = "com.harborframework.v1"
 
 # Longest-suffix map of problem_id -> canonical application display name.
 # Suffixes mirror the ``app_name=`` keys in
@@ -352,40 +351,14 @@ def convert_run(run_dir: Path | str, *, outcome: RunOutcome | None = None) -> At
         return None
     root = root_entry(doc).trajectory
 
-    # Adapters that still build ATIF v1 leave their metadata in v1 ``extra``,
-    # which the upgrade keeps under the SDK's v1 compatibility extension.
+    # Stratus and CloudThinker keep their stage metadata in their own extension.
+    # SREGym owns the run's metadata, so fold it into SREGym's extension here;
+    # the convert-level meta (path, application, result-JSON submitted) wins.
     extensions = dict(root.extensions or {})
-    legacy = dict(extensions.get(_V1_EXTENSION) or {})
-    adapter_extra = dict(legacy.get("extra") or {})
-
-    # Merge rather than overwrite so an adapter that enriches ``extra.sregym``
-    # (e.g. stratus adds per-stage ``stages``) is not silently wiped. The
-    # convert-level meta (path, application, result-JSON submitted) wins on key
-    # collisions, but adapter-only keys are preserved.
-    adapter_sregym = adapter_extra.pop("sregym", {})
-    if isinstance(adapter_sregym, dict):
-        sregym_meta = {**adapter_sregym, **sregym_meta}
-
-    # The Stratus adapter keeps its stage metadata in its own extension. SREGym
-    # owns the run's metadata, so fold it into SREGym's extension here.
-    stratus_meta = extensions.pop(stratus.STRATUS_EXTENSION, None)
-    if isinstance(stratus_meta, dict):
-        sregym_meta = {**stratus_meta, **sregym_meta}
-
-    # Same for CloudThinker: `stages`, `selection` and the diagnosis boundary
-    # belong to this run's SREGym metadata, not to a second namespace.
-    cloudthinker_meta = extensions.pop(cloudthinker.CLOUDTHINKER_EXTENSION, None)
-    if isinstance(cloudthinker_meta, dict):
-        sregym_meta = {**cloudthinker_meta, **sregym_meta}
-
-    if adapter_extra:
-        legacy["extra"] = adapter_extra
-    else:
-        legacy.pop("extra", None)
-    if legacy:
-        extensions[_V1_EXTENSION] = legacy
-    else:
-        extensions.pop(_V1_EXTENSION, None)
+    for adapter_extension in (stratus.STRATUS_EXTENSION, cloudthinker.CLOUDTHINKER_EXTENSION):
+        adapter_meta = extensions.pop(adapter_extension, None)
+        if isinstance(adapter_meta, dict):
+            sregym_meta = {**adapter_meta, **sregym_meta}
 
     # Boundary detection runs on the assembled trajectory and wins over an
     # adapter's own boundary when a submission is found.
