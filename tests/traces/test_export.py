@@ -11,63 +11,57 @@ import json
 import sqlite3
 
 import pytest
+from atif.v2 import Action, AgentMetadata, ContentPart, ModelMetadata, Step, StepMetrics
 
-from atif_converter import Trajectory
-from sregym.traces import export, store
+from atif_converter.adapters._v2 import build_document
+from sregym.traces import atif_v2, export, store
+
+
+def _doc(trajectory_id, steps, *, agent="stratus", model="opus", problem="p", batch="b1", run=1, cost=None):
+    """A stored-shape v2 document for one run."""
+    meta = {"problem_id": problem, "run": run, "results_path": f"{batch}/{agent}/{problem}/run_{run}"}
+    doc = build_document(
+        steps,
+        agent=AgentMetadata(name=agent, model=ModelMetadata(name=model)),
+        trajectory_id=trajectory_id,
+        extensions={atif_v2.SREGYM_EXTENSION: {**meta, "application": "hotel-reservation", "submitted": True}},
+        totals={"total_cost_usd": cost} if cost is not None else None,
+    )
+    return doc
 
 
 def _make_db(path, runs):
-    """Build a traces.db with the real schema and the given synthetic runs."""
-    store.init_db(path)
-    conn = sqlite3.connect(path)
+    """Build a traces.db through the real store from the given synthetic runs."""
     for r in runs:
-        conn.execute(
-            """INSERT INTO trajectories
-               (trajectory_id, schema_version, agent_name, model_name, problem_id,
-                application, batch, run, num_steps, total_prompt_tokens,
-                total_completion_tokens, total_cost_usd, submitted)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (
-                r["id"],
-                "1.0",
-                r.get("agent", "stratus"),
-                r.get("model", "opus"),
-                r["problem"],
-                r.get("app", "hotel-reservation"),
-                r.get("batch", "b1"),
-                r.get("run", 1),
-                len(r["steps"]),
-                sum(s.get("pt", 0) for s in r["steps"]),
-                sum(s.get("ct", 0) for s in r["steps"]),
-                r.get("cost", 1.0),
-                1,
-            ),
-        )
+        steps = []
         for i, s in enumerate(r["steps"], start=1):
-            cur = conn.execute(
-                """INSERT INTO steps
-                   (trajectory_id, step_id, timestamp, source, prompt_tokens,
-                    completion_tokens, cost_usd, message)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                (
-                    r["id"],
-                    i,
-                    s["ts"],
-                    s.get("source", "assistant"),
-                    s.get("pt", 0),
-                    s.get("ct", 0),
-                    s.get("cost"),
-                    s.get("msg", "hi"),
-                ),
-            )
-            for seq, tool in enumerate(s.get("tools", []), start=1):
-                conn.execute(
-                    """INSERT INTO tool_calls (step_pk, seq, tool_call_id, function_name, arguments)
-                       VALUES (?,?,?,?,?)""",
-                    (cur.lastrowid, seq, f"tc{seq}", tool, '{"a":1}'),
+            actions = [
+                Action(action_id=f"tc{i}-{seq}", name=tool, arguments={"a": 1})
+                for seq, tool in enumerate(s.get("tools", []), start=1)
+            ]
+            steps.append(
+                Step(
+                    step_id=i,
+                    source=s.get("source", "agent"),
+                    start_time=s["ts"],
+                    content=[ContentPart(type="text", text=s.get("msg", "hi"))],
+                    actions=actions,
+                    metrics=StepMetrics(
+                        input_tokens=s.get("pt", 0), output_tokens=s.get("ct", 0), cost_usd=s.get("cost")
+                    ),
                 )
-    conn.commit()
-    conn.close()
+            )
+        store.upsert(
+            _doc(
+                r["id"],
+                steps,
+                agent=r.get("agent", "stratus"),
+                problem=r["problem"],
+                run=r.get("run", 1),
+                cost=r.get("cost", 1.0),
+            ),
+            path,
+        )
     return path
 
 
@@ -145,10 +139,10 @@ def test_step_frac_spans_zero_to_one_regardless_of_length(db):
 
 def test_cumulative_tokens_are_monotonic_and_match_the_total(db):
     steps = [s for s in _rows(db, "steps") if s["trajectory_id"] == "traj-a"]
-    cum = [s["cum_prompt_tokens"] for s in steps]
+    cum = [s["cum_input_tokens"] for s in steps]
     assert cum == sorted(cum)
     run = next(r for r in _rows(db, "runs") if r["trajectory_id"] == "traj-a")
-    assert cum[-1] == run["total_prompt_tokens"]
+    assert cum[-1] == run["total_input_tokens"]
 
 
 def test_null_per_step_cost_stays_zero_rather_than_being_invented(db):
@@ -160,21 +154,21 @@ def test_null_per_step_cost_stays_zero_rather_than_being_invented(db):
 def test_tools_table_has_one_row_per_call(db):
     tools = _rows(db, "tools")
     assert len(tools) == 3  # get_logs, kubectl, submit
-    assert {t["function_name"] for t in tools} == {"get_logs", "kubectl", "submit"}
+    assert {t["name"] for t in tools} == {"get_logs", "kubectl", "submit"}
     # Tool calls carry the run-relative offset so they can be pinned on a timeline.
     assert all(t["offset_s"] is not None for t in tools)
 
 
 def test_steps_carry_pipe_joined_tool_names(db):
     steps = _rows(db, "steps")
-    multi = next(s for s in steps if s["tool_call_count"] == 2)
-    assert multi["tool_names"] == "kubectl|submit"
+    multi = next(s for s in steps if s["action_count"] == 2)
+    assert multi["action_names"] == "kubectl|submit"
 
 
 def test_run_summary_counts_distinct_tools(db):
     a = next(r for r in _rows(db, "runs") if r["trajectory_id"] == "traj-a")
-    assert a["tool_call_count"] == 3
-    assert a["distinct_tool_count"] == 3
+    assert a["action_count"] == 3
+    assert a["distinct_action_count"] == 3
 
 
 def test_filters_narrow_the_export(db):
@@ -251,39 +245,35 @@ def test_cli_rejects_a_missing_database(tmp_path):
 
 
 def test_cli_exports_binary_json_from_the_real_store(tmp_path):
-    parts = [
-        {"type": "text", "text": "look at café"},
-        {"type": "image", "source": {"media_type": "image/png", "path": "screen.png"}},
-    ]
+    image = ContentPart.model_validate({"type": "image", "source": {"media_type": "image/png", "path": "screen.png"}})
     arguments = {"cmd": "printf café"}
-    trajectory = Trajectory.model_validate(
-        {
-            "schema_version": "ATIF-v1.7",
-            "trajectory_id": "binary-json",
-            "agent": {"name": "codex", "version": "1.0"},
-            "steps": [
-                {"step_id": 1, "source": "user", "message": parts},
-                {
-                    "step_id": 2,
-                    "source": "agent",
-                    "message": "checking",
-                    "tool_calls": [{"tool_call_id": "c1", "function_name": "shell", "arguments": arguments}],
-                },
-            ],
-        }
-    )
+    steps = [
+        Step(step_id=1, source="user", content=[ContentPart(type="text", text="look at café"), image]),
+        Step(step_id=2, source="user", content=[image]),
+        Step(
+            step_id=3,
+            source="agent",
+            content=[ContentPart(type="text", text="checking"), ContentPart(type="action", action_id="c1")],
+            actions=[Action(action_id="c1", name="shell", arguments=arguments)],
+        ),
+    ]
     db = tmp_path / "traces.db"
-    store.upsert(trajectory, db)
+    store.upsert(_doc("binary-json", steps, agent="codex"), db)
     before = db.read_bytes()
     out = tmp_path / "export"
 
     assert export.main(["--db", str(db), "--out-dir", str(out)]) == 0
 
     with (out / "steps.csv").open(newline="") as handle:
-        steps = list(csv.DictReader(handle))
+        rows = list(csv.DictReader(handle))
     with (out / "tools.csv").open(newline="") as handle:
         tools = list(csv.DictReader(handle))
-    assert int(steps[0]["message_chars"]) == len(json.dumps(parts))
+    # Text parts are measured as text; a step with no text falls back to its content JSON.
+    assert [int(row["text_chars"]) for row in rows] == [
+        len("look at café"),
+        len(json.dumps([image.model_dump(mode="json", exclude_none=True)])),
+        len("checking"),
+    ]
     assert int(tools[0]["arguments_chars"]) == len(json.dumps(arguments, ensure_ascii=False, separators=(",", ":")))
     assert (out / "runs.csv").exists()
     assert db.read_bytes() == before
@@ -292,35 +282,26 @@ def test_cli_exports_binary_json_from_the_real_store(tmp_path):
 @pytest.mark.parametrize(
     ("timestamps", "duration", "offsets"),
     [
-        (["2026-09-08T10:00:00", "2026-09-08T10:00:30Z"], None, [0.0, None]),
-        (["2026-09-08T10:00:00Z", "2026-09-08T10:00:30"], None, [0.0, None]),
-        (["2026-09-08T10:00:00Z", "2026-09-08T10:00:15", "2026-09-08T10:00:30Z"], 30.0, [0.0, None, 30.0]),
+        # v2 requires RFC 3339 times with a timezone, so a naive time can't reach the store.
+        (["2026-09-08T10:00:00Z", "2026-09-08T10:00:30Z"], 30.0, [0.0, 30.0]),
         (["2026-09-08T10:00:00+02:00", "2026-09-08T08:00:30Z"], 30.0, [0.0, 30.0]),
-        (["2026-09-08T10:00:00", "2026-09-08T10:00:30"], 30.0, [0.0, 30.0]),
         ([None, "2026-09-08T10:00:00Z", "2026-09-08T10:00:30Z"], 30.0, [None, 0.0, 30.0]),
         ([None, None], None, [None, None]),
     ],
 )
 def test_export_handles_timestamp_variants(tmp_path, timestamps, duration, offsets):
-    trajectory = Trajectory.model_validate(
-        {
-            "schema_version": "ATIF-v1.7",
-            "trajectory_id": "timestamps",
-            "agent": {"name": "codex", "version": "1.0"},
-            "steps": [
-                {
-                    "step_id": index,
-                    "source": "agent",
-                    "timestamp": timestamp,
-                    "message": "checking",
-                    "tool_calls": [{"tool_call_id": f"c{index}", "function_name": "shell", "arguments": {}}],
-                }
-                for index, timestamp in enumerate(timestamps, start=1)
-            ],
-        }
-    )
+    steps = [
+        Step(
+            step_id=index,
+            source="agent",
+            start_time=timestamp,
+            content=[ContentPart(type="text", text="checking")],
+            actions=[Action(action_id=f"c{index}", name="shell", arguments={})],
+        )
+        for index, timestamp in enumerate(timestamps, start=1)
+    ]
     db = tmp_path / "traces.db"
-    store.upsert(trajectory, db)
+    store.upsert(_doc("timestamps", steps, agent="codex"), db)
 
     assert _rows(db, "runs")[0]["duration_s"] == duration
     assert [row["offset_s"] for row in _rows(db, "steps")] == offsets

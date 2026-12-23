@@ -14,10 +14,13 @@ Three tables, because they answer different questions:
     fraction handles runs of different lengths.
 
 ``tools``
-    One row per tool call, for asking how two runs went about the same problem
-    differently.
+    One row per action (a tool call and its output), for asking how two runs
+    went about the same problem differently.
 
-Cumulative columns (``cum_cost_usd``, ``cum_prompt_tokens``, ...) are
+Column names follow ATIF v2 (``input_tokens``, ``output_tokens``,
+``cache_read_tokens``, ...), the same names the store's tables use.
+
+Cumulative columns (``cum_cost_usd``, ``cum_input_tokens``, ...) are
 precomputed rather than left to the plotting tool, because a running total is
 the one transform every graphing front-end makes awkward and every comparison
 of "where did the budget go" needs.
@@ -55,18 +58,21 @@ RUN_COLUMNS = (
     "model_name",
     "batch",
     "run",
+    "status",
     "submitted",
     "diagnosis_submitted_step",
     "num_steps",
     "first_step_ts",
     "last_step_ts",
     "duration_s",
-    "total_prompt_tokens",
-    "total_completion_tokens",
-    "total_cached_tokens",
+    "total_input_tokens",
+    "total_output_tokens",
+    "total_cache_read_tokens",
+    "total_cache_write_tokens",
+    "total_reasoning_tokens",
     "total_cost_usd",
-    "tool_call_count",
-    "distinct_tool_count",
+    "action_count",
+    "distinct_action_count",
     "ingested_at",
 )
 
@@ -79,17 +85,18 @@ STEP_COLUMNS = (
     "step_frac",
     "source",
     "model_name",
-    "llm_call_count",
-    "prompt_tokens",
-    "completion_tokens",
-    "cached_tokens",
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
     "cost_usd",
-    "cum_prompt_tokens",
-    "cum_completion_tokens",
+    "cum_input_tokens",
+    "cum_output_tokens",
     "cum_cost_usd",
-    "tool_call_count",
-    "tool_names",
-    "message_chars",
+    "action_count",
+    "action_names",
+    "text_chars",
 )
 
 TOOL_COLUMNS = (
@@ -98,8 +105,9 @@ TOOL_COLUMNS = (
     "step_id",
     "offset_s",
     "seq",
-    "function_name",
-    "tool_call_id",
+    "name",
+    "action_id",
+    "errored",
     "arguments_chars",
 )
 
@@ -172,28 +180,33 @@ def _select_trajectories(
 def _steps_for(conn: sqlite3.Connection, trajectory_id: str) -> list[sqlite3.Row]:
     return list(
         conn.execute(
-            "SELECT *, json(message_parts) AS message_parts_json FROM steps WHERE trajectory_id = ? ORDER BY step_id",
+            "SELECT *, json(content) AS content_json FROM steps WHERE trajectory_id = ? ORDER BY seq",
             (trajectory_id,),
         )
     )
 
 
-def _tool_calls_for(conn: sqlite3.Connection, step_pk: int) -> list[sqlite3.Row]:
+def _actions_for(conn: sqlite3.Connection, step_pk: int) -> list[sqlite3.Row]:
     return list(
         conn.execute(
-            "SELECT *, json(arguments) AS arguments_json FROM tool_calls WHERE step_pk = ? ORDER BY seq", (step_pk,)
+            "SELECT *, json(arguments) AS arguments_json FROM actions WHERE step_pk = ? ORDER BY seq", (step_pk,)
         )
     )
 
 
-def _message_chars(row: sqlite3.Row) -> int:
-    text = row["message"] or ""
-    if not text and row["message_parts_json"]:
-        try:
-            text = json.dumps(json.loads(row["message_parts_json"]))
-        except (json.JSONDecodeError, TypeError):
-            text = str(row["message_parts_json"])
-    return len(text)
+def _text_chars(row: sqlite3.Row) -> int:
+    """Length of the step's text parts, or of its whole content when it has no text (images, data)"""
+    if row["text"]:
+        return len(row["text"])
+    if not row["content_json"]:
+        return 0
+    try:
+        content = json.loads(row["content_json"])
+    except (json.JSONDecodeError, TypeError):
+        return len(str(row["content_json"]))
+    # References to the step's own actions are counted in the tools table.
+    other = [part for part in content if not (isinstance(part, dict) and part.get("type") == "action")]
+    return len(json.dumps(other)) if other else 0
 
 
 def iter_rows(
@@ -213,15 +226,14 @@ def iter_rows(
         for traj in _select_trajectories(conn, **filters):
             key = _run_key(traj)
             steps = _steps_for(conn, traj["trajectory_id"])
-            times = [_parse_ts(s["timestamp"]) for s in steps]
+            times = [_parse_ts(s["start_time"]) for s in steps]
             known = [t for t in times if t is not None]
             first, last = (known[0], known[-1]) if known else (None, None)
             duration = _elapsed_seconds(first, last)
             last_index = max(len(steps) - 1, 1)
 
-            # Tool calls are needed for both the runs summary and the per-step
-            # rows, so gather once.
-            per_step_tools = {s["id"]: _tool_calls_for(conn, s["id"]) for s in steps}
+            # Actions are needed for both the runs summary and the per-step rows.
+            per_step_tools = {s["id"]: _actions_for(conn, s["id"]) for s in steps}
 
             if table == "runs":
                 all_tools = [t for calls in per_step_tools.values() for t in calls]
@@ -235,28 +247,31 @@ def iter_rows(
                     "model_name": traj["model_name"],
                     "batch": traj["batch"],
                     "run": traj["run"],
+                    "status": traj["status"],
                     "submitted": traj["submitted"],
                     "diagnosis_submitted_step": traj["diagnosis_submitted_step"],
                     "num_steps": traj["num_steps"],
                     "first_step_ts": first.isoformat() if first else None,
                     "last_step_ts": last.isoformat() if last else None,
                     "duration_s": round(duration, 3) if duration is not None else None,
-                    "total_prompt_tokens": traj["total_prompt_tokens"],
-                    "total_completion_tokens": traj["total_completion_tokens"],
-                    "total_cached_tokens": traj["total_cached_tokens"],
+                    "total_input_tokens": traj["total_input_tokens"],
+                    "total_output_tokens": traj["total_output_tokens"],
+                    "total_cache_read_tokens": traj["total_cache_read_tokens"],
+                    "total_cache_write_tokens": traj["total_cache_write_tokens"],
+                    "total_reasoning_tokens": traj["total_reasoning_tokens"],
                     "total_cost_usd": traj["total_cost_usd"],
-                    "tool_call_count": len(all_tools),
-                    "distinct_tool_count": len({t["function_name"] for t in all_tools}),
+                    "action_count": len(all_tools),
+                    "distinct_action_count": len({t["name"] for t in all_tools}),
                     "ingested_at": traj["ingested_at"],
                 }
                 continue
 
-            cum_prompt = cum_completion = 0
+            cum_input = cum_output = 0
             cum_cost = 0.0
             for index, (step, ts) in enumerate(zip(steps, times, strict=True)):
                 offset = _elapsed_seconds(first, ts)
-                cum_prompt += step["prompt_tokens"] or 0
-                cum_completion += step["completion_tokens"] or 0
+                cum_input += step["input_tokens"] or 0
+                cum_output += step["output_tokens"] or 0
                 cum_cost += step["cost_usd"] or 0.0
                 tools = per_step_tools[step["id"]]
 
@@ -265,24 +280,25 @@ def iter_rows(
                         "run_key": key,
                         "trajectory_id": traj["trajectory_id"],
                         "step_id": step["step_id"],
-                        "ts": step["timestamp"],
+                        "ts": step["start_time"],
                         "offset_s": round(offset, 3) if offset is not None else None,
                         "step_frac": round(index / last_index, 4),
                         "source": step["source"],
                         "model_name": step["model_name"],
-                        "llm_call_count": step["llm_call_count"],
-                        "prompt_tokens": step["prompt_tokens"],
-                        "completion_tokens": step["completion_tokens"],
-                        "cached_tokens": step["cached_tokens"],
+                        "input_tokens": step["input_tokens"],
+                        "output_tokens": step["output_tokens"],
+                        "cache_read_tokens": step["cache_read_tokens"],
+                        "cache_write_tokens": step["cache_write_tokens"],
+                        "reasoning_tokens": step["reasoning_tokens"],
                         "cost_usd": step["cost_usd"],
-                        "cum_prompt_tokens": cum_prompt,
-                        "cum_completion_tokens": cum_completion,
+                        "cum_input_tokens": cum_input,
+                        "cum_output_tokens": cum_output,
                         "cum_cost_usd": round(cum_cost, 6),
-                        "tool_call_count": len(tools),
+                        "action_count": len(tools),
                         # Pipe-joined: commas would need quoting in CSV and this
                         # column is read by humans and split by scripts.
-                        "tool_names": "|".join(t["function_name"] or "" for t in tools),
-                        "message_chars": _message_chars(step),
+                        "action_names": "|".join(t["name"] or "" for t in tools),
+                        "text_chars": _text_chars(step),
                     }
                 else:  # tools
                     for tool in tools:
@@ -292,8 +308,9 @@ def iter_rows(
                             "step_id": step["step_id"],
                             "offset_s": round(offset, 3) if offset is not None else None,
                             "seq": tool["seq"],
-                            "function_name": tool["function_name"],
-                            "tool_call_id": tool["tool_call_id"],
+                            "name": tool["name"],
+                            "action_id": tool["action_id"],
+                            "errored": tool["errored"],
                             "arguments_chars": len(tool["arguments_json"] or ""),
                         }
 
