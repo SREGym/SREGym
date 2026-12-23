@@ -177,11 +177,12 @@ def _select_trajectories(
     return list(conn.execute(sql, params))
 
 
-def _steps_for(conn: sqlite3.Connection, trajectory_id: str) -> list[sqlite3.Row]:
+def _steps_for(conn: sqlite3.Connection, root_trajectory_id: str, trajectory_id: str) -> list[sqlite3.Row]:
     return list(
         conn.execute(
-            "SELECT *, json(content) AS content_json FROM steps WHERE trajectory_id = ? ORDER BY seq",
-            (trajectory_id,),
+            "SELECT *, json(content) AS content_json FROM steps "
+            "WHERE root_trajectory_id = ? AND trajectory_id = ? ORDER BY seq",
+            (root_trajectory_id, trajectory_id),
         )
     )
 
@@ -225,7 +226,7 @@ def iter_rows(
     with closing(_connect(db_path)) as conn:
         for traj in _select_trajectories(conn, **filters):
             key = _run_key(traj)
-            steps = _steps_for(conn, traj["trajectory_id"])
+            steps = _steps_for(conn, traj["root_trajectory_id"], traj["trajectory_id"])
             times = [_parse_ts(s["start_time"]) for s in steps]
             known = [t for t in times if t is not None]
             first, last = (known[0], known[-1]) if known else (None, None)

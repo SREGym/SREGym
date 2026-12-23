@@ -83,14 +83,16 @@ def _sample(trajectory_id="t1", *, problem_id=PROBLEM, agent="codex", submitted=
     return doc
 
 
-def _with_subagent(trajectory_id="root"):
+def _with_subagent(trajectory_id="root", *, child_id=None):
     doc = _sample(trajectory_id)
     root = atif_v2.root_entry(doc)
     child = TrajectoryWithSteps(
         session_id=root.session_id,
-        trajectory_id=f"{trajectory_id}/sub-1",
+        trajectory_id=child_id or f"{trajectory_id}/sub-1",
         trajectory=Trajectory(parent_trajectory_id=trajectory_id, agent=AgentMetadata(name="sub")),
-        steps=[Step(step_id=1, source="agent", content=[ContentPart(type="text", text="sub work")])],
+        steps=[
+            Step(step_id=1, source="agent", content=[ContentPart(type="text", text=f"sub work for {trajectory_id}")])
+        ],
     )
     doc.trajectories.append(child)
     return doc
@@ -169,6 +171,40 @@ def test_subagent_rows_round_trip(tmp_path):
     assert store.stats(db)["total"] == 1
 
 
+def test_subagent_ids_are_scoped_to_their_document(tmp_path):
+    db = tmp_path / "traces.db"
+    first = _with_subagent("run-a", child_id="worker")
+    second = _with_subagent("run-b", child_id="worker")
+    store.upsert(first, db)
+    store.upsert(second, db)
+
+    assert _json(store.get("run-a", db)) == _json(first)
+    assert _json(store.get("run-b", db)) == _json(second)
+    assert _json(store.get("worker", db, root_trajectory_id="run-b")) == _json(second)
+    assert store.get("worker", db, root_trajectory_id="missing") is None
+    with pytest.raises(ValueError, match="root_trajectory_id"):
+        store.get("worker", db)
+
+    store.upsert(_sample("run-a"), db)
+    assert _json(store.get("run-b", db)) == _json(second)
+    assert _json(store.get("worker", db)) == _json(second)
+
+
+def test_document_root_cannot_replace_another_documents_subagent(tmp_path):
+    db = tmp_path / "traces.db"
+    first = _with_subagent("run-a", child_id="worker")
+    second = _sample("worker")
+    store.upsert(first, db)
+    store.upsert(second, db)
+    store.upsert(second, db)
+
+    assert _json(store.get("run-a", db)) == _json(first)
+    assert _json(store.get("worker", db)) == _json(second)
+    assert _json(store.get("worker", db, root_trajectory_id="run-a")) == _json(first)
+    with store.connect(db) as conn:
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
 def test_root_with_a_parent_in_another_file_is_still_a_root(tmp_path):
     db = tmp_path / "traces.db"
     doc = _sample("child-run")
@@ -242,6 +278,20 @@ def test_old_v1_database_is_refused_not_wiped(tmp_path):
         store.init_db(db)
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0] == 1
+
+
+def test_old_v2_database_is_refused_not_wiped(tmp_path):
+    db = tmp_path / "traces.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("PRAGMA user_version = 2")
+        conn.execute("CREATE TABLE trajectories (trajectory_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO trajectories VALUES ('old-run')")
+
+    with pytest.raises(store.OldLayoutError, match="Delete it"):
+        store.init_db(db)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT trajectory_id FROM trajectories").fetchone()[0] == "old-run"
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 def test_cli_ingest_list_stats(tmp_path, capsys):

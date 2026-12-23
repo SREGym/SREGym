@@ -16,15 +16,14 @@ Design:
 * Every other v2 field goes into a per-row ``rest`` JSONB column, so the store
   is lossless without a column for each of v2's many optional fields. ``get()``
   rebuilds the whole v2 document from the columns plus ``rest``.
-* Subagent trajectories in the same file are their own rows, linked by
-  ``parent_trajectory_id`` and to the file's root by ``root_trajectory_id``.
-* Idempotent: the root ``trajectory_id`` (the canonical results path) is the key
-  of a file; re-ingesting deletes its rows via ``ON DELETE CASCADE`` and
-  re-inserts, so a rerun is a clean replace.
+* Each file is a document. Its trajectory IDs are scoped to that document;
+  a subagent ID from one file can also appear in another file.
+* Idempotent: re-ingesting replaces only the document identified by its root ID
+  (the canonical results path). Its old rows are removed via ``ON DELETE CASCADE``.
 
 The DB is a derived, rebuildable index -- the ``trajectory.atif.jsonl`` files remain
-the source of truth. A DB from before v2 (``tool_calls`` table) is refused with a
-message to delete it and ingest again; it is never wiped silently.
+the source of truth. Older database layouts are refused with a message to
+delete the database and ingest again; they are never wiped silently.
 
 Usage::
 
@@ -62,16 +61,21 @@ DEFAULT_DB_PATH = Path("traces.db")
 # ``--db`` flag.
 CLI_DEFAULT_DB_PATH = Path("results") / DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS documents (
+    root_trajectory_id       TEXT NOT NULL PRIMARY KEY,
+    schema_version           TEXT NOT NULL,
+    document                 JSONB NOT NULL   -- meta and sessions, without trajectories
+);
+
 CREATE TABLE IF NOT EXISTS trajectories (
-    trajectory_id            TEXT PRIMARY KEY,
-    root_trajectory_id       TEXT NOT NULL REFERENCES trajectories(trajectory_id) ON DELETE CASCADE,
+    trajectory_id            TEXT NOT NULL,
+    root_trajectory_id       TEXT NOT NULL REFERENCES documents(root_trajectory_id) ON DELETE CASCADE,
     parent_trajectory_id     TEXT,               -- can name a trajectory in another file
     seq                      INTEGER NOT NULL,   -- order in the file
     session_id               TEXT,
-    schema_version           TEXT NOT NULL,
     status                   TEXT,
     agent_name               TEXT,
     agent_version            TEXT,
@@ -98,13 +102,14 @@ CREATE TABLE IF NOT EXISTS trajectories (
     agent_extensions         JSONB,
     final_metrics_extensions JSONB,
     rest                     JSONB NOT NULL,
-    document                 JSONB,              -- root row only: the file's meta and sessions
-    ingested_at              TEXT NOT NULL DEFAULT (datetime('now'))
+    ingested_at              TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (root_trajectory_id, trajectory_id)
 );
 
 CREATE TABLE IF NOT EXISTS steps (
     id                 INTEGER PRIMARY KEY,
-    trajectory_id      TEXT NOT NULL REFERENCES trajectories(trajectory_id) ON DELETE CASCADE,
+    root_trajectory_id TEXT NOT NULL,
+    trajectory_id      TEXT NOT NULL,
     seq                INTEGER NOT NULL,
     step_id            INTEGER NOT NULL,
     source             TEXT NOT NULL,
@@ -124,7 +129,9 @@ CREATE TABLE IF NOT EXISTS steps (
     metrics_extensions JSONB,
     extensions         JSONB,
     rest               JSONB NOT NULL,
-    UNIQUE (trajectory_id, step_id)
+    FOREIGN KEY (root_trajectory_id, trajectory_id)
+        REFERENCES trajectories(root_trajectory_id, trajectory_id) ON DELETE CASCADE,
+    UNIQUE (root_trajectory_id, trajectory_id, step_id)
 );
 
 CREATE TABLE IF NOT EXISTS actions (
@@ -142,12 +149,11 @@ CREATE TABLE IF NOT EXISTS actions (
     rest        JSONB NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_traj_root    ON trajectories(root_trajectory_id);
+CREATE INDEX IF NOT EXISTS idx_traj_id      ON trajectories(trajectory_id);
 CREATE INDEX IF NOT EXISTS idx_traj_problem ON trajectories(problem_id);
 CREATE INDEX IF NOT EXISTS idx_traj_agent   ON trajectories(agent_name);
 CREATE INDEX IF NOT EXISTS idx_traj_app     ON trajectories(application);
 CREATE INDEX IF NOT EXISTS idx_traj_parent  ON trajectories(parent_trajectory_id);
-CREATE INDEX IF NOT EXISTS idx_steps_traj   ON steps(trajectory_id);
 CREATE INDEX IF NOT EXISTS idx_steps_source ON steps(source);
 CREATE INDEX IF NOT EXISTS idx_act_step     ON actions(step_pk);
 CREATE INDEX IF NOT EXISTS idx_act_name     ON actions(name);
@@ -217,7 +223,7 @@ _BOOL_COLUMNS = {"errored"}
 
 
 class OldLayoutError(RuntimeError):
-    """The database was built by the v1 store and has to be rebuilt."""
+    """The database was built with an older layout and has to be rebuilt."""
 
 
 @dataclass(frozen=True)
@@ -225,6 +231,7 @@ class TrajectorySummary:
     """Lightweight row view for listings (no full payload)."""
 
     trajectory_id: str
+    root_trajectory_id: str
     agent: str | None
     problem_id: str | None
     application: str | None
@@ -234,11 +241,17 @@ class TrajectorySummary:
     total_cost_usd: float | None
 
 
-def _check_layout(conn: sqlite3.Connection, db_path: Path | str) -> None:
-    old = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tool_calls'").fetchone()
-    if old is not None:
+def check_layout(conn: sqlite3.Connection, db_path: Path | str) -> None:
+    """Refuse a known older layout without modifying the database."""
+    tables = {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('tool_calls', 'trajectories', 'documents')"
+        )
+    }
+    if "tool_calls" in tables or ("trajectories" in tables and "documents" not in tables):
         raise OldLayoutError(
-            f"{db_path} uses the old ATIF v1 layout. Delete it and run "
+            f"{db_path} uses an old trace database layout. Delete it and run "
             "`python -m sregym.traces.store ingest results/` again to rebuild it from the trajectory files."
         )
 
@@ -250,7 +263,7 @@ def connect(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connectio
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
-        _check_layout(conn, db_path)
+        check_layout(conn, db_path)
         conn.executescript(_SCHEMA)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         yield conn
@@ -387,8 +400,6 @@ def _insert_trajectory(
     *,
     root_id: str,
     seq: int,
-    schema_version: str,
-    document: dict[str, Any] | None,
 ) -> None:
     """Insert one trajectory with its steps and actions."""
     trajectory = _model_json(entry.trajectory)
@@ -398,7 +409,7 @@ def _insert_trajectory(
         entry_rest.pop(key, None)
 
     sregym = {}
-    if document is not None:
+    if entry.trajectory_id == root_id:
         sregym = _json_compatible((entry.trajectory.extensions or {}).get(atif_v2.SREGYM_EXTENSION))
         if not isinstance(sregym, dict):
             sregym = {}
@@ -411,7 +422,6 @@ def _insert_trajectory(
             "root_trajectory_id": root_id,
             "seq": seq,
             "session_id": entry.session_id,
-            "schema_version": schema_version,
             **columns,
             "problem_id": sregym.get("problem_id"),
             "application": sregym.get("application"),
@@ -422,14 +432,13 @@ def _insert_trajectory(
             "diagnosis_submitted_step": sregym.get("diagnosis_submitted_step"),
             "num_steps": len(entry.steps),
             "rest": {"entry": entry_rest, "trajectory": trajectory},
-            "document": document,
         },
     )
     for step_seq, step in enumerate(entry.steps):
-        _insert_step(conn, entry.trajectory_id, step_seq, step)
+        _insert_step(conn, root_id, entry.trajectory_id, step_seq, step)
 
 
-def _insert_step(conn: sqlite3.Connection, trajectory_id: str, seq: int, step: Step) -> None:
+def _insert_step(conn: sqlite3.Connection, root_id: str, trajectory_id: str, seq: int, step: Step) -> None:
     data = _model_json(step)
     # Actions get their own rows. An empty list stays as a marker so "no actions"
     # and "actions: []" both rebuild exactly.
@@ -440,6 +449,7 @@ def _insert_step(conn: sqlite3.Connection, trajectory_id: str, seq: int, step: S
         conn,
         "steps",
         {
+            "root_trajectory_id": root_id,
             "trajectory_id": trajectory_id,
             "seq": seq,
             **columns,
@@ -473,23 +483,19 @@ def upsert(doc: AtifTrajectoriesDocument, db_path: Path | str = DEFAULT_DB_PATH)
     root = atif_v2.root_entry(doc)
     document = _model_json(doc)
     document.pop("trajectories", None)
-    schema_version = doc.meta.schema_version
     with connect(db_path) as conn:
-        # Delete-then-insert (rows cascade from the root) so a rerun is a clean replace.
-        conn.execute("DELETE FROM trajectories WHERE root_trajectory_id = ?", (root.trajectory_id,))
-        conn.execute("DELETE FROM trajectories WHERE trajectory_id = ?", (root.trajectory_id,))
-        # The root goes first: every other row references it.
-        ordered = [root] + [entry for entry in doc.trajectories if entry is not root]
-        positions = {id(entry): n for n, entry in enumerate(doc.trajectories)}
-        for entry in ordered:
-            _insert_trajectory(
-                conn,
-                entry,
-                root_id=root.trajectory_id,
-                seq=positions[id(entry)],
-                schema_version=schema_version,
-                document=document if entry is root else None,
-            )
+        conn.execute("DELETE FROM documents WHERE root_trajectory_id = ?", (root.trajectory_id,))
+        _insert(
+            conn,
+            "documents",
+            {
+                "root_trajectory_id": root.trajectory_id,
+                "schema_version": doc.meta.schema_version,
+                "document": document,
+            },
+        )
+        for seq, entry in enumerate(doc.trajectories):
+            _insert_trajectory(conn, entry, root_id=root.trajectory_id, seq=seq)
     return root.trajectory_id
 
 
@@ -522,7 +528,7 @@ def ingest_tree(root: Path | str, db_path: Path | str = DEFAULT_DB_PATH) -> list
 
 # --- Read path (rows -> v2 document) ----------------------------------------
 
-_TRAJECTORY_COLUMNS = ["trajectory_id", "session_id", "rest", *_TRAJECTORY_PATHS]
+_TRAJECTORY_COLUMNS = ["root_trajectory_id", "trajectory_id", "session_id", "rest", *_TRAJECTORY_PATHS]
 _STEP_COLUMNS = ["id", "rest", *_STEP_PATHS]
 _ACTION_COLUMNS = ["rest", *_ACTION_PATHS]
 
@@ -535,7 +541,8 @@ def _build_entry(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         _put(trajectory, path, value)
     steps = []
     for step_row in conn.execute(
-        _select("steps", _STEP_COLUMNS) + " WHERE trajectory_id = ? ORDER BY seq", (row["trajectory_id"],)
+        _select("steps", _STEP_COLUMNS) + " WHERE root_trajectory_id = ? AND trajectory_id = ? ORDER BY seq",
+        (row["root_trajectory_id"], row["trajectory_id"]),
     ):
         step = _join(step_row, _STEP_PATHS)
         actions = [
@@ -553,22 +560,33 @@ def _build_entry(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     return entry
 
 
-def get(trajectory_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> AtifTrajectoriesDocument | None:
-    """Rebuild the v2 document that holds ``trajectory_id`` (a root or a subagent).
+def get(
+    trajectory_id: str, db_path: Path | str = DEFAULT_DB_PATH, *, root_trajectory_id: str | None = None
+) -> AtifTrajectoriesDocument | None:
+    """Rebuild a document by its root ID or an unambiguous subagent ID.
 
-    The document is reassembled from the rows, not from a stored copy of the
-    file, and validated by the SDK's v2 models.
+    Pass ``root_trajectory_id`` to look up an ID within a specific document.
+    An unqualified lookup prefers a root and raises if multiple subagents match.
     """
     with connect(db_path) as conn:
-        found = conn.execute(
-            "SELECT root_trajectory_id FROM trajectories WHERE trajectory_id = ?", (trajectory_id,)
-        ).fetchone()
-        if found is None:
+        conn.execute("BEGIN")  # Read the document and its rows from one snapshot.
+        sql = "SELECT root_trajectory_id FROM trajectories WHERE trajectory_id = ?"
+        if root_trajectory_id is not None:
+            found = conn.execute(sql + " AND root_trajectory_id = ?", (trajectory_id, root_trajectory_id)).fetchall()
+        else:
+            found = conn.execute(
+                sql + " ORDER BY (root_trajectory_id = trajectory_id) DESC LIMIT 2", (trajectory_id,)
+            ).fetchall()
+        if not found:
             return None
-        root_id = found["root_trajectory_id"]
+        root_id = found[0]["root_trajectory_id"]
+        if len(found) > 1 and root_id != trajectory_id:
+            raise ValueError(
+                f"Trajectory ID {trajectory_id!r} appears in multiple documents; specify root_trajectory_id."
+            )
         document = _load(
             conn.execute(
-                "SELECT json(document) AS document FROM trajectories WHERE trajectory_id = ?", (root_id,)
+                "SELECT json(document) AS document FROM documents WHERE root_trajectory_id = ?", (root_id,)
             ).fetchone()["document"]
         )
         rows = conn.execute(
@@ -617,7 +635,7 @@ def query(
 
     where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
     sql = (
-        "SELECT trajectory_id, agent_name, problem_id, application, run, submitted, "
+        "SELECT trajectory_id, root_trajectory_id, agent_name, problem_id, application, run, submitted, "
         "num_steps, total_cost_usd FROM trajectories" + where + " ORDER BY problem_id, agent_name, run"
     )
     with connect(db_path) as conn:
@@ -625,6 +643,7 @@ def query(
     return [
         TrajectorySummary(
             trajectory_id=r["trajectory_id"],
+            root_trajectory_id=r["root_trajectory_id"],
             agent=r["agent_name"],
             problem_id=r["problem_id"],
             application=r["application"],
