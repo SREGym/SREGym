@@ -111,13 +111,13 @@ def test_withheld_step_counts_are_visible_and_do_not_inflate_totals(tmp_path):
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid is not None
-    stored = store.get(tid, db)
+    stored = atif_v2.root_entry(store.get(tid, db))
     first, second = stored.steps
-    assert first.metrics.cached_tokens is None
-    assert first.metrics.extra[TOKENS_EXTENSION] == withheld
-    assert second.metrics.cached_tokens == 5
+    assert first.metrics.cache_read_tokens is None
+    assert first.metrics.extensions[TOKENS_EXTENSION] == withheld
+    assert second.metrics.cache_read_tokens == 5
     (row,) = export.iter_rows(db, "runs")
-    assert row["total_cached_tokens"] == 5
+    assert row["total_cache_read_tokens"] == 5
 
     app = create_app(path)
     (run,) = app.state.catalog.runs()
@@ -141,11 +141,11 @@ def test_withheld_reported_totals_are_visible_without_becoming_totals(tmp_path):
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid is not None
-    final = store.get(tid, db).final_metrics
-    assert final.total_prompt_tokens == 10
-    assert final.total_cached_tokens is None
+    final = atif_v2.root_entry(store.get(tid, db)).trajectory.final_metrics
+    assert final.total_input_tokens == 10
+    assert final.total_cache_read_tokens is None
     assert final.total_cost_usd is None
-    assert final.extra[TOKENS_EXTENSION] == {
+    assert final.extensions[TOKENS_EXTENSION] == {
         "unpromoted_total_cache_read_tokens": 50,
         "unpromoted_total_cost_usd": -1.25,
     }

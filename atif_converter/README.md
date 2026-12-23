@@ -96,3 +96,14 @@ uv run atif migrate path/to/run_1/trajectory.json --to v2 -o path/to/run_1/traje
 ```
 
 The command keeps the original file. It does not need the raw agent logs.
+
+### Rebuild an older trace index
+
+The trace store does not update an older `results/traces.db` in place. Once
+active runs have finished, move that database aside as a backup. Convert any
+remaining v1 trajectories you want to include, then rebuild the index from the
+v2 files:
+
+```sh
+uv run python -m sregym.traces.store ingest results/
+```

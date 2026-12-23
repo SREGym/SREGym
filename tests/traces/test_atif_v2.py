@@ -3,11 +3,11 @@
 import csv
 import json
 import shutil
-from datetime import datetime
 from pathlib import Path
 
 import atif
 import pytest
+from atif.v1 import Trajectory as V1Trajectory
 from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
 from atif.v2.models import AgentMetadata, DocumentMeta, Step, Trajectory
 
@@ -41,36 +41,11 @@ def _v1_payload(agent: str) -> dict:
     return trajectory.to_json_dict()
 
 
-def _comparable(value):
-    """Drop empty fields and compare timestamps as times: v2 may write UTC as ``Z`` instead of ``+00:00``."""
-    if isinstance(value, dict):
-        return {
-            k: (datetime.fromisoformat(v) if k == "timestamp" and isinstance(v, str) else _comparable(v))
-            for k, v in value.items()
-            if v is not None
-        }
-    if isinstance(value, list):
-        return [_comparable(v) for v in value]
-    return value
-
-
 def _run_dir(tmp_path: Path) -> Path:
     run_dir = tmp_path / "results" / "0629_1125" / "claudecode" / "service_port_conflict_hotel_reservation" / "run_1"
     run_dir.parent.mkdir(parents=True)
     shutil.copytree(FIXTURES / "claudecode_run", run_dir)
     return run_dir
-
-
-@pytest.mark.parametrize("agent", sorted(AGENT_LOGS))
-def test_v2_file_round_trip_loses_nothing(tmp_path, agent):
-    payload = _v1_payload(agent)
-    doc = atif_v2.to_v2(payload)
-    path = tmp_path / atif_v2.V2_FILENAME
-
-    atif.dump(doc, path)
-
-    assert atif.validate_document(doc) == []
-    assert _comparable(atif_v2.load_v1(path).to_json_dict()) == _comparable(payload)
 
 
 @pytest.mark.parametrize("agent", sorted(AGENT_LOGS))
@@ -85,19 +60,19 @@ def test_converted_v2_document_survives_write_and_read(tmp_path, agent):
 
 
 @pytest.mark.parametrize(
-    ("agent", "call_count", "reasoning", "cache_write"),
+    ("agent", "reasoning", "cache_write"),
     [
-        ("claudecode", 13, None, 17710),
-        ("codex", 21, 2942, None),
-        ("copilot", 0, None, None),
-        ("gemini", 35, 6748, None),
-        ("opencode", 13, 2388, 0),
-        ("stratus", 22, None, None),
-        ("cloudthinker", 2, None, None),
-        ("mini-sre", 4, 20, None),
+        ("claudecode", None, 17710),
+        ("codex", 2942, None),
+        ("copilot", None, None),
+        ("gemini", 6748, None),
+        ("opencode", 2388, 0),
+        ("stratus", None, None),
+        ("cloudthinker", None, None),
+        ("mini-sre", 20, None),
     ],
 )
-def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, call_count, reasoning, cache_write):
+def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, reasoning, cache_write):
     path = tmp_path / atif_v2.V2_FILENAME
     doc = _v2_doc(agent)
     atif_v2.write_v2(doc, path)
@@ -105,28 +80,29 @@ def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, call_co
     catalog = Catalog(tmp_path)
     (run,) = catalog.runs()
     assert run.error is None
-    projection = catalog.load(run.key).trajectory
+    shown = catalog.load(run.key).document
+    assert atif.dumps(shown) == atif.dumps(atif_v2.load_v2(path))
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid
     stored = store.get(tid, db)
     assert stored is not None
-    assert stored.to_json_dict() == projection.to_json_dict()
-    step_rows = list(export.iter_rows(db, "steps"))
-    assert sum(row["llm_call_count"] or 0 for row in step_rows) == call_count
-    assert all(row["llm_call_count"] is None for row in step_rows if row["source"] != "agent")
-    assert stored.final_metrics is not None
-    extra = stored.final_metrics.extra or {}
-    assert extra.get("reasoning_tokens") == reasoning
-    assert extra.get("cache_write_tokens") == cache_write
+    assert atif.dumps(stored) == atif.dumps(atif_v2.load_v2(path))
+    stored_root = atif_v2.root_entry(stored).trajectory
+    namespace = f"org.sregym.{agent.replace('-', '_')}"
+    (run_row,) = export.iter_rows(db, "runs")
+    assert (run_row["total_reasoning_tokens"], run_row["total_cache_write_tokens"]) == (reasoning, cache_write)
+    assert stored_root.final_metrics is not None
+    assert stored_root.final_metrics.total_reasoning_tokens == reasoning
+    assert stored_root.final_metrics.total_cache_write_tokens == cache_write
     if agent == "mini-sre":
-        step = next(step for step in projection.steps if step.source == "agent")
-        assert json.loads(field_value(step, "extra"))["stage"] == "diagnosis"
-        assert stored.extra["mini_sre"]["stages"][0]["stage"] == "diagnosis"
-        assert stored.agent.extra["protocol"] == "mini"
-        assert step.observation.results[0].extra["exit_code"] == 0
+        step = next(step for step in atif_v2.root_entry(shown).steps if step.source == "agent")
+        assert json.loads(field_value(step, "extensions"))[namespace]["stage"] == "diagnosis"
+        assert stored_root.extensions[namespace]["stages"][0]["stage"] == "diagnosis"
+        assert stored_root.agent.extensions[namespace]["protocol"] == "mini"
+        assert step.actions[0].extensions[namespace]["exit_code"] == 0
     if agent == "copilot":
-        assert extra["copilot_result"]["exitCode"] == 0
+        assert stored_root.extensions[namespace]["result"]["exitCode"] == 0
 
 
 def test_forked_codex_rollout_passes_through_writer_and_reader(tmp_path):
@@ -194,7 +170,7 @@ def test_written_file_uses_the_matching_attempt_outcome(tmp_path, result, status
     (preview,) = doc.meta.manifest.trajectories
     assert preview.trajectory_id == root.trajectory_id
     assert preview.trajectory.status == root.trajectory.status == status
-    assert len(root.steps) == len(atif_v2.load_v1(out).steps)
+    assert len(root.steps) == len(atif_v2.root_entry(atif_v2.load_v2(out)).steps)
 
 
 @pytest.mark.parametrize("malformed", [True, False], ids=["malformed", "duplicate"])
@@ -222,8 +198,9 @@ def test_root_outcome_does_not_mark_subagent_completed():
         },
     ]
 
-    baseline = atif_v2.to_v2(root)
-    doc = atif_v2.to_v2(root, outcome="completed")
+    baseline = atif.upgrade_v1(V1Trajectory.model_validate(root))
+    doc = atif.upgrade_v1(V1Trajectory.model_validate(root))
+    atif_v2.set_outcome(doc, "completed")
 
     assert len(doc.trajectories) == 2
     root_entry, child_entry = doc.trajectories
@@ -259,7 +236,7 @@ def test_failed_rewrite_leaves_previous_v2_file_readable(tmp_path, monkeypatch):
 
     assert postprocess.write_trajectory(run_dir) is None
     assert path.read_bytes() == original
-    assert atif_v2.load_v1(path).steps
+    assert atif_v2.root_entry(atif_v2.load_v2(path)).steps
     assert not list(run_dir.glob(".trajectory.atif.jsonl.*.tmp"))
 
 
@@ -271,12 +248,12 @@ def test_export_that_exceeds_read_limits_keeps_previous_file(tmp_path, monkeypat
     size = max(map(len, original.split(b"\n"))) if limit == "max_line_bytes" else len(original)
 
     with monkeypatch.context() as patch:
-        patch.setattr(atif_v2, "_READ_LIMITS", atif.ReadLimits(**{limit: size - 1}))
+        patch.setattr(atif_v2, "READ_LIMITS", atif.ReadLimits(**{limit: size - 1}))
         assert postprocess.write_trajectory(run_dir) is None
 
     assert f"{size - 1}-byte limit" in caplog.text
     assert path.read_bytes() == original
-    assert atif_v2.load_v1(path).steps
+    assert atif_v2.root_entry(atif_v2.load_v2(path)).steps
     assert not list(run_dir.glob(".trajectory.atif.jsonl.*.tmp"))
 
 
@@ -316,31 +293,28 @@ def test_native_v2_opens_in_the_viewer_and_round_trips_through_the_store(tmp_pat
     catalog = Catalog(tmp_path)
     (run,) = catalog.runs()
     assert run.error is None
-    projection = catalog.load(run.key).trajectory
-    assert projection.schema_version == "ATIF-v1.8"
+    assert atif.dumps(catalog.load(run.key).document) == atif.dumps(atif.load(path))
 
     db = tmp_path / "traces.db"
     assert store.ingest_trajectory_file(path, db) == "native"
     stored = store.get("native", db)
-    assert stored.to_json_dict() == projection.to_json_dict()
-    (step,) = stored.steps
-    assert step.message == "Read the logs"
-    assert step.tool_calls[0].arguments == {"component": "frontend"}
-    assert step.observation.results[0].content == "All clear"
-    assert (step.metrics.prompt_tokens, step.metrics.completion_tokens) == (10, 5)
+    assert atif.dumps(stored) == atif.dumps(atif.load(path))
+    (step,) = atif_v2.root_entry(stored).steps
+    assert step.content[0].text == "Read the logs"
+    assert step.actions[0].arguments == {"component": "frontend"}
+    assert step.actions[0].output[0].text == "All clear"
+    assert (step.metrics.input_tokens, step.metrics.output_tokens) == (10, 5)
 
 
-def test_invalid_v2_step_ids_are_rejected_before_projection(tmp_path):
-    payload = _v1_payload("codex")
-    payload["trajectory_id"] = "duplicate-steps"
-    doc = atif_v2.to_v2(payload)
+def test_invalid_v2_step_ids_are_rejected(tmp_path):
+    doc = _v2_doc("codex")
     steps = doc.trajectories[0].steps
     steps[1].step_id = steps[0].step_id
     path = tmp_path / atif_v2.V2_FILENAME
     atif.dump(doc, path)
 
     with pytest.raises(ValueError, match="non-contiguous-step-id"):
-        atif_v2.load_v1(path)
+        atif_v2.load_v2(path)
     (run,) = Catalog(tmp_path).runs()
     assert run.status == "Invalid trace"
     assert "non-contiguous-step-id" in run.error
@@ -373,20 +347,20 @@ def test_large_codex_tool_result_round_trips_through_writer_and_readers(tmp_path
     catalog = Catalog(run_dir)
     (run,) = catalog.runs()
     assert run.error is None
-    trajectory = catalog.load(run.key).trajectory
+    shown = catalog.load(run.key).document
     db = tmp_path / "trace.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid is not None
-    for recovered in (trajectory, store.get(tid, db)):
-        assert recovered.steps[0].observation.results[0].content == output
+    assert atif_v2.root_entry(shown).steps[0].actions[0].output[0].text == output
+    assert atif_v2.root_entry(store.get(tid, db)).steps[0].actions[0].output[0].text == output
 
 
-def test_load_v1_rejects_a_v1_file(tmp_path):
+def test_load_v2_rejects_a_v1_file(tmp_path):
     path = tmp_path / atif_v2.V2_FILENAME
     path.write_text(json.dumps(_v1_payload("codex")), encoding="utf-8")
 
     with pytest.raises((ValueError, atif.AtifError)):
-        atif_v2.load_v1(path)
+        atif_v2.load_v2(path)
 
 
 # Run-directory name (the agent the suite launched) -> fixture folder.
@@ -416,5 +390,5 @@ def test_store_ingests_written_runs(tmp_path, agent):
 
     assert stored_id == f"0629_1125/{agent}/{problem}/run_1"
     stored = store.get(stored_id, db)
-    assert stored.extra["sregym"]["problem_id"] == problem
-    assert len(stored.steps) == len(atif.load(out).trajectories[0].steps)
+    assert atif_v2.sregym_meta(stored)["problem_id"] == problem
+    assert atif.dumps(stored) == atif.dumps(atif.load(out))

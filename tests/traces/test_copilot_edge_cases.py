@@ -8,7 +8,7 @@ import pytest
 
 from atif_converter.adapters import copilot
 from atif_converter.adapters._v2 import TOKENS_EXTENSION
-from sregym.traces import export, postprocess, store
+from sregym.traces import atif_v2, export, postprocess, store
 
 
 def _steps(doc):
@@ -287,11 +287,11 @@ def test_cli_totals_exclude_out_of_bounds_usage(tmp_path, attached):
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid is not None
-    stored = store.get(tid, db).final_metrics
-    assert stored.total_cached_tokens == 5
-    assert stored.extra[TOKENS_EXTENSION]["withheld_cli_usage"] == [withheld]
+    stored = atif_v2.root_entry(store.get(tid, db)).trajectory.final_metrics
+    assert stored.total_cache_read_tokens == 5
+    assert stored.extensions[TOKENS_EXTENSION]["withheld_cli_usage"] == [withheld]
     (row,) = export.iter_rows(db, "runs")
-    assert row["total_cached_tokens"] == 5
+    assert row["total_cache_read_tokens"] == 5
 
 
 @pytest.mark.parametrize("valid_span", [True, False])

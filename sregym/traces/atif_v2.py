@@ -2,11 +2,8 @@
 Read and write SREGym trajectories as ATIF v2 (``trajectory.atif.jsonl``).
 
 v2 stores one JSON record per line. SREGym's run metadata lives in the root
-trajectory's ``org.sregym`` extension. Adapters that still build ATIF v1 are
-upgraded with ``to_v2``, which uses the official ``atif`` SDK.
-
-``load_v1`` projects v2 onto the SDK's v1 models for the trace store
-and viewer. The original v2 file remains the source of truth.
+trajectory's ``org.sregym`` extension. The adapters in ``atif_converter`` build
+v2 directly, and the trace store and viewer read it with ``load_v2``.
 """
 
 from collections.abc import Iterator
@@ -14,24 +11,36 @@ from pathlib import Path
 from typing import Any, Literal
 
 import atif
-from atif.v1 import Trajectory
+from atif.v2 import Trajectory
 from atif.v2.documents import AtifTrajectoriesDocument
 from atif.v2.records import AtifRecord
 
 from atif_converter.adapters._v2 import root_entry as root_entry
-from sregym.traces._v1_compat import preserve_native_fields
 
 V2_FILENAME = "trajectory.atif.jsonl"
 # SREGym's own run metadata (problem, run, grade, stages) on the root trajectory.
 SREGYM_EXTENSION = "org.sregym"
+_V1_EXTENSION = "com.harborframework.v1"
 RunOutcome = Literal["completed", "failed"]
 # A single result can take up most of the viewer's existing 64 MiB file budget.
-_READ_LIMITS = atif.ReadLimits(max_line_bytes=64 * 1024 * 1024)
+READ_LIMITS = atif.ReadLimits(max_line_bytes=64 * 1024 * 1024)
 
 
 def sregym_meta(doc: AtifTrajectoriesDocument) -> dict[str, Any]:
     """SREGym's run metadata from the root trajectory, or an empty dict."""
-    return dict((root_entry(doc).trajectory.extensions or {}).get(SREGYM_EXTENSION) or {})
+    return trajectory_metadata(root_entry(doc).trajectory)
+
+
+def trajectory_metadata(trajectory: Trajectory) -> dict[str, Any]:
+    """Read native metadata or the legacy extra preserved by the SDK's v2 migration."""
+    extensions = trajectory.extensions or {}
+    if SREGYM_EXTENSION in extensions:
+        metadata = extensions[SREGYM_EXTENSION]
+    else:
+        legacy = extensions.get(_V1_EXTENSION)
+        extra = legacy.get("extra") if isinstance(legacy, dict) else None
+        metadata = extra.get("sregym") if isinstance(extra, dict) else None
+    return dict(metadata) if isinstance(metadata, dict) else {}
 
 
 def set_outcome(doc: AtifTrajectoriesDocument, outcome: RunOutcome | None) -> None:
@@ -47,23 +56,16 @@ def set_outcome(doc: AtifTrajectoriesDocument, outcome: RunOutcome | None) -> No
                 break
 
 
-def to_v2(payload: dict[str, Any], *, outcome: RunOutcome | None = None) -> AtifTrajectoriesDocument:
-    """Upgrade v1 to v2 and record the root outcome when it is known."""
-    doc = atif.upgrade_v1(Trajectory.model_validate(payload))
-    set_outcome(doc, outcome)
-    return doc
-
-
 def write_v2(doc: AtifTrajectoriesDocument, path: Path) -> None:
     """Write atomically, within the size limits used by the readers."""
-    document_limit = min(_READ_LIMITS.max_document_bytes, _READ_LIMITS.max_total_bytes)
+    document_limit = min(READ_LIMITS.max_document_bytes, READ_LIMITS.max_total_bytes)
 
     def checked_records() -> Iterator[AtifRecord]:
         total = 0
         for line, record in enumerate(doc.to_records(), 1):
             size = len(atif.dump_record(record))
-            if size > _READ_LIMITS.max_line_bytes:
-                raise ValueError(f"ATIF record on line {line} exceeds the {_READ_LIMITS.max_line_bytes}-byte limit")
+            if size > READ_LIMITS.max_line_bytes:
+                raise ValueError(f"ATIF record on line {line} exceeds the {READ_LIMITS.max_line_bytes}-byte limit")
             total += size + 1  # The SDK adds a newline after each record.
             if total > document_limit:
                 raise ValueError(f"ATIF document exceeds the {document_limit}-byte limit")
@@ -72,30 +74,18 @@ def write_v2(doc: AtifTrajectoriesDocument, path: Path) -> None:
     atif.write_records(checked_records(), path, atomic=True)
 
 
-def load_v1(path: Path) -> Trajectory:
+def load_v2(path: Path) -> AtifTrajectoriesDocument:
     """
-    Read a ``trajectory.atif.jsonl`` and return the SDK's v1 projection.
+    Read and validate a ``trajectory.atif.jsonl`` with one root trajectory.
 
-    Raises ``ValueError`` or ``atif.AtifError`` when the file is invalid or
-    does not hold exactly one top-level v2 trajectory.
+    Raises ``ValueError`` or ``atif.AtifError`` when the file is invalid, is not
+    a v2 trajectory document, or does not hold exactly one root trajectory.
     """
-    doc = atif.load(path, limits=_READ_LIMITS)
+    doc = atif.load(path, unknown="preserve", limits=READ_LIMITS)
     if not isinstance(doc, AtifTrajectoriesDocument):
         raise ValueError("Only ATIF v2 trajectory documents are supported.")
-    # Downgrading can repair invalid source records, such as duplicate step IDs.
     for finding in atif.validate_document(doc):
         if finding.severity == atif.Severity.ERROR:
             raise ValueError(f"Invalid ATIF v2 trajectory: {finding.rule_id}")
-    preserve_native_fields(doc)
-    trajectories = atif.downgrade_to_v1(doc)
-    if len(trajectories) != 1:
-        raise ValueError(f"The file holds {len(trajectories)} top-level trajectories, expected one.")
-    trajectory = trajectories[0]
-    extensions = root_entry(doc).trajectory.extensions or {}
-    extra = dict(trajectory.extra or {})
-    if mini_sre := extensions.get("org.sregym.mini_sre"):
-        extra["mini_sre"] = mini_sre
-    if meta := extensions.get(SREGYM_EXTENSION):
-        extra["sregym"] = meta
-    trajectory.extra = extra or trajectory.extra
-    return trajectory
+    root_entry(doc)  # raises ValueError unless there is exactly one root
+    return doc

@@ -193,13 +193,12 @@ def test_final_metrics_use_reported_cumulative_usage(tmp_path, earlier_count, re
 
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
-    stored = store.get(tid, db)
-    final = stored.final_metrics
+    final = root_entry(store.get(tid, db)).trajectory.final_metrics
     assert (
-        final.total_prompt_tokens,
-        final.total_completion_tokens,
-        final.total_cached_tokens,
-        (final.extra or {}).get("reasoning_tokens"),
+        final.total_input_tokens,
+        final.total_output_tokens,
+        final.total_cache_read_tokens,
+        final.total_reasoning_tokens,
     ) == expected
 
 
