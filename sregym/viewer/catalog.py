@@ -9,10 +9,10 @@ from threading import RLock
 from typing import Any
 
 import atif
-from atif.v1 import Trajectory
+from atif.v2 import AtifTrajectoriesDocument
 from pydantic import ValidationError
 
-from sregym.traces.atif_v2 import V2_FILENAME, load_v1
+from sregym.traces.atif_v2 import V2_FILENAME, load_v2, root_entry, sregym_meta
 
 MAX_FILE_BYTES = 64 * 1024 * 1024
 
@@ -21,7 +21,7 @@ MAX_FILE_BYTES = 64 * 1024 * 1024
 class Record:
     path: Path
     data: dict[str, Any] | list[dict[str, Any]] | None = None
-    trajectory: Trajectory | None = None
+    document: AtifTrajectoriesDocument | None = None
     error: str | None = None
 
 
@@ -61,9 +61,12 @@ def grade(value: str | None) -> str:
     return {"true": "Pass", "1": "Pass", "false": "Fail", "0": "Fail"}.get(normalized, "Unknown")
 
 
-def sregym_metadata(trajectory: Trajectory) -> dict[str, Any]:
-    value = (trajectory.extra or {}).get("sregym", {})
-    return value if isinstance(value, dict) else {}
+def sregym_metadata(document: AtifTrajectoriesDocument) -> dict[str, Any]:
+    """SREGym's run metadata (``org.sregym`` on the root trajectory), or an empty dict."""
+    try:
+        return sregym_meta(document)
+    except ValueError:
+        return {}
 
 
 def read_evaluation(path: Path, problem: str, attempt: str, root: Path) -> tuple[dict[str, str], str]:
@@ -103,7 +106,6 @@ class Catalog:
         self.root = source if source.is_dir() else source.parent
         self.single_file = source if source.is_file() else None
         self._allowed: set[str] = set()
-        self._references: set[str] = set()
         self._documents: OrderedDict[str, tuple[tuple, Record]] = OrderedDict()
         self._summaries: dict[str, tuple[tuple, Run]] = {}
         self._lock = RLock()
@@ -136,16 +138,13 @@ class Catalog:
                 text = path.read_text(encoding="utf-8-sig")
                 # Unicode line separators inside JSON strings are not record delimiters.
                 record.data = [json.loads(line) for line in text.split("\n") if line.strip()]
-                record.trajectory = load_v1(path)
+                record.document = load_v2(path)
             except (OSError, UnicodeError, ValueError, RecursionError, atif.AtifError) as exc:
                 if isinstance(exc, ValidationError):
                     errors = exc.errors(include_input=False, include_url=False)
                     record.error = "ATIF validation failed: " + json.dumps(errors[:5], ensure_ascii=False, default=str)
                 else:
                     record.error = str(exc)
-            # External references must be valid ATIF, not an arbitrary JSON file.
-            if key in self._references and not record.trajectory:
-                raise FileNotFoundError("The referenced file is not a supported ATIF trajectory.")
             self._documents[key] = signature, record
             while len(self._documents) > 4:
                 self._documents.popitem(last=False)
@@ -163,7 +162,7 @@ class Catalog:
                     key = path.relative_to(self.root).as_posix()
                     self._allowed.add(key)
                     keys.append(key)
-            self._allowed.intersection_update(set(keys) | self._references)
+            self._allowed.intersection_update(keys)
             for stale in self._summaries.keys() - set(keys):
                 del self._summaries[stale]
             result = []
@@ -180,19 +179,20 @@ class Catalog:
                         continue
                     record = self.load(key)
                     run = Run(key, path.parent.name if path.name == V2_FILENAME else path.name)
-                    if record.trajectory:
-                        trajectory = record.trajectory
-                        metadata = sregym_metadata(trajectory)
+                    if record.document:
+                        root = root_entry(record.document)
+                        agent = root.trajectory.agent
+                        metadata = sregym_metadata(record.document)
                         problem = str(metadata.get("problem_id") or "")
                         attempt = str(metadata.get("run") or "")
                         run.name = problem or run.name
                         run.attempt = attempt
-                        run.agent = trajectory.agent.name
-                        run.model = trajectory.agent.model_name or "Unknown"
+                        run.agent = (agent.name if agent else None) or "Unknown"
+                        run.model = (agent.model.name if agent and agent.model else None) or "Unknown"
                         run.campaign = campaign_path(key, problem, run.agent)
                         run.application = str(metadata.get("application") or "")
-                        run.steps = len(trajectory.steps)
-                        run.started_at = str(next((s.timestamp for s in trajectory.steps if s.timestamp), ""))
+                        run.steps = len(root.steps)
+                        run.started_at = str(next((s.start_time for s in root.steps if s.start_time), ""))
                         run.evaluation, run.evaluation_note = read_evaluation(path, problem, attempt, self.root)
                         run.diagnosis = grade(run.evaluation.get("Diagnosis.success"))
                         run.mitigation = grade(run.evaluation.get("Mitigation.success"))
@@ -207,26 +207,3 @@ class Catalog:
                     # A run can disappear while the user refreshes a campaign directory.
                     continue
             return result
-
-    def reference(self, owner: Path, value: str) -> str | None:
-        """Register only supported local ATIF references. Never fetch remote content."""
-        if "://" in value:
-            return None
-        with self._lock:
-            path = (owner.parent / value).resolve()
-            if not path.is_relative_to(self.root) or not path.is_file():
-                return None
-            key = path.relative_to(self.root).as_posix()
-            was_allowed = key in self._allowed
-            self._allowed.add(key)
-            if not was_allowed:
-                self._references.add(key)
-            try:
-                if not self.load(key).trajectory:
-                    return None
-            except (OSError, ValueError):
-                if not was_allowed:
-                    self._allowed.discard(key)
-                    self._references.discard(key)
-                return None
-            return key

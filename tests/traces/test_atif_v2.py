@@ -85,19 +85,19 @@ def test_converted_v2_document_survives_write_and_read(tmp_path, agent):
 
 
 @pytest.mark.parametrize(
-    ("agent", "call_count", "reasoning", "cache_write"),
+    ("agent", "reasoning", "cache_write"),
     [
-        ("claudecode", 13, None, 17710),
-        ("codex", 21, 2942, None),
-        ("copilot", 0, None, None),
-        ("gemini", 35, 6748, None),
-        ("opencode", 13, 2388, 0),
-        ("stratus", 22, None, None),
-        ("cloudthinker", 2, None, None),
-        ("mini-sre", 4, 20, None),
+        ("claudecode", None, 17710),
+        ("codex", 2942, None),
+        ("copilot", None, None),
+        ("gemini", 6748, None),
+        ("opencode", 2388, 0),
+        ("stratus", None, None),
+        ("cloudthinker", None, None),
+        ("mini-sre", 20, None),
     ],
 )
-def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, call_count, reasoning, cache_write):
+def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, reasoning, cache_write):
     path = tmp_path / atif_v2.V2_FILENAME
     doc = _v2_doc(agent)
     atif_v2.write_v2(doc, path)
@@ -105,7 +105,8 @@ def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, call_co
     catalog = Catalog(tmp_path)
     (run,) = catalog.runs()
     assert run.error is None
-    projection = catalog.load(run.key).trajectory
+    shown = catalog.load(run.key).document
+    assert atif.dumps(shown) == atif.dumps(atif_v2.load_v2(path))
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid
@@ -114,19 +115,17 @@ def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, call_co
     assert atif.dumps(stored) == atif.dumps(atif_v2.load_v2(path))
     stored_root = atif_v2.root_entry(stored).trajectory
     namespace = f"org.sregym.{agent.replace('-', '_')}"
-    # The viewer still shows the v1 projection's call count until it reads v2.
-    assert sum(step.llm_call_count or 0 for step in projection.steps) == call_count
     (run_row,) = export.iter_rows(db, "runs")
     assert (run_row["total_reasoning_tokens"], run_row["total_cache_write_tokens"]) == (reasoning, cache_write)
     assert stored_root.final_metrics is not None
     assert stored_root.final_metrics.total_reasoning_tokens == reasoning
     assert stored_root.final_metrics.total_cache_write_tokens == cache_write
     if agent == "mini-sre":
-        step = next(step for step in projection.steps if step.source == "agent")
-        assert json.loads(field_value(step, "extra"))["stage"] == "diagnosis"
+        step = next(step for step in atif_v2.root_entry(shown).steps if step.source == "agent")
+        assert json.loads(field_value(step, "extensions"))[namespace]["stage"] == "diagnosis"
         assert stored_root.extensions[namespace]["stages"][0]["stage"] == "diagnosis"
         assert stored_root.agent.extensions[namespace]["protocol"] == "mini"
-        assert step.observation.results[0].extra["exit_code"] == 0
+        assert step.actions[0].extensions[namespace]["exit_code"] == 0
     if agent == "copilot":
         assert stored_root.extensions[namespace]["result"]["exitCode"] == 0
 
@@ -318,8 +317,7 @@ def test_native_v2_opens_in_the_viewer_and_round_trips_through_the_store(tmp_pat
     catalog = Catalog(tmp_path)
     (run,) = catalog.runs()
     assert run.error is None
-    projection = catalog.load(run.key).trajectory
-    assert projection.schema_version == "ATIF-v1.8"
+    assert atif.dumps(catalog.load(run.key).document) == atif.dumps(atif.load(path))
 
     db = tmp_path / "traces.db"
     assert store.ingest_trajectory_file(path, db) == "native"
@@ -375,11 +373,11 @@ def test_large_codex_tool_result_round_trips_through_writer_and_readers(tmp_path
     catalog = Catalog(run_dir)
     (run,) = catalog.runs()
     assert run.error is None
-    trajectory = catalog.load(run.key).trajectory
+    shown = catalog.load(run.key).document
     db = tmp_path / "trace.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid is not None
-    assert trajectory.steps[0].observation.results[0].content == output
+    assert atif_v2.root_entry(shown).steps[0].actions[0].output[0].text == output
     assert atif_v2.root_entry(store.get(tid, db)).steps[0].actions[0].output[0].text == output
 
 

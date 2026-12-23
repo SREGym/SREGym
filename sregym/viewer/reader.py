@@ -1,4 +1,4 @@
-"""Prepare recorded ATIF content for the trace reader, without interpreting it."""
+"""Prepare recorded ATIF v2 content for the trace reader, without interpreting it."""
 
 import json
 from collections.abc import Mapping
@@ -6,14 +6,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-from atif.v1 import ContentPart, Step, Trajectory
+from atif.v2 import Action, AtifTrajectoriesDocument, ContentPart, Step, TrajectoryWithSteps
 
-from .catalog import Catalog, sregym_metadata
+from sregym.traces.atif_v2 import SREGYM_EXTENSION, root_entry
+
+from .catalog import Catalog
 
 PAGE_SIZE = 25
 PREVIEW_SIZE = 8000
 TRACE_FILTERS = ("step_page", "focus", "search", "role", "tool", "stage", "mode")
 READER_FIELDS = ("run", "doc", "tab", *TRACE_FILTERS)
+# Parts shown elsewhere: reasoning has its own block, action parts point at the step's actions.
+_MESSAGE_SKIP = {"reasoning", "action"}
 
 
 def pretty(value: Any) -> str:
@@ -32,16 +36,45 @@ def positive_integer(value: str | int | None, default: int = 1) -> int:
         return default
 
 
+def _media(part: ContentPart) -> str:
+    source = part.source
+    return (source.uri or source.filename or "unknown") if source else "unknown"
+
+
 def content_text(value: str | list[ContentPart] | None) -> str:
     if isinstance(value, str):
         return value
-    return "\n".join(
-        part.text if part.type == "text" else f"[{part.type.capitalize()}: {part.source.path}]"
-        for part in (value or [])
-    )
+    lines = []
+    for part in value or []:
+        if part.type == "text":
+            lines.append(part.text or "")
+        elif part.type == "reasoning":
+            lines.append(part.reasoning.text if part.reasoning and part.reasoning.text else "")
+        elif part.type == "data":
+            lines.append(pretty(part.data))
+        elif part.source is not None:
+            lines.append(f"[{str(part.type).capitalize()}: {_media(part)}]")
+        else:
+            lines.append(f"[{str(part.type).capitalize()}]")
+    return "\n".join(lines)
 
 
-def primary_argument(arguments: dict[str, Any]) -> dict[str, str] | None:
+def message_parts(step: Step) -> list[ContentPart]:
+    return [part for part in step.content or [] if part.type not in _MESSAGE_SKIP]
+
+
+def reasoning_text(step: Step) -> str | None:
+    texts = [
+        part.reasoning.text
+        for part in step.content or []
+        if part.type == "reasoning" and part.reasoning and part.reasoning.text
+    ]
+    return "\n\n".join(texts) if texts else None
+
+
+def primary_argument(arguments: Any) -> dict[str, str] | None:
+    if not isinstance(arguments, dict):
+        return None
     for key, label in (
         ("cmd", "Command"),
         ("command", "Command"),
@@ -56,47 +89,44 @@ def primary_argument(arguments: dict[str, Any]) -> dict[str, str] | None:
     return None
 
 
-def select_document(root: Trajectory, key: str) -> Trajectory:
-    document = root
-    try:
-        parts = key.split(".") if key else []
-        if len(parts) > 20:
-            raise ValueError
-        for part in parts:
-            index = int(part)
-            if index < 0:
-                raise ValueError
-            document = (document.subagent_trajectories or [])[index]
-    except (ValueError, IndexError) as exc:
-        raise ValueError("The subagent trajectory does not exist.") from exc
-    return document
+def select_document(document: AtifTrajectoriesDocument, key: str) -> TrajectoryWithSteps:
+    """The root trajectory for an empty key, otherwise the trajectory with that id."""
+    if not key:
+        return root_entry(document)
+    for entry in document.trajectories:
+        if entry.trajectory_id == key:
+            return entry
+    raise ValueError("The subagent trajectory does not exist.")
+
+
+def _actions(step: Step) -> list[Action]:
+    return list(step.actions or [])
 
 
 def field_value(step: Step, field: str) -> str | list[ContentPart] | None:
     try:
         if field == "message":
-            return step.message
+            return message_parts(step)
         if field == "reasoning":
-            return step.reasoning_content
+            return reasoning_text(step)
         if field == "metrics":
-            return pretty(step.metrics.model_dump(exclude_none=True)) if step.metrics else None
-        if field == "extra":
-            return pretty(step.extra) if step.extra else None
+            return pretty(step.metrics.model_dump(mode="json", exclude_none=True)) if step.metrics else None
+        if field == "extensions":
+            return pretty(step.extensions) if step.extensions else None
         kind, _, suffix = field.partition("-")
         index = int(suffix)
         if index < 0:
             raise IndexError
         if kind == "arguments":
-            return pretty((step.tool_calls or [])[index].arguments)
+            return pretty(_actions(step)[index].arguments)
         if kind == "output":
-            return step.observation.results[index].content if step.observation else None
+            return list(_actions(step)[index].output or [])
     except (ValueError, IndexError) as exc:
         raise ValueError("The selected field does not exist.") from exc
     raise ValueError("The selected field does not exist.")
 
 
-def stage_name(document: Trajectory, step_id: int) -> str:
-    metadata = sregym_metadata(document)
+def stage_name(metadata: Mapping[str, Any], step_id: int) -> str:
     stages = metadata.get("stages")
     if isinstance(stages, list):
         for stage in stages:
@@ -111,19 +141,42 @@ def stage_name(document: Trajectory, step_id: int) -> str:
     return "Unknown"
 
 
-class TraceReader:
-    """Build one document's template context, retaining complete-content links."""
+def _step_meta(step: Step, default_model: str | None) -> str:
+    model = step.model.name if step.model and step.model.name else default_model
+    parts = [model] if model else []
+    if step.model and step.model.reasoning_effort:
+        parts.append(f"Effort {step.model.reasoning_effort}")
+    if step.original_trajectory_id:
+        parts.append(f"Copied from {step.original_trajectory_id}")
+    return " · ".join(str(part) for part in parts)
 
-    def __init__(self, root: Trajectory, path: Path, catalog: Catalog, query: Mapping[str, str]):
+
+class TraceReader:
+    """Build one trajectory's template context, retaining complete-content links."""
+
+    def __init__(self, root: AtifTrajectoriesDocument, path: Path, catalog: Catalog, query: Mapping[str, str]):
         self.root = root
         self.path = path
         self.catalog = catalog
         self.query = query
         self.doc_key = query.get("doc", "")
         self.document = select_document(root, self.doc_key)
+        # Stages and the diagnosis boundary are run metadata on the root trajectory.
+        metadata = (root_entry(root).trajectory.extensions or {}).get(SREGYM_EXTENSION)
+        self.metadata = metadata if isinstance(metadata, dict) else {}
+        agent = self.document.trajectory.agent
+        self.default_model = agent.model.name if agent and agent.model else None
 
     def _link(self, **changes: Any) -> str:
         return query_url(self.query, **{**dict.fromkeys(TRACE_FILTERS), **changes})
+
+    def _children(self, action_id: str | None = None) -> list[TrajectoryWithSteps]:
+        return [
+            entry
+            for entry in self.root.trajectories
+            if entry.trajectory.parent_trajectory_id == self.document.trajectory_id
+            and (action_id is None or entry.trajectory.parent_action_id == action_id)
+        ]
 
     def _block(
         self, value: str | list[ContentPart] | None, step: Step, field: str, *, label: str | None = None
@@ -133,9 +186,9 @@ class TraceReader:
         image_parameters = {key: parameters[key] for key in ("run", "doc", "step", "field")}
         images = [
             {
-                "path": part.source.path,
+                "path": _media(part),
                 "url": "/image?" + urlencode({**image_parameters, "part": index})
-                if "://" not in part.source.path
+                if "://" not in _media(part)
                 else None,
             }
             for index, part in enumerate(value if isinstance(value, list) else [])
@@ -151,42 +204,29 @@ class TraceReader:
             "images": images,
         }
 
-    def _reference_url(self, trajectory_id: str | None, trajectory_path: str | None) -> str | None:
-        if trajectory_id is not None:
-            for index, child in enumerate(self.document.subagent_trajectories or []):
-                if child.trajectory_id == trajectory_id:
-                    return self._link(doc=f"{self.doc_key}.{index}".lstrip("."))
-            for index, child in enumerate(self.root.subagent_trajectories or []):
-                if child.trajectory_id == trajectory_id:
-                    return self._link(doc=str(index))
-        key = self.catalog.reference(self.path, trajectory_path) if trajectory_path else None
-        return self._link(run=key, doc=None) if key else None
-
     def _matches(self, step: Step) -> bool:
-        if self.query.get("mode") == "tools" and not step.tool_calls:
+        actions = _actions(step)
+        if self.query.get("mode") == "tools" and not actions:
             return False
         if self.query.get("role") and self.query["role"] != step.source:
             return False
-        if self.query.get("stage") and self.query["stage"] != stage_name(self.document, step.step_id):
+        if self.query.get("stage") and self.query["stage"] != stage_name(self.metadata, step.step_id):
             return False
-        if self.query.get("tool") and self.query["tool"] not in {c.function_name for c in step.tool_calls or []}:
+        if self.query.get("tool") and self.query["tool"] not in {action.name for action in actions}:
             return False
         needle = self.query.get("search", "").casefold()
         if not needle:
             return True
-        haystack = content_text(step.message) + (step.reasoning_content or "")
-        haystack += pretty([call.model_dump() for call in step.tool_calls or []])
-        haystack += "\n".join(
-            content_text(result.content) for result in (step.observation.results if step.observation else [])
-        )
+        haystack = content_text(message_parts(step)) + (reasoning_text(step) or "")
+        haystack += pretty([{"name": a.name, "arguments": a.arguments} for a in actions])
+        haystack += "\n".join(content_text(list(action.output or [])) for action in actions)
         return needle in haystack.casefold()
 
     def _render_step(self, step: Step) -> dict:
-        results = step.observation.results if step.observation else []
         calls = []
-        for index, call in enumerate(step.tool_calls or []):
+        for index, action in enumerate(_actions(step)):
             field = f"arguments-{index}"
-            primary = primary_argument(call.arguments)
+            primary = primary_argument(action.arguments)
             if primary:
                 primary = {
                     **self._block(primary["text"], step, field, label=primary["label"]),
@@ -194,35 +234,30 @@ class TraceReader:
                 }
             calls.append(
                 {
-                    "call": call,
+                    "name": action.name,
+                    "id": action.action_id,
+                    "errored": action.errored,
                     "primary": primary,
-                    "arguments": self._block(pretty(call.arguments), step, field),
-                    "outputs": [i for i, result in enumerate(results) if result.source_call_id == call.tool_call_id],
+                    "arguments": self._block(pretty(action.arguments), step, field),
+                    "output": self._block(list(action.output or []), step, f"output-{index}")
+                    if action.output
+                    else None,
+                    "refs": [
+                        {"name": child.trajectory_id, "url": self._link(doc=child.trajectory_id)}
+                        for child in self._children(action.action_id)
+                    ],
                 }
             )
-        outputs = [
-            {
-                "content": self._block(result.content, step, f"output-{index}"),
-                "refs": [
-                    {
-                        "name": ref.trajectory_id or ref.trajectory_path,
-                        "url": self._reference_url(ref.trajectory_id, ref.trajectory_path),
-                    }
-                    for ref in result.subagent_trajectory_ref or []
-                ],
-            }
-            for index, result in enumerate(results)
-        ]
+        reasoning = reasoning_text(step)
         return {
             "step": step,
-            "stage": stage_name(self.document, step.step_id),
-            "message": self._block(step.message, step, "message"),
-            "reasoning": self._block(step.reasoning_content, step, "reasoning"),
+            "stage": stage_name(self.metadata, step.step_id),
+            "meta": _step_meta(step, self.default_model),
+            "message": self._block(message_parts(step), step, "message"),
+            "reasoning": self._block(reasoning, step, "reasoning") if reasoning else None,
             "metrics": self._block(field_value(step, "metrics"), step, "metrics"),
-            "extra": self._block(field_value(step, "extra"), step, "extra"),
+            "extensions": self._block(field_value(step, "extensions"), step, "extensions"),
             "calls": calls,
-            "outputs": outputs,
-            "unlinked": [i for i, result in enumerate(results) if result.source_call_id is None],
         }
 
     def context(self) -> dict:
@@ -235,27 +270,27 @@ class TraceReader:
             position = next((i for i, step in enumerate(steps) if step.step_id == focus), None)
             if position is not None:
                 page = position // PAGE_SIZE + 1
-        continuation = document.continued_trajectory_ref
-        continued_key = self.catalog.reference(self.path, continuation) if continuation else None
+        parent_id = document.trajectory.parent_trajectory_id
+        has_parent = self.doc_key and any(entry.trajectory_id == parent_id for entry in self.root.trajectories)
+        root_id = root_entry(self.root).trajectory_id
         return {
             "document": document,
             "children": [
                 {
-                    "name": child.agent.name,
+                    "name": child.trajectory.agent.name if child.trajectory.agent else "Unknown",
                     "id": child.trajectory_id,
-                    "url": self._link(doc=f"{self.doc_key}.{i}".lstrip(".")),
+                    "url": self._link(doc=child.trajectory_id),
                 }
-                for i, child in enumerate(document.subagent_trajectories or [])
+                for child in self._children()
             ],
             "steps": [self._render_step(step) for step in steps[(page - 1) * PAGE_SIZE : page * PAGE_SIZE]],
             "step_page": page,
             "step_pages": pages,
             "step_count": len(steps),
-            "stage_options": sorted({stage_name(document, step.step_id) for step in document.steps}),
-            "tool_options": sorted({call.function_name for step in document.steps for call in step.tool_calls or []}),
-            "continued_url": self._link(run=continued_key, doc=None) if continued_key else None,
-            "parent_url": self._link(doc=self.doc_key.rpartition(".")[0]),
-            "metadata": pretty(document.model_dump(exclude={"steps", "subagent_trajectories"}, exclude_none=True))[
-                :PREVIEW_SIZE
-            ],
+            "stage_options": sorted({stage_name(self.metadata, step.step_id) for step in document.steps}),
+            "tool_options": sorted(
+                {action.name for step in document.steps for action in _actions(step) if action.name}
+            ),
+            "parent_url": self._link(doc=parent_id if has_parent and parent_id != root_id else None),
+            "metadata": pretty(document.trajectory.model_dump(mode="json", exclude_none=True))[:PREVIEW_SIZE],
         }

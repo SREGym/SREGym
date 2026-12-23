@@ -11,9 +11,10 @@ from urllib.parse import parse_qs, urlsplit
 
 import atif
 import pytest
+from atif.v1 import Trajectory
 from fastapi.testclient import TestClient
 
-from sregym.traces.atif_v2 import to_v2
+from sregym.traces.atif_v2 import SREGYM_EXTENSION, root_entry
 from sregym.viewer.app import PAGE_SIZE, create_app
 from sregym.viewer.browse import campaign_groups, fault_groups
 from sregym.viewer.catalog import Catalog, campaign_path
@@ -44,7 +45,14 @@ def write_trace(root: Path, value=None, relative="fault/run_1/trajectory.atif.js
     path.parent.mkdir(parents=True, exist_ok=True)
     value = value or trajectory()
     try:
-        atif.dump(to_v2(value), path)
+        payload = json.loads(json.dumps(value))
+        # Runs keep SREGym's metadata in the root's org.sregym extension, not in v1 extra.
+        meta = (payload.get("extra") or {}).pop("sregym", None)
+        doc = atif.upgrade_v1(Trajectory.model_validate(payload))
+        if meta is not None:
+            root = root_entry(doc).trajectory
+            root.extensions = {**(root.extensions or {}), SREGYM_EXTENSION: meta}
+        atif.dump(doc, path)
     except Exception:
         path.write_text(json.dumps(value), encoding="utf-8")
     return path
@@ -167,7 +175,8 @@ def test_tool_outputs_match_call_ids_not_position(tmp_path):
     first = page.index("first_tool</h3>")
     second = page.index("second_tool</h3>")
     assert first < page.index("FIRST_RESULT") < second < page.index("SECOND_RESULT")
-    assert "Observation without a call ID" in page
+    # A v1 observation without a call ID becomes its own "observation" action in v2.
+    assert "UNLINKED_RESULT" in page
 
 
 def test_pagination_search_full_text_and_stage_boundary(tmp_path):
@@ -207,21 +216,10 @@ def test_subagents_use_trajectory_id_and_not_shared_session(tmp_path):
     client = TestClient(create_app(tmp_path))
     page = client.get("/", params=TRACE).text
     assert "Open subagent: child" in page
-    page = client.get("/", params={**TRACE, "doc": "0"}).text
+    page = client.get("/", params={**TRACE, "doc": "child"}).text
     assert "Subagent: reviewer" in page and "Back to the parent trace" in page
     page = client.get("/", params={**TRACE, "doc": "-1"}).text
     assert "The subagent trajectory does not exist" in page
-
-
-def test_valid_external_reference_and_continuation(tmp_path):
-    write_trace(tmp_path, trajectory("worker"), "fault/run_1/child.json")
-    root = trajectory(continued_trajectory_ref="child.json")
-    write_trace(tmp_path, root)
-    client = TestClient(create_app(tmp_path))
-    assert "Open continuation" in client.get("/", params=TRACE).text
-    page = client.get("/", params={"run": "fault/run_1/child.json", "campaign": "parent-campaign"}).text
-    assert "worker" in page
-    assert "parent-campaign</a>" in page
 
 
 @pytest.mark.parametrize("version", [f"ATIF-v1.{i}" for i in range(8)])
@@ -271,7 +269,10 @@ def test_reference_cannot_expose_arbitrary_json(tmp_path):
     write_trace(tmp_path, {"tokens": {"access_token": "SECRET"}}, "fault/run_1/auth.json")
     write_trace(tmp_path, trajectory(continued_trajectory_ref="auth.json"))
     client = TestClient(create_app(tmp_path))
-    assert "Unavailable continuation" in client.get("/", params=TRACE).text
+    # v2 has no continuation field, so the old reference is never followed.
+    page = client.get("/", params=TRACE).text
+    assert "SECRET" not in page and "Open continuation" not in page
+    assert "SECRET" not in client.get("/", params={"run": "fault/run_1/auth.json"}).text
     assert client.get("/download", params={"run": "fault/run_1/auth.json"}).status_code == 404
 
 
@@ -320,7 +321,7 @@ def test_recorded_zero_and_cache_inclusion(tmp_path):
         ),
     )
     page = TestClient(create_app(tmp_path)).get("/", params=TRACE).text
-    assert "Cached input" in page and "(included)" in page
+    assert "Cache reads" in page and "(included)" in page
     assert "$0.0000" in page
     assert "<dd>0</dd>" in page
 
