@@ -161,8 +161,8 @@ class TraceReader:
         self.query = query
         self.doc_key = query.get("doc", "")
         self.document = select_document(root, self.doc_key)
-        # Stages and the diagnosis boundary are run metadata on the root trajectory.
-        metadata = (root_entry(root).trajectory.extensions or {}).get(SREGYM_EXTENSION)
+        # Stage boundaries refer to step IDs in the selected trajectory only.
+        metadata = (self.document.trajectory.extensions or {}).get(SREGYM_EXTENSION)
         self.metadata = metadata if isinstance(metadata, dict) else {}
         agent = self.document.trajectory.agent
         self.default_model = agent.model.name if agent and agent.model else None

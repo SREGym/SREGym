@@ -222,6 +222,28 @@ def test_subagents_use_trajectory_id_and_not_shared_session(tmp_path):
     assert "The subagent trajectory does not exist" in page
 
 
+@pytest.mark.parametrize("recorded", [True, False])
+def test_subagent_stage_filter_uses_the_subagents_own_metadata(tmp_path, recorded):
+    child = trajectory("reviewer", trajectory_id="child")
+    root = trajectory(subagent_trajectories=[child], extra={"sregym": {"diagnosis_submitted_step": 2}})
+    path = write_trace(tmp_path, root)
+    if recorded:
+        doc = atif.load(path)
+        child_entry = next(entry for entry in doc.trajectories if entry.trajectory_id == "child")
+        child_entry.trajectory.extensions = {
+            SREGYM_EXTENSION: {"stages": [{"first_step": 1, "last_step": 1, "stage": "Mitigation"}]}
+        }
+        atif.dump(doc, path)
+
+    with TestClient(create_app(tmp_path)) as client:
+        query = {**TRACE, "doc": "child"}
+        page = client.get("/", params={**query, "stage": "Diagnosis"})
+        assert page.status_code == 200 and 'id="step-1"' not in page.text
+        stage = "Mitigation" if recorded else "Unknown"
+        page = client.get("/", params={**query, "stage": stage})
+        assert page.status_code == 200 and 'id="step-1"' in page.text
+
+
 @pytest.mark.parametrize("version", [f"ATIF-v1.{i}" for i in range(8)])
 def test_supported_schema_versions(tmp_path, version):
     write_trace(tmp_path, trajectory(schema_version=version))
