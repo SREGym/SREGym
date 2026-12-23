@@ -44,7 +44,7 @@ from typing import Any
 from atif.v2 import Action, AgentMetadata, AtifTrajectoriesDocument, ContentPart, ModelMetadata, Step, StepMetrics
 
 from ._common import _load_jsonl, _stringify
-from ._v2 import build_document, unique_id
+from ._v2 import build_document, tool_name, unique_id
 
 logger = logging.getLogger(__name__)
 
@@ -118,12 +118,13 @@ def _actions_from_ai(msg: dict[str, Any], used_ids: set[str]) -> list[Action]:
     for i, tc in enumerate(msg.get("tool_calls") or []):
         if not isinstance(tc, dict):
             continue
-        call_id = tc.get("id") or f"stratus_call_{i}"
+        raw_id = tc.get("id")
+        call_id = raw_id if isinstance(raw_id, str) and raw_id else f"stratus_call_{i}"
         # Generated ids repeat per message, so make each one unique.
         args = tc.get("args")
         if not isinstance(args, dict):
             args = {} if args is None else {"value": args}
-        actions.append(Action(action_id=unique_id(call_id, used_ids), name=tc.get("name") or "", arguments=args))
+        actions.append(Action(action_id=unique_id(call_id, used_ids), name=tool_name(tc.get("name")), arguments=args))
     return actions
 
 
@@ -171,7 +172,7 @@ def _convert_messages(messages: list[dict[str, Any]], start_step_id: int, used_i
             )
             raw_ids = [tc.get("id") for tc in msg.get("tool_calls") or [] if isinstance(tc, dict)]
             for raw_id, action in zip(raw_ids, actions, strict=False):
-                if raw_id:
+                if isinstance(raw_id, str) and raw_id:
                     by_call_id[raw_id] = action
             waiting.extend(actions)
 

@@ -53,7 +53,7 @@ from atif.v2 import (
     Step,
 )
 
-from ._v2 import build_document, timestamp, unique_id
+from ._v2 import build_document, timestamp, tool_name, unique_id
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +172,7 @@ def _steps_from_records(records: list[dict[str, Any]], start_step_id: int, used_
             actions.append(
                 Action(
                     action_id=unique_id(call_id, used_ids),
-                    name=_clean(row.get("tool_name")),
+                    name=tool_name(_clean(row.get("tool_name"))),
                     arguments=_arguments(row.get("tool_input")),
                     output=[ContentPart(type="text", text=output)] if output else [],
                     errored=True if row.get("is_completed") is False else None,

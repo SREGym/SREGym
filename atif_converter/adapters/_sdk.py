@@ -10,7 +10,7 @@ import atif.adapters
 from atif.adapters.protocol import ConvertOptions
 from atif.v2 import AtifTrajectoriesDocument
 
-from ._v2 import root_entry
+from ._v2 import UNNAMED_TOOL, keep_tokens_inclusive, root_entry
 
 
 def load_events(
@@ -36,4 +36,11 @@ def load_events(
     for agent in agents:
         if agent is not None:
             agent.name = agent_name
-    return doc
+    # The SDK adapters can pass through a tool call with no name, or token parts
+    # larger than their whole (cache over input, reasoning over output).
+    for entry in doc.trajectories:
+        for step in entry.steps:
+            for action in step.actions:
+                if not action.name:
+                    action.name = UNNAMED_TOOL
+    return keep_tokens_inclusive(doc)

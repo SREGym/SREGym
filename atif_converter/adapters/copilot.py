@@ -57,7 +57,7 @@ from atif.v2 import (
 )
 
 from ._common import _load_jsonl, _sum_tokens
-from ._v2 import build_document, timestamp, unique_id
+from ._v2 import build_document, timestamp, tool_name, unique_id
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +167,7 @@ class _State:
         raw = call_id if isinstance(call_id, str) and call_id else ""
         action = Action(
             action_id=unique_id(raw or f"{AGENT_NAME}_call_{self.next_id}", self.used_ids),
-            name=name if isinstance(name, str) else "",
+            name=tool_name(name),
             arguments=_normalize_tool_arguments(arguments),
         )
         if raw:

@@ -39,7 +39,7 @@ from atif.v2 import (
 )
 
 from ._common import _sum_tokens
-from ._v2 import build_document, unique_id
+from ._v2 import build_document, tool_name, unique_id
 
 logger = logging.getLogger(__name__)
 
@@ -128,7 +128,7 @@ def _build_step_from_parts(
             actions.append(
                 Action(
                     action_id=unique_id(raw_id, used_ids),
-                    name=part.get("tool", "") or "",
+                    name=tool_name(part.get("tool")),
                     arguments=tool_input,
                     output=[ContentPart(type="text", text=str(tool_output))] if tool_output is not None else [],
                     errored=True if state.get("status") == "error" else None,
