@@ -422,6 +422,49 @@ def _access_attributes(fd: int) -> dict[str, bytes]:
     return {name: os.getxattr(fd, name) for name in os.listxattr(fd)}
 
 
+def _darwin_xattrs(libc, fd: int) -> dict[bytes, bytes]:
+    import ctypes
+
+    # Darwin's sys/xattr.h uses different signatures from Linux.
+    libc.flistxattr.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.flistxattr.restype = ctypes.c_ssize_t
+    libc.fgetxattr.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+        ctypes.c_int,
+    ]
+    libc.fgetxattr.restype = ctypes.c_ssize_t
+
+    def read_bytes(read) -> bytes:
+        nonlocal remaining
+        size = read(None, 0)
+        if size == 0:
+            return b""
+        if size > remaining:
+            raise OSError("Report extended attributes exceed the verification limit; use a new output path.")
+        if size > 0:
+            buffer = ctypes.create_string_buffer(size)
+            actual = read(buffer, size)
+            if actual > size:
+                raise OSError("Report extended attributes changed while preparing the export.")
+            if actual >= 0:
+                remaining -= actual
+                return buffer.raw[:actual]
+        error = ctypes.get_errno()
+        raise OSError(error, f"Cannot verify report extended attributes: {os.strerror(error)}")
+
+    remaining = 16 * 1024 * 1024  # macOS resource forks can be arbitrarily large.
+    names = read_bytes(lambda buffer, size: libc.flistxattr(fd, buffer, size, 0))
+    return {
+        name: read_bytes(lambda buffer, size, name=name: libc.fgetxattr(fd, name, buffer, size, 0, 0))
+        for name in names.split(b"\0")
+        if name
+    }
+
+
 def _copy_darwin_attributes(source: int, target: int) -> None:
     import ctypes
 
@@ -429,9 +472,13 @@ def _copy_darwin_attributes(source: int, target: int) -> None:
     # Darwin's copyfile.h. Copy only xattrs; leave the staged report data intact.
     copyfile_xattr = 1 << 2
     libc.fcopyfile.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    attrs = _darwin_xattrs(libc, source)
     if libc.fcopyfile(source, target, None, copyfile_xattr) != 0:
         error = ctypes.get_errno()
         raise OSError(error, f"Cannot copy existing report extended attributes: {os.strerror(error)}")
+    # The system copier can skip individual attributes without reporting an error.
+    if _darwin_xattrs(libc, target) != attrs:
+        raise OSError("The native copy did not preserve existing report extended attributes.")
 
     # fcopyfile's ACL option merges inherited entries instead of copying the
     # exact access list. Read and set it directly through Darwin's sys/acl.h.
@@ -522,13 +569,23 @@ def _publish_reports(completed: Sequence[tuple[Path, Path, Path | None]]) -> Non
             ):
                 raise OSError(f"Output path changed while preparing export: {path}")
             published_stat = staged.lstat()
-            staged.replace(path)
+            # Track the in-flight rename before it starts; a Ctrl-C can arrive
+            # after the filesystem replaces the file but before Python returns.
             published.append((path, backup, published_stat))
+            staged.replace(path)
     except BaseException as cause:
         errors = []
         for path, backup, published_stat in reversed(published):
             try:
-                if not os.path.samestat(published_stat, path.lstat()):
+                try:
+                    current = path.lstat()
+                except FileNotFoundError:
+                    current = None
+                if current is None and backup is None:
+                    continue  # The pending rename did not create a file.
+                if current is not None and backup is not None and os.path.samestat(current, backup.lstat()):
+                    continue  # The pending rename did not replace the old inode.
+                if current is None or not os.path.samestat(published_stat, current):
                     raise OSError(f"Output changed after publication: {path}")
                 if backup is None:
                     path.unlink()

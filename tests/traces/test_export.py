@@ -18,6 +18,7 @@ import sys
 from functools import partial
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from atif.v2 import (
@@ -486,6 +487,43 @@ def test_repeat_export_preserves_macos_metadata(db, tmp_path, with_acl):
     assert subprocess.check_output(["/usr/bin/xattr", "-p", "com.sregym.trace-test", report]).strip() == b"keep"
 
 
+def test_darwin_copy_refuses_to_publish_if_native_copy_drops_an_attribute(monkeypatch):
+    import ctypes
+
+    libc = SimpleNamespace(
+        fcopyfile=Mock(return_value=0),
+        acl_get_fd_np=Mock(return_value=1),
+        acl_init=Mock(),
+        acl_set_fd_np=Mock(return_value=0),
+        acl_free=Mock(),
+    )
+    monkeypatch.setattr(ctypes, "CDLL", lambda *_, **__: libc)
+    monkeypatch.setattr(
+        export, "_darwin_xattrs", lambda _libc, fd: {b"com.sregym.test": b"keep"} if fd == 1 else {}, raising=False
+    )
+    with pytest.raises(OSError, match="native copy did not preserve"):
+        export._copy_darwin_attributes(1, 2)
+    libc.acl_set_fd_np.assert_not_called()
+
+
+def test_darwin_xattr_readback_compares_binary_and_empty_values():
+    import ctypes
+
+    attrs = {b"com.sregym.first": b"\x00\xffvalue", b"com.sregym.empty": b""}
+
+    def read(value, buffer, size):
+        if buffer is not None:
+            assert size == len(value)
+            ctypes.memmove(buffer, value, size)
+        return len(value)
+
+    libc = SimpleNamespace(
+        flistxattr=Mock(side_effect=lambda _fd, buf, size, _: read(b"\0".join(attrs) + b"\0", buf, size)),
+        fgetxattr=Mock(side_effect=lambda _fd, name, buf, size, _pos, _opts: read(attrs[name], buf, size)),
+    )
+    assert export._darwin_xattrs(libc, 1) == attrs
+
+
 def test_cli_refuses_to_replace_a_readonly_report(db, tmp_path, capsys):
     old = tmp_path / "runs.csv"
     old.write_text("protected report\n")
@@ -529,6 +567,22 @@ def test_cli_rolls_back_reports_when_publication_fails(db, tmp_path, monkeypatch
     assert steps.read_text() == "previous steps\n"
     assert not (out / "tools.csv").exists()
     assert not list(out.glob(".trace-export-*"))
+
+
+def test_cli_rolls_back_the_rename_interrupted_after_publication(db, tmp_path, monkeypatch):
+    args = ["--db", str(db), "--out-dir", str(tmp_path)]
+    assert export.main(args) == 0
+    original = {table: (tmp_path / f"{table}.csv").read_bytes() for table in export.TABLES}
+    replace = type(tmp_path).replace
+
+    def interrupt_after_first_rename(self, target):
+        replace(self, target)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(type(tmp_path), "replace", interrupt_after_first_rename)
+    with pytest.raises(KeyboardInterrupt):
+        export.main([*args, "--problem", "no-match"])
+    assert {table: (tmp_path / f"{table}.csv").read_bytes() for table in export.TABLES} == original
 
 
 def test_cli_uses_the_same_snapshot_for_all_three_tables(db, tmp_path, monkeypatch):
