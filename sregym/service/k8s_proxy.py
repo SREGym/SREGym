@@ -533,6 +533,8 @@ def _relay_upgraded_connection(
 
 
 _TLS_HANDSHAKE_TIMEOUT_SECONDS = 30
+# Older Python defaults can be too small for one client-go API discovery burst.
+_MIN_LISTEN_BACKLOG = 128
 
 
 class _TLSThreadingHTTPServer(ThreadingHTTPServer):
@@ -542,6 +544,8 @@ class _TLSThreadingHTTPServer(ThreadingHTTPServer):
     A client that connects and then sends no TLS data blocks that thread. The server then accepts
     no other connection, and shutdown() does not return.
     """
+
+    request_queue_size = max(_MIN_LISTEN_BACKLOG, ThreadingHTTPServer.request_queue_size)
 
     def __init__(self, server_address, handler_class, tls_context: ssl.SSLContext):
         super().__init__(server_address, handler_class)

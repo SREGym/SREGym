@@ -1,9 +1,15 @@
 # Standalone ATIF converter
 
-This folder converts native coding-agent session files into validated Agent
-Trajectory Interchange Format (ATIF) v1.7 `Trajectory` objects. It is
-self-contained apart from its Pydantic v2 dependency and can be copied into
-another Python project without the rest of SREGym.
+This folder converts native coding-agent session files to validated Agent
+Trajectory Interchange Format (ATIF) v1.7 `Trajectory` objects. You can copy
+this folder into another project without the rest of SREGym.
+The converter requires Python 3.12 or later.
+
+In the Python environment for your project, install the ATIF SDK:
+
+```sh
+python -m pip install "atif[pydantic]==2.0.0"
+```
 
 ```python
 from atif_converter import convert
@@ -67,5 +73,27 @@ SREGym clients or use SREGym result files to calculate token totals.
 
 This is an importable source folder, not a separately published distribution.
 SREGym keeps its run-directory discovery, metadata enrichment, post-processing,
-and SQLite storage outside this folder. The vendored ATIF model provenance and
-adapter deviations are recorded in `atif/UPSTREAM.md`.
+and SQLite storage outside this folder. The ATIF models come from the `atif` package
+(`atif.v1`). Adapter provenance and deviations are recorded in `UPSTREAM.md`.
+
+## ATIF v2 output
+
+SREGym writes `<run_dir>/trajectory.atif.jsonl` with the official
+[`atif`](https://pypi.org/project/atif/) package. Each line contains one JSON
+record. The adapters in this folder still build an ATIF v1.7 trajectory.
+SREGym converts that trajectory to v2 before it writes the file.
+If the per-attempt result gives an outcome, SREGym sets the trajectory status.
+
+The trace store and viewer read `trajectory.atif.jsonl`. They do not read older
+`trajectory.json` files directly.
+
+### Convert an older trajectory
+
+From the SREGym checkout, replace `path/to/run_1` with the path to the run.
+Then run this command:
+
+```sh
+uv run atif migrate path/to/run_1/trajectory.json --to v2 -o path/to/run_1/trajectory.atif.jsonl
+```
+
+The command keeps the original file. It does not need the raw agent logs.

@@ -1,6 +1,6 @@
 """Standalone native-agent session to ATIF conversion."""
 
-from .atif import (
+from atif.v1 import (
     Agent,
     ContentPart,
     FinalMetrics,
@@ -13,6 +13,7 @@ from .atif import (
     ToolCall,
     Trajectory,
 )
+
 from .converter import SUPPORTED_AGENTS, AgentName, convert, detect_agent
 from .errors import (
     AtifConverterError,

@@ -1,16 +1,19 @@
 """Tests for the SQLite ATIF trajectory store."""
 
-import json
+from datetime import UTC, datetime
 from pathlib import Path
 
+import atif
 import pytest
+from pydantic import BaseModel, Field
 
 from atif_converter import Trajectory
 from sregym.traces import store
+from sregym.traces.atif_v2 import load_v1, to_v2
 
 # Real normalized trajectories on disk (gitignored). Present when runs have been
 # postprocessed locally; absent on a clean checkout — the fixture test self-skips.
-_REAL_FIXTURES = sorted((Path(__file__).resolve().parents[2] / "results").rglob("trajectory.json"))
+_REAL_FIXTURES = sorted((Path(__file__).resolve().parents[2] / "results").rglob("trajectory.atif.jsonl"))
 
 
 def _sample_atif(
@@ -106,6 +109,44 @@ def test_upsert_and_get_roundtrip_fidelity(tmp_path):
     assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
 
 
+def test_upsert_does_not_serialize_the_validated_trajectory(tmp_path, monkeypatch):
+    db = tmp_path / "traces.db"
+    trajectory = Trajectory.model_validate(_sample_atif("t1"))
+
+    def reject_serialization(self):
+        pytest.fail("upsert must not serialize the entire trajectory before inserting it")
+
+    monkeypatch.setattr(Trajectory, "to_json_dict", reject_serialization)
+
+    assert store.upsert(trajectory, db) == "t1"
+    assert store.get("t1", db) == trajectory
+
+
+def test_upsert_normalizes_python_values_in_json_fields(tmp_path):
+    class Attachment(BaseModel):
+        path: Path = Field(serialization_alias="file")
+        note: str | None = None
+
+    db = tmp_path / "traces.db"
+    doc = _sample_atif("t1")
+    doc["extra"]["attachment"] = Path("log.txt")
+    doc["extra"]["structured_attachment"] = Attachment(path=Path("details.txt"))
+    results_path = Path(doc["extra"]["sregym"]["results_path"])
+    doc["extra"]["sregym"]["results_path"] = results_path
+    doc["steps"][1]["tool_calls"][0]["arguments"]["cwd"] = Path("/tmp/logs")
+    doc["steps"][1]["extra"]["recorded_at"] = datetime(2026, 1, 1, tzinfo=UTC)
+    trajectory = Trajectory.model_validate(doc)
+    expected = trajectory.to_json_dict()
+
+    assert store.upsert(trajectory, db) == "t1"
+
+    assert store.get("t1", db).to_json_dict() == expected
+    with store.connect(db) as conn:
+        index = conn.execute("SELECT results_path, batch FROM trajectories WHERE trajectory_id = ?", ("t1",)).fetchone()
+    assert tuple(index) == (str(results_path), results_path.parts[0])
+    assert trajectory.extra["attachment"] == Path("log.txt")
+
+
 def test_get_exposes_granular_fields(tmp_path):
     db = tmp_path / "traces.db"
     store.upsert(Trajectory.model_validate(_sample_atif("t1")), db)
@@ -193,17 +234,17 @@ def test_ingest_tree_walks_and_skips_bad(tmp_path):
     results = tmp_path / "results"
     good = results / "0629_1125" / "codex" / "p1" / "run_1"
     good.mkdir(parents=True)
-    (good / "trajectory.json").write_text(json.dumps(_sample_atif("g1", problem_id="p1")), encoding="utf-8")
+    atif.dump(to_v2(_sample_atif("g1", problem_id="p1")), good / "trajectory.atif.jsonl")
     bad = results / "0629_1125" / "codex" / "p2" / "run_1"
     bad.mkdir(parents=True)
-    (bad / "trajectory.json").write_text("{not valid json", encoding="utf-8")
+    (bad / "trajectory.atif.jsonl").write_text("{not valid json", encoding="utf-8")
 
     stored = store.ingest_tree(results, db)
     assert stored == ["g1"]
     assert store.stats(db)["total"] == 1
 
 
-@pytest.mark.skipif(not _REAL_FIXTURES, reason="no results/**/trajectory.json on disk (gitignored)")
+@pytest.mark.skipif(not _REAL_FIXTURES, reason="no results/**/trajectory.atif.jsonl on disk (gitignored)")
 @pytest.mark.parametrize("fixture", _REAL_FIXTURES, ids=lambda p: p.parent.relative_to(p.parents[4]).as_posix())
 def test_roundtrip_real_fixtures(tmp_path, fixture):
     """Every real normalized trajectory must round-trip byte-identically.
@@ -213,7 +254,7 @@ def test_roundtrip_real_fixtures(tmp_path, fixture):
     agent shapes is caught, not just synthetic ones.
     """
     db = tmp_path / "traces.db"
-    orig = Trajectory.model_validate(json.loads(fixture.read_text(encoding="utf-8")))
+    orig = load_v1(fixture)
     store.upsert(orig, db)
     got = store.get(orig.trajectory_id, db)
     assert got is not None

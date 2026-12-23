@@ -1,12 +1,11 @@
 """Tests for the host-side postprocess walker."""
 
 import csv
-import json
 import shutil
 from pathlib import Path
 
-from atif_converter import Trajectory
 from sregym.traces import postprocess
+from sregym.traces.atif_v2 import load_v1
 
 FIXTURE_RUN = Path(__file__).parent / "fixtures" / "claudecode_run"
 PROBLEM = "service_port_conflict_hotel_reservation"
@@ -40,16 +39,13 @@ def _write_results_csv(results: Path, rows: list[dict]) -> Path:
     return csv_path
 
 
-def test_postprocess_tree_writes_trajectory_json(tmp_path):
+def test_postprocess_tree_writes_atif_v2(tmp_path):
     results = _make_results_tree(tmp_path, run_names=("run_1", "run_2"))
     written = postprocess.postprocess(results)
     assert len(written) == 2
     for out in written:
-        assert out.name == "trajectory.json"
-        payload = json.loads(out.read_text())
-        # Valid ATIF.
-        Trajectory.model_validate(payload)
-        assert payload["extra"]["sregym"]["problem_id"] == PROBLEM
+        assert out.name == "trajectory.atif.jsonl"
+        assert load_v1(out).extra["sregym"]["problem_id"] == PROBLEM
 
 
 def test_postprocess_recovers_an_attempt_that_never_published(tmp_path):
@@ -75,14 +71,12 @@ def test_postprocess_recovers_an_attempt_that_never_published(tmp_path):
 
     written = postprocess.postprocess(results)
 
-    published = results / "0629_1125" / "claudecode" / PROBLEM / "run_1" / "trajectory.json"
-    assert set(written) == {published, staged / "trajectory.json"}
+    published = results / "0629_1125" / "claudecode" / PROBLEM / "run_1" / "trajectory.atif.jsonl"
+    assert set(written) == {published, staged / "trajectory.atif.jsonl"}
     # A staging directory no results row names stays untouched.
-    assert not (unrelated / "trajectory.json").exists()
+    assert not (unrelated / "trajectory.atif.jsonl").exists()
 
-    payload = json.loads((staged / "trajectory.json").read_text())
-    Trajectory.model_validate(payload)
-    meta = payload["extra"]["sregym"]
+    meta = load_v1(staged / "trajectory.atif.jsonl").extra["sregym"]
     assert meta["problem_id"] == PROBLEM
     assert meta["run"] == 2
     assert meta["results_path"] == f"0629_1125/claudecode/{PROBLEM}/run_2"
@@ -105,8 +99,8 @@ def test_postprocess_of_one_run_dir_stays_inside_it(tmp_path):
     )
     run_dir = results / "0629_1125" / "claudecode" / PROBLEM / "run_1"
 
-    assert postprocess.postprocess(run_dir) == [run_dir / "trajectory.json"]
-    assert not (staged / "trajectory.json").exists()
+    assert postprocess.postprocess(run_dir) == [run_dir / "trajectory.atif.jsonl"]
+    assert not (staged / "trajectory.atif.jsonl").exists()
 
 
 def test_postprocess_ignores_rows_without_a_staging_path(tmp_path):
@@ -116,8 +110,8 @@ def test_postprocess_ignores_rows_without_a_staging_path(tmp_path):
 
     written = postprocess.postprocess(results)
 
-    assert written == [results / "0629_1125" / "claudecode" / PROBLEM / "run_1" / "trajectory.json"]
-    assert not (staged / "trajectory.json").exists()
+    assert written == [results / "0629_1125" / "claudecode" / PROBLEM / "run_1" / "trajectory.atif.jsonl"]
+    assert not (staged / "trajectory.atif.jsonl").exists()
 
 
 def test_postprocess_is_idempotent(tmp_path):
@@ -138,18 +132,19 @@ def test_postprocess_skips_unconvertible_run(tmp_path):
     (empty_run / "driver.log").write_text("nothing useful")
     written = postprocess.postprocess(results)
     assert written == []
-    assert not (empty_run / "trajectory.json").exists()
+    assert not (empty_run / "trajectory.atif.jsonl").exists()
 
 
 def test_write_trajectory_single_published_dir(tmp_path):
     # Mirrors the call main.py makes right after finalize_and_publish:
-    # write_trajectory(published_run_dir) writes trajectory.json, non-fatally.
+    # write_trajectory(published_run_dir) writes trajectory.atif.jsonl, non-fatally.
     results = _make_results_tree(tmp_path)
     run_dir = results / "0629_1125" / "claudecode" / "service_port_conflict_hotel_reservation" / "run_1"
     out = postprocess.write_trajectory(run_dir)
-    assert out == run_dir / "trajectory.json"
+    assert out == run_dir / "trajectory.atif.jsonl"
     assert out.exists()
-    Trajectory.model_validate(json.loads(out.read_text()))
+    assert not (run_dir / "trajectory.json").exists()
+    assert load_v1(out).steps
 
 
 def test_write_trajectory_survives_value_error(tmp_path):

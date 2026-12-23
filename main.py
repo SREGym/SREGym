@@ -888,7 +888,7 @@ def driver_loop(
                         f"⏳ Attempt {attempt} of {n_attempts} for problem {pid} complete - "
                         f"Intermediate results written to {tmp_path}; artifacts published to {published_run_dir}"
                     )
-                    # Normalize the agent's raw logs into an ATIF trajectory.json
+                    # Normalize the agent's raw logs into an ATIF trajectory.atif.jsonl
                     # right after publication. Non-fatal: a conversion failure or
                     # an unsupported tool must never break the run.
                     trajectory_path = trace_postprocess.write_trajectory(published_run_dir)

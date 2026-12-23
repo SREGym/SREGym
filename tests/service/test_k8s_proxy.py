@@ -8,6 +8,7 @@ import ssl
 import threading
 import time
 from datetime import timedelta
+from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -2007,3 +2008,8 @@ def test_collector_rules_stay_hidden_when_the_collector_stores_them_in_a_secret(
     data = filter_resource_list({"items": [promtail, copy.deepcopy(ORDINARY_SECRET)]}, {"chaos-mesh", "khaos"}, {})
 
     assert [item["metadata"]["name"] for item in data["items"]] == ["checkout-credentials"]
+
+
+def test_listen_backlog_holds_a_discovery_burst(proxy):
+    # Allow a client-go discovery burst without lowering larger Python defaults.
+    assert proxy.server.request_queue_size == max(128, ThreadingHTTPServer.request_queue_size)

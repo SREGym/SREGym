@@ -64,7 +64,7 @@
   "openresty-thrift": "ghcr.io/sregym/openresty-thrift:20261109-trace-identity@sha256:c030ef7e7b23dd4576c3d956410d5878353e7b5be3258056deed3a3071dd84e4",
   "media-frontend": "ghcr.io/sregym/media-frontend:sha-d2c036bc3d1138f5a0bdaffd3d87f37522c3461a@sha256:32de5e0371ccb7f47f36e1f027ae0075a7e265e4eed374c1b1020fe213754d00",
   "kind-node": "ghcr.io/sregym/kind-node:k8s-v1.32.5-containerd-v2.1.0-20261026@sha256:4ea90b4941351857bc87656e57a2d0b02cecadd4384a97d4a8cab5aa0655fc1e",
-  "agent-base": "ghcr.io/sregym/agent-base:sha-a4c6bf32ea763712d100bfe3d107ff097c5dc014@sha256:9df755b042158a94896701c44028bd145aabefb9355784901b1bab7e7b445ef2",
+  "agent-base": "ghcr.io/sregym/agent-base:sha-302fadbcd14705b061142dc1403c74608253c1b0@sha256:dc3dcc0c337671ed6145dcfe0f8695493bed217c8350d30dc3ff85e6b1ff6a72",
   "sregym-mcp": "ghcr.io/sregym/sregym-harbor:mcp-9268846288fd413110b9aeff7f4bb645a8077a3c@sha256:5d6580b5833a8e76ee7e237a38e7389661524494492d73a98dc42e8bf05a99f3",
   "local-volume-provisioner": "registry.k8s.io/sig-storage/local-volume-provisioner:v2.5.0@sha256:a112f1625aad84e4f425141199ab6ddbb49432c66e05dbbaab033d0ab2e8dfaf",
   "advanced-statefulset": "pingcap/advanced-statefulset:v0.7.0@sha256:2aff07392d168e3a02d6cbe4bc76eb1dd3b9eec2117fb49e6101e4180f63c849",

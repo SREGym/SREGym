@@ -1,7 +1,7 @@
 """Claude Code -> ATIF v1.7 adapter.
 
 A clean port of Harbor's ``ClaudeCode._convert_events_to_trajectory`` and its
-helpers (upstream commit ``fd1a8ea``; see ``atif_converter/atif/UPSTREAM.md``)
+helpers (upstream commit ``fd1a8ea``; see ``atif_converter/UPSTREAM.md``)
 into standalone, pure functions with no dependency on ``harbor`` or
 ``BaseInstalledAgent``.
 
@@ -33,7 +33,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from ..atif import (
+from atif.v1 import (
     Agent,
     Metrics,
     Observation,
@@ -42,6 +42,7 @@ from ..atif import (
     ToolCall,
     Trajectory,
 )
+
 from ._common import (
     _aggregate_final_metrics,
     _load_jsonl,

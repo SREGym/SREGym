@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ..atif import (
+from atif.v1 import (
     Agent,
     FinalMetrics,
     Metrics,
@@ -30,6 +30,7 @@ from ..atif import (
     ToolCall,
     Trajectory,
 )
+
 from ._common import TOKEN_METRICS_VERSION, _aggregate_final_metrics, _sum_tokens
 
 logger = logging.getLogger(__name__)

@@ -1,7 +1,9 @@
-"""Host-side postprocess: convert raw run logs to ATIF ``trajectory.json``.
+"""
+Host-side postprocess: convert raw run logs to ATIF v2 ``trajectory.atif.jsonl``.
 
 Walks a ``results/`` tree (or a single ``run_<n>`` directory), converts each run
-to a validated ATIF trajectory, and writes ``<run_dir>/trajectory.json``.
+to a validated ATIF trajectory, and writes ``<run_dir>/trajectory.atif.jsonl``
+(see ``atif_v2.py``).
 Idempotent: re-running overwrites with byte-identical output.
 
 Not every attempt reaches a ``run_<n>`` directory. When
@@ -25,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import logging
 import re
 import sys
@@ -33,15 +34,20 @@ from collections.abc import Iterator
 from pathlib import Path
 
 from sregym.run_artifacts import STAGING_DIRNAME
-from sregym.traces import convert
+from sregym.traces import atif_v2, convert
 from sregym.traces.convert import RunPathInfo
 
 logger = logging.getLogger(__name__)
 
 _RUN_DIR_RE = re.compile(r"run_\d+")
-OUTPUT_FILENAME = "trajectory.json"
-# The results column the driver writes for an attempt whose artifacts never published.
 STAGING_PATH_COLUMN = "artifact_staging_path"
+OUTPUT_FILENAME = atif_v2.V2_FILENAME
+_AGENT_FAILURE_REASONS = {
+    "agent_timeout",
+    "agent_exited_before_all_stages_completed",
+    "evaluation_timeout_after_agent_timeout",
+    "evaluation_failed_after_agent_timeout",
+}
 
 
 def _is_run_dir(path: Path) -> bool:
@@ -119,8 +125,37 @@ def _iter_staged_runs(root: Path) -> Iterator[tuple[Path, RunPathInfo]]:
                 yield staged
 
 
+def _published_outcome(run_dir: Path) -> atif_v2.RunOutcome | None:
+    """Read the runner's per-attempt result, without inferring an outcome from grades."""
+    try:
+        info = convert.parse_run_path(run_dir)
+        path = run_dir / f"{info.problem_id}_results.csv"
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open(newline="", encoding="utf-8-sig") as stream:
+            results = csv.DictReader(stream, strict=True)
+            row = next(results, None)
+            if row is None or next(results, None) is not None:
+                return None
+    except (OSError, ValueError, csv.Error):
+        return None
+
+    if row.get("problem_id") != info.problem_id or row.get("attempt") != str(info.run):
+        return None
+
+    if (row.get("timed_out") or "").lower() in {"true", "1"} or row.get("incomplete_reason") in _AGENT_FAILURE_REASONS:
+        return "failed"
+    if row.get("run_status") == "incomplete":
+        try:
+            if int(row.get("agent_return_code") or "0") != 0:
+                return "failed"
+        except ValueError:
+            pass
+    return "completed" if row.get("run_status") == "complete" else None
+
+
 def write_trajectory(run_dir: Path, info: RunPathInfo | None = None) -> Path | None:
-    """Convert one run dir and write ``trajectory.json``; return the path or None.
+    """Convert one run dir and write ``trajectory.atif.jsonl``; return the path or None.
 
     ``info`` supplies the canonical identity for a staged run dir, whose own
     path carries none. Safe to call from the run pipeline: never raises on
@@ -141,11 +176,10 @@ def write_trajectory(run_dir: Path, info: RunPathInfo | None = None) -> Path | N
         return None
 
     out_path = run_dir / OUTPUT_FILENAME
-    payload = trajectory.to_json_dict()
-    text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     try:
-        out_path.write_text(text, encoding="utf-8")
-    except OSError as exc:
+        doc = atif_v2.to_v2(trajectory.to_json_dict(), outcome=_published_outcome(run_dir))
+        atif_v2.write_v2(doc, out_path)
+    except Exception as exc:  # defensive: an SDK or disk error must not break the run
         logger.warning("Could not write %s: %s", out_path, exc)
         return None
     logger.debug("Wrote %s", out_path)
@@ -153,7 +187,8 @@ def write_trajectory(run_dir: Path, info: RunPathInfo | None = None) -> Path | N
 
 
 def postprocess(root: Path | str) -> list[Path]:
-    """Convert every run under ``root`` (tree or single run dir).
+    """
+    Convert every run under ``root`` (tree or single run dir).
 
     Covers both published ``run_<n>`` directories and the staging directories of
     attempts whose artifact finalization failed, which the results CSVs name.
@@ -161,7 +196,7 @@ def postprocess(root: Path | str) -> list[Path]:
     not published into the results tree, because the staged artifacts have not
     passed finalization's checks.
 
-    Returns the list of written ``trajectory.json`` paths.
+    Returns the list of written ``trajectory.atif.jsonl`` paths.
     """
     root = Path(root)
     written: list[Path] = []
@@ -180,7 +215,7 @@ def postprocess(root: Path | str) -> list[Path]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m sregym.traces.postprocess",
-        description="Convert raw agent run logs into ATIF trajectory.json files.",
+        description="Convert raw agent run logs into ATIF v2 trajectory.atif.jsonl files.",
     )
     parser.add_argument(
         "path",

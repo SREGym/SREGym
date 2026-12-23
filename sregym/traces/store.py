@@ -1,7 +1,8 @@
-"""SQLite store for normalized ATIF trajectories, indexed by problem type.
+"""
+SQLite store for normalized ATIF trajectories, indexed by problem type.
 
 Part two of the "uniform agent trace" work. Once a run's raw logs are normalized
-into a validated ATIF ``trajectory.json`` (see ``sregym.traces.postprocess``),
+into a validated ATIF ``trajectory.atif.jsonl`` (see ``sregym.traces.postprocess``),
 this module ingests those trajectories into a single SQLite database so callers
 can query by problem type / agent / application, and drill into reasoning traces
 and tool calls **with SQL** instead of writing another parser.
@@ -12,15 +13,15 @@ Design:
   step has many tool_calls and many observation_results. Everything ATIF fixes
   (a defined name and type) is a real typed column; the irreducibly variable /
   array-of-scalar leaves live in ``JSONB`` columns (SQLite 3.45+ binary JSON).
-  No trajectory data is dropped -- every ATIF field maps to a column or a JSONB
-  column, and ``get()`` reconstructs an identical ``Trajectory``.
+  Each field of the SDK's v1 projection maps to a column or a JSONB column.
+  ``get()`` reconstructs that projection. The original file retains v2-only data.
 * Embedded ``subagent_trajectories`` are stored as their own trajectory rows
   linked by ``parent_trajectory_id`` and re-nested on read.
 * Idempotent: ``trajectory_id`` (the canonical results path) is the primary key;
   re-ingesting deletes the trajectory's child rows via ``ON DELETE CASCADE`` and
   re-inserts, so a rerun is a clean replace.
 
-The DB is a derived, rebuildable index -- the ``trajectory.json`` files remain
+The DB is a derived, rebuildable index -- the ``trajectory.atif.jsonl`` files remain
 the source of truth.
 
 Usage::
@@ -44,7 +45,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from atif_converter import (
+import atif
+from atif.v1 import (
     Agent,
     ContentPart,
     FinalMetrics,
@@ -56,6 +58,9 @@ from atif_converter import (
     ToolCall,
     Trajectory,
 )
+from pydantic import TypeAdapter
+
+from sregym.traces import atif_v2
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +75,7 @@ CLI_DEFAULT_DB_PATH = Path("results") / DEFAULT_DB_PATH
 # type) are typed columns; the JSONB columns below hold the leaves that CANNOT
 # be fixed columns -- not omissions, just the irreducibly variable shapes:
 #   * arguments / *_extra      -> free-form / open-ended objects (per tool, custom)
-#   * message_parts / content_parts -> multimodal ContentPart[] (mixed text+image)
+#   * message_parts / content_parts -> multimodal ContentPart[]
 #   * subagent_ref             -> SubagentTrajectoryRef[]
 #   * tool_definitions         -> OpenAI-style function defs (variable)
 #   * prompt/completion_token_ids, logprobs -> variable-length per-token arrays
@@ -206,12 +211,19 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
 # pull it back with json() -> text -> json.loads. Callers doing SQL drill-down
 # use json_extract(col, '$.path') / col ->> '$.path' directly on the blob.
 
+_JSON_VALUE = TypeAdapter(Any)
+
+
+def _json_compatible(value: Any) -> Any:
+    """Apply the SDK model's JSON mode to an individual stored value."""
+    return _JSON_VALUE.dump_python(value, mode="json", exclude_none=True)
+
 
 def _dump(value: Any) -> str | None:
     """JSON-encode a value for a ``jsonb(?)`` bind, or None to store SQL NULL."""
     if value is None:
         return None
-    return json.dumps(value, ensure_ascii=False)
+    return json.dumps(_json_compatible(value), ensure_ascii=False)
 
 
 def _batch_from_results_path(results_path: str | None) -> str | None:
@@ -253,7 +265,8 @@ def _insert_trajectory(
     if not trajectory.trajectory_id:
         raise ValueError("Trajectory.trajectory_id is required for storage")
 
-    sregym = (trajectory.extra or {}).get("sregym", {})
+    # The index also reads values from this JSON metadata into scalar columns.
+    sregym = _json_compatible((trajectory.extra or {}).get("sregym"))
     if not isinstance(sregym, dict):
         sregym = {}
     agent = trajectory.agent
@@ -391,24 +404,24 @@ def upsert(trajectory: Trajectory, db_path: Path | str = DEFAULT_DB_PATH) -> str
 
 
 def ingest_trajectory_file(path: Path | str, db_path: Path | str = DEFAULT_DB_PATH) -> str | None:
-    """Load, validate, and store one ``trajectory.json``; return its id or None."""
+    """Load, validate, and store one ``trajectory.atif.jsonl``; return its id or None."""
     path = Path(path)
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        trajectory = Trajectory.model_validate(payload)
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        trajectory = atif_v2.load_v1(path)
+    except (OSError, ValueError, atif.AtifError) as exc:
         logger.warning("Skipping %s: %s", path, exc)
         return None
     return upsert(trajectory, db_path)
 
 
 def ingest_tree(root: Path | str, db_path: Path | str = DEFAULT_DB_PATH) -> list[str]:
-    """Ingest every ``trajectory.json`` under ``root`` (or a single file).
+    """
+    Ingest every ``trajectory.atif.jsonl`` under ``root`` (or a single file).
 
     Returns the list of stored root ``trajectory_id``s.
     """
     root = Path(root)
-    files = [root] if root.is_file() else sorted(root.rglob("trajectory.json"))
+    files = [root] if root.is_file() else sorted(root.rglob(atif_v2.V2_FILENAME))
     stored: list[str] = []
     for f in files:
         tid = ingest_trajectory_file(f, db_path)
@@ -694,8 +707,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging.")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_ingest = sub.add_parser("ingest", help="Ingest trajectory.json files under a path.")
-    p_ingest.add_argument("path", type=Path, help="A results/ tree or a single trajectory.json.")
+    p_ingest = sub.add_parser("ingest", help="Ingest trajectory.atif.jsonl files under a path.")
+    p_ingest.add_argument("path", type=Path, help="A results/ tree or a single trajectory.atif.jsonl.")
 
     p_list = sub.add_parser("list", help="List stored trajectories.")
     p_list.add_argument("--problem", help="Filter by problem_id.")

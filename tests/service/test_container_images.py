@@ -22,6 +22,9 @@ def test_agent_langgraph_dependencies_match_the_lockfile():
     # LangGraph, even when pip accepts their declared dependency ranges.
     for name in ("langchain-core", "langgraph", "langgraph-checkpoint", "langgraph-prebuilt", "langgraph-sdk"):
         assert requirements[name] == locked[name]
+    # Stratus reads MCP results through fastmcp, whose return type changed in 2.10.
+    for name in ("pydantic", "fastmcp", "mcp[cli]"):
+        assert requirements[name] == locked[name.removesuffix("[cli]")]
 
 
 def test_cached_image_needs_no_pull_or_build(monkeypatch):

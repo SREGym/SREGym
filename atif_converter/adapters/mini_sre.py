@@ -40,7 +40,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from ..atif import (
+from atif.v1 import (
     Agent,
     Metrics,
     Observation,
@@ -49,6 +49,7 @@ from ..atif import (
     ToolCall,
     Trajectory,
 )
+
 from ..errors import ConversionFailedError
 from ._common import TOKEN_METRICS_VERSION, _aggregate_final_metrics, _load_jsonl, _stringify
 

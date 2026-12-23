@@ -1,7 +1,7 @@
 """Gemini CLI -> ATIF v1.7 adapter.
 
 A clean port of Harbor's ``GeminiCli._convert_gemini_to_atif`` and
-``_load_gemini_session`` (see ``atif_converter/atif/UPSTREAM.md``) into
+``_load_gemini_session`` (see ``atif_converter/UPSTREAM.md``) into
 standalone, pure functions with no dependency on ``harbor`` or
 ``BaseInstalledAgent``.
 
@@ -41,7 +41,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from ..atif import (
+from atif.v1 import (
     Agent,
     Metrics,
     Observation,
@@ -50,6 +50,7 @@ from ..atif import (
     ToolCall,
     Trajectory,
 )
+
 from ._common import _aggregate_final_metrics, _stringify, _sum_tokens
 
 logger = logging.getLogger(__name__)
