@@ -27,8 +27,6 @@ from sregym.traces.atif_v2 import SREGYM_EXTENSION, RunOutcome, root_entry, set_
 
 logger = logging.getLogger(__name__)
 
-# Where the atif SDK keeps a v1 trajectory's ``extra`` after upgrading it.
-
 # Longest-suffix map of problem_id -> canonical application display name.
 # Suffixes mirror the ``app_name=`` keys in
 # ``sregym/conductor/problems/registry.py`` and the AppRegistry display names in

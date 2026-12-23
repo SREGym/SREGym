@@ -12,7 +12,7 @@ from pathlib import Path
 import atif
 
 from atif_converter.adapters import claudecode
-from sregym.traces import convert
+from sregym.traces import convert, postprocess, store
 from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 
@@ -126,6 +126,29 @@ def test_no_submission_still_has_complete_sregym_meta(tmp_path):
     assert sregym["application"] == "Social Network"
     assert sregym["run"] == 2
     assert "diagnosis_submitted_step" not in sregym
+
+
+def test_published_cost_survives_a_session_without_usage(tmp_path):
+    run_dir = tmp_path / "results" / "b" / "claudecode" / "problem" / "run_1"
+    event = _assistant("m1", [{"type": "text", "text": "Done."}], ts="2026-06-29T05:00:00Z")
+    del event["message"]["usage"]
+    _write_session(run_dir, [event])
+    (run_dir / "claude-code.txt").write_text('{"type":"result","total_cost_usd":0.125}\n', encoding="utf-8")
+
+    path = postprocess.write_trajectory(run_dir)
+
+    doc = atif.load(path)
+    assert atif.validate_document(doc) == []
+    root = root_entry(doc)
+    assert root.trajectory.final_metrics.total_cost_usd == 0.125
+    assert root.trajectory.final_metrics.total_steps == 1
+    assert root.trajectory.final_metrics.total_input_tokens is None
+    (session,) = doc.sessions
+    (preview,) = doc.meta.manifest.sessions
+    assert session.session.final_metrics.total_cost_usd == preview.session.final_metrics.total_cost_usd == 0.125
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert store.get(tid, db).final_metrics.total_cost_usd == 0.125
 
 
 def _assert_valid(doc):

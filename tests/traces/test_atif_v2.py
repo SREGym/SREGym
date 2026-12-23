@@ -12,8 +12,9 @@ from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
 from atif.v2.models import AgentMetadata, DocumentMeta, Step, Trajectory
 
 from atif_converter import convert
-from sregym.traces import atif_v2, postprocess, store
+from sregym.traces import atif_v2, export, postprocess, store
 from sregym.viewer.catalog import Catalog
+from sregym.viewer.reader import field_value
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -81,6 +82,84 @@ def test_converted_v2_document_survives_write_and_read(tmp_path, agent):
 
     assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
     assert atif.dumps(atif.load(path)) == atif.dumps(doc)
+
+
+@pytest.mark.parametrize(
+    ("agent", "call_count", "reasoning", "cache_write"),
+    [
+        ("claudecode", 13, None, 17710),
+        ("codex", 21, 2942, None),
+        ("copilot", 0, None, None),
+        ("gemini", 35, 6748, None),
+        ("opencode", 13, 2388, 0),
+        ("stratus", 22, None, None),
+        ("cloudthinker", 2, None, None),
+        ("mini-sre", 4, 20, None),
+    ],
+)
+def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, call_count, reasoning, cache_write):
+    path = tmp_path / atif_v2.V2_FILENAME
+    doc = _v2_doc(agent)
+    atif_v2.write_v2(doc, path)
+
+    catalog = Catalog(tmp_path)
+    (run,) = catalog.runs()
+    assert run.error is None
+    projection = catalog.load(run.key).trajectory
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert tid
+    stored = store.get(tid, db)
+    assert stored is not None
+    assert stored.to_json_dict() == projection.to_json_dict()
+    step_rows = list(export.iter_rows(db, "steps"))
+    assert sum(row["llm_call_count"] or 0 for row in step_rows) == call_count
+    assert all(row["llm_call_count"] is None for row in step_rows if row["source"] != "agent")
+    assert stored.final_metrics is not None
+    extra = stored.final_metrics.extra or {}
+    assert extra.get("reasoning_tokens") == reasoning
+    assert extra.get("cache_write_tokens") == cache_write
+    if agent == "mini-sre":
+        step = next(step for step in projection.steps if step.source == "agent")
+        assert json.loads(field_value(step, "extra"))["stage"] == "diagnosis"
+        assert stored.extra["mini_sre"]["stages"][0]["stage"] == "diagnosis"
+        assert stored.agent.extra["protocol"] == "mini"
+        assert step.observation.results[0].extra["exit_code"] == 0
+    if agent == "copilot":
+        assert extra["copilot_result"]["exitCode"] == 0
+
+
+def test_forked_codex_rollout_passes_through_writer_and_reader(tmp_path):
+    run_dir = tmp_path / "results" / "b" / "codex" / "problem" / "run_1"
+    sessions = run_dir / "sessions" / "logs"
+    sessions.mkdir(parents=True)
+    source = next(FIXTURES.glob(AGENT_LOGS["codex"]))
+    found_session_meta = False
+    with source.open(encoding="utf-8") as original, (sessions / source.name).open("w", encoding="utf-8") as fork:
+        for line in original:
+            event = json.loads(line)
+            if event["type"] == "session_meta":
+                found_session_meta = True
+                event["payload"]["forked_from_id"] = "external-session"
+            fork.write(json.dumps(event) + "\n")
+    assert found_session_meta
+    (run_dir / "problem_results.csv").write_text(
+        "problem_id,attempt,run_status\nproblem,1,complete\n", encoding="utf-8"
+    )
+
+    path = postprocess.write_trajectory(run_dir)
+
+    assert path is not None
+    doc = atif.load(path)
+    assert atif.validate_document(doc) == []
+    root = atif_v2.root_entry(doc)
+    assert root.trajectory.parent_trajectory_id == "external-session"
+    assert root.trajectory.parent_reason == "fork"
+    assert root.trajectory.status == "completed"
+    (preview,) = doc.meta.manifest.trajectories
+    assert preview.trajectory.status == root.trajectory.status
+    assert atif_v2.sregym_meta(doc)["problem_id"] == "problem"
+    assert store.ingest_trajectory_file(path, tmp_path / "traces.db") == root.trajectory_id
 
 
 @pytest.mark.parametrize(

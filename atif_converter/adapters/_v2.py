@@ -21,6 +21,15 @@ from atif.v2 import (
 SCHEMA_VERSION = "ATIF-v2.0"
 
 
+def root_entry(doc: AtifTrajectoriesDocument) -> TrajectoryWithSteps:
+    """Find the single document root, which can reference a parent in another file."""
+    ids = {entry.trajectory_id for entry in doc.trajectories}
+    roots = [entry for entry in doc.trajectories if entry.trajectory.parent_trajectory_id not in ids]
+    if len(roots) != 1:
+        raise ValueError(f"The document has {len(roots)} roots, expected one.")
+    return roots[0]
+
+
 def timestamp(value: Any) -> str | None:
     """RFC 3339 UTC time ("...Z") for an ISO 8601 string, or None."""
     if not isinstance(value, str) or not value.strip():

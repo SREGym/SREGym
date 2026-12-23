@@ -15,8 +15,11 @@ from typing import Any, Literal
 
 import atif
 from atif.v1 import Trajectory
-from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
+from atif.v2.documents import AtifTrajectoriesDocument
 from atif.v2.records import AtifRecord
+
+from atif_converter.adapters._v2 import root_entry as root_entry
+from sregym.traces._v1_compat import preserve_native_fields
 
 V2_FILENAME = "trajectory.atif.jsonl"
 # SREGym's own run metadata (problem, run, grade, stages) on the root trajectory.
@@ -24,11 +27,6 @@ SREGYM_EXTENSION = "org.sregym"
 RunOutcome = Literal["completed", "failed"]
 # A single result can take up most of the viewer's existing 64 MiB file budget.
 _READ_LIMITS = atif.ReadLimits(max_line_bytes=64 * 1024 * 1024)
-
-
-def root_entry(doc: AtifTrajectoriesDocument) -> TrajectoryWithSteps:
-    """The top-level trajectory; subagent trajectories have a parent."""
-    return next(entry for entry in doc.trajectories if entry.trajectory.parent_trajectory_id is None)
 
 
 def sregym_meta(doc: AtifTrajectoriesDocument) -> dict[str, Any]:
@@ -88,13 +86,16 @@ def load_v1(path: Path) -> Trajectory:
     for finding in atif.validate_document(doc):
         if finding.severity == atif.Severity.ERROR:
             raise ValueError(f"Invalid ATIF v2 trajectory: {finding.rule_id}")
+    preserve_native_fields(doc)
     trajectories = atif.downgrade_to_v1(doc)
     if len(trajectories) != 1:
         raise ValueError(f"The file holds {len(trajectories)} top-level trajectories, expected one.")
     trajectory = trajectories[0]
-    # Downgrading drops extensions it does not know, so restore SREGym's metadata
-    # where the v1 readers expect it.
-    meta = sregym_meta(doc)
-    if meta:
-        trajectory.extra = {**(trajectory.extra or {}), "sregym": meta}
+    extensions = root_entry(doc).trajectory.extensions or {}
+    extra = dict(trajectory.extra or {})
+    if mini_sre := extensions.get("org.sregym.mini_sre"):
+        extra["mini_sre"] = mini_sre
+    if meta := extensions.get(SREGYM_EXTENSION):
+        extra["sregym"] = meta
+    trajectory.extra = extra or trajectory.extra
     return trajectory
