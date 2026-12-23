@@ -68,18 +68,14 @@ def _metrics_from_usage(usage: dict[str, Any] | None) -> StepMetrics | None:
     details = details if isinstance(details, dict) else {}
     output_details = usage.get("output_token_details")
     output_details = output_details if isinstance(output_details, dict) else {}
-    input_tokens = _int_or_none(usage.get("input_tokens"))
-    output_tokens = _int_or_none(usage.get("output_tokens"))
-    cached = _int_or_none(details.get("cache_read"))
-    if input_tokens is None and output_tokens is None and cached is None:
-        return None
-    return StepMetrics(
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        cache_read_tokens=cached,
-        cache_write_tokens=_int_or_none(details.get("cache_creation")),
-        reasoning_tokens=_int_or_none(output_details.get("reasoning")),
-    )
+    counts = {
+        "input_tokens": _int_or_none(usage.get("input_tokens")),
+        "output_tokens": _int_or_none(usage.get("output_tokens")),
+        "cache_read_tokens": _int_or_none(details.get("cache_read")),
+        "cache_write_tokens": _int_or_none(details.get("cache_creation")),
+        "reasoning_tokens": _int_or_none(output_details.get("reasoning")),
+    }
+    return StepMetrics(**counts) if any(value is not None for value in counts.values()) else None
 
 
 def _model_from_response(resp_meta: dict[str, Any] | None) -> ModelMetadata | None:

@@ -7,6 +7,7 @@ import atif
 import pytest
 
 from atif_converter.adapters import stratus
+from atif_converter.adapters._v2 import TOKENS_EXTENSION
 from sregym.traces import postprocess, store
 
 TRAJ_NAME = "0705_0000_p_stratus_agent_trajectory.jsonl"
@@ -52,6 +53,35 @@ def _event(stage, idx, messages, *, submitted=False, num_steps=0):
         "messages": messages,
         "last_message": messages[-1] if messages else {},
     }
+
+
+@pytest.mark.parametrize(
+    "details, field, value",
+    [
+        ({"input_token_details": {"cache_creation": 9}}, "cache_write_tokens", 9),
+        ({"output_token_details": {"reasoning": 7}}, "reasoning_tokens", 7),
+        ({"output_token_details": {"reasoning": 0}}, "reasoning_tokens", 0),
+    ],
+)
+def test_standalone_token_breakdowns_survive_readback(tmp_path, details, field, value):
+    run_dir = _run_dir(tmp_path)
+    msg = {"type": "AIMessage", "content": "done", "usage_metadata": details}
+    _write(run_dir, [_event("diagnosis", 0, [msg])])
+    path = postprocess.write_trajectory(run_dir)
+    assert path is not None
+    doc = atif.load(path)
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    metrics = _steps(doc)[0].metrics
+    assert metrics is not None
+    assert getattr(metrics, field) is None
+    withheld = {f"unpromoted_{field}": value}
+    assert metrics.extensions[TOKENS_EXTENSION] == withheld
+    assert getattr(doc.trajectories[0].trajectory.final_metrics, f"total_{field}") is None
+
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert tid is not None
+    assert store.get(tid, db).steps[0].metrics.extra[TOKENS_EXTENSION] == withheld
 
 
 def test_no_trajectory_file_returns_none(tmp_path):
