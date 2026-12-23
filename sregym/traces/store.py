@@ -63,6 +63,7 @@ DEFAULT_DB_PATH = Path("traces.db")
 CLI_DEFAULT_DB_PATH = Path("results") / DEFAULT_DB_PATH
 
 SCHEMA_VERSION = 4
+_TRACE_TABLES = {"documents", "trajectories", "steps", "actions"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -228,6 +229,10 @@ class OldLayoutError(RuntimeError):
     """The database was built with an older layout and has to be rebuilt."""
 
 
+class InvalidTraceDatabase(ValueError):
+    """The database does not contain an SREGym trace store."""
+
+
 class SourceConflictError(ValueError):
     """Two different input files assert the same root trajectory ID."""
 
@@ -248,21 +253,51 @@ class TrajectorySummary:
 
 
 def check_layout(conn: sqlite3.Connection, db_path: Path | str) -> bool:
-    """Check the layout without modifying the database; return whether it exists."""
-    tables = {
-        row[0]
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('tool_calls', 'trajectories', 'documents')"
-        )
-    }
-    initialized = "trajectories" in tables or "documents" in tables
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if "tool_calls" in tables or (initialized and (len(tables) != 2 or version != SCHEMA_VERSION)):
+    """Return whether the database is initialized; reject nonempty unknown layouts."""
+    # Read the header and catalog in one snapshot even if a writer is initializing the file.
+    rows = conn.execute("""
+        SELECT user_version, application_id, type, name
+        FROM pragma_user_version(), pragma_application_id()
+        LEFT JOIN sqlite_schema ON name NOT GLOB 'sqlite_*'
+    """).fetchall()
+    version, application_id = rows[0][:2]
+    tables = {row[3] for row in rows if row[2] == "table"}
+    if application_id == 0 and version == SCHEMA_VERSION and tables >= _TRACE_TABLES:
+        return True
+    if application_id == 0 and version == 0 and rows[0][3] is None:
+        return False
+    if (
+        application_id == 0
+        and 0 <= version < SCHEMA_VERSION
+        and tables & {"tool_calls", "trajectories", "documents"}
+        and tables <= _TRACE_TABLES | {"tool_calls"}
+    ):
         raise OldLayoutError(
-            f"{db_path} uses an old trace database layout. Delete it and run "
-            "`python -m sregym.traces.store ingest results/` again to rebuild it from the trajectory files."
+            f"{db_path} uses an old trace database layout. Run "
+            "`python -m sregym.traces.store --db <new-db> ingest results/` to rebuild from the trajectory files."
         )
-    return initialized
+    raise InvalidTraceDatabase(f"{db_path} is not an initialized SREGym trace database.")
+
+
+def require_layout(conn: sqlite3.Connection, db_path: Path | str) -> None:
+    """Reject empty, obsolete, and unrelated databases when reading traces."""
+    if not check_layout(conn, db_path):
+        raise InvalidTraceDatabase(f"{db_path} is not an initialized SREGym trace database.")
+
+
+@contextmanager
+def _read_connection(db_path: Path | str) -> Iterator[sqlite3.Connection]:
+    path = Path(db_path)
+    if not path.exists():
+        raise InvalidTraceDatabase(f"No such trace database: {path}")
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN")  # Validate and read rows from the same snapshot.
+        require_layout(conn, db_path)
+        yield conn
+    finally:
+        conn.close()
 
 
 @contextmanager
@@ -273,7 +308,13 @@ def connect(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connectio
     conn.execute("PRAGMA foreign_keys = ON")
     try:
         if not check_layout(conn, db_path):
-            conn.executescript(f"BEGIN IMMEDIATE;\n{_SCHEMA}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;")
+            conn.execute("BEGIN IMMEDIATE")
+            # Recheck while holding the write lock; another process may have initialized it.
+            if not check_layout(conn, db_path):
+                for statement in _SCHEMA.strip().rstrip(";").split(";"):
+                    conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.commit()
         yield conn
         conn.commit()
     finally:
@@ -416,11 +457,7 @@ def _insert_trajectory(
     for key in ("trajectory", "steps", "session_id", "trajectory_id"):
         entry_rest.pop(key, None)
 
-    sregym = {}
-    if entry.trajectory_id == root_id:
-        sregym = _json_compatible((entry.trajectory.extensions or {}).get(atif_v2.SREGYM_EXTENSION))
-        if not isinstance(sregym, dict):
-            sregym = {}
+    sregym = _json_compatible(atif_v2.trajectory_metadata(entry.trajectory)) if entry.trajectory_id == root_id else {}
     submitted = sregym.get("submitted")
     _insert(
         conn,
@@ -504,17 +541,19 @@ def _record_envelopes(doc: AtifTrajectoriesDocument) -> list[dict[str, Any]]:
 def upsert(
     doc: AtifTrajectoriesDocument, db_path: Path | str = DEFAULT_DB_PATH, *, source_path: Path | None = None
 ) -> str:
-    """Replace a document by root ID. File imports may only replace the same source path."""
+    """Replace a document by root ID; keep its source unless importing from the same path."""
     root = atif_v2.root_entry(doc)
     source = str(source_path.resolve()) if source_path is not None else None
     envelopes = _record_envelopes(doc)
     with connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        if source is not None:
-            prior = conn.execute(
-                "SELECT source_path FROM documents WHERE root_trajectory_id = ?", (root.trajectory_id,)
-            ).fetchone()
-            if prior is not None and prior["source_path"] != source:
+        prior = conn.execute(
+            "SELECT source_path FROM documents WHERE root_trajectory_id = ?", (root.trajectory_id,)
+        ).fetchone()
+        if prior is not None:
+            if source is None:
+                source = prior["source_path"]
+            elif prior["source_path"] != source:
                 existing = prior["source_path"] or "a document without a file source"
                 raise SourceConflictError(
                     f"Root trajectory ID {root.trajectory_id!r} already belongs to {existing}; "
@@ -608,14 +647,24 @@ def _restore_records(envelopes: list[dict[str, Any]], entries: dict[str, dict[st
     # Use the SDK reader to restore record metadata and order, without depending
     # on its private attributes or buffering a second large copy in memory.
     with SpooledTemporaryFile(max_size=8 * 1024 * 1024) as wire:
+        max_line_bytes = 1
         for envelope in envelopes:
             if envelope["type"] == "trajectory":
                 envelope["trajectory"] = entries[envelope["trajectory_id"]]["trajectory"]
             elif envelope["type"] == "step":
                 envelope["step"] = steps[(envelope["trajectory_id"], envelope["step"])]
-            wire.write(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+            record = json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            max_line_bytes = max(max_line_bytes, len(record))
+            wire.write(record + b"\n")
+        # The input was already checked. Re-encoding DB values can change the
+        # byte length (for example 1e-7 -> 1e-07), even when the record is unchanged.
+        size = max(wire.tell(), 1)
         wire.seek(0)
-        doc = atif.load(wire, unknown="preserve", limits=atif_v2.READ_LIMITS)
+        doc = atif.load(
+            wire,
+            unknown="preserve",
+            limits=atif.ReadLimits(max_line_bytes=max_line_bytes, max_document_bytes=size, max_total_bytes=size),
+        )
     if not isinstance(doc, AtifTrajectoriesDocument):
         raise ValueError("Expected an ATIF trajectories document.")
     return doc
@@ -629,8 +678,7 @@ def get(
     Pass ``root_trajectory_id`` to look up an ID within a specific document.
     An unqualified lookup prefers a root and raises if multiple subagents match.
     """
-    with connect(db_path) as conn:
-        conn.execute("BEGIN")  # Read the document and its rows from one snapshot.
+    with _read_connection(db_path) as conn:
         sql = "SELECT root_trajectory_id FROM trajectories WHERE trajectory_id = ?"
         if root_trajectory_id is not None:
             found = conn.execute(sql + " AND root_trajectory_id = ?", (trajectory_id, root_trajectory_id)).fetchall()
@@ -698,7 +746,7 @@ def query(
         "SELECT trajectory_id, root_trajectory_id, agent_name, problem_id, application, run, submitted, "
         "num_steps, total_cost_usd FROM trajectories" + where + " ORDER BY problem_id, agent_name, run"
     )
-    with connect(db_path) as conn:
+    with _read_connection(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
     return [
         TrajectorySummary(
@@ -719,7 +767,7 @@ def query(
 def stats(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any]:
     """Counts overall and grouped by problem type and agent (root trajectories)."""
     root = "WHERE trajectory_id = root_trajectory_id"
-    with connect(db_path) as conn:
+    with _read_connection(db_path) as conn:
         total = conn.execute(f"SELECT COUNT(*) AS n FROM trajectories {root}").fetchone()["n"]
         by_problem = {
             r["problem_id"]: r["n"]
@@ -769,7 +817,14 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(name)s: %(message)s",
     )
+    try:
+        return _run_command(args)
+    except (OldLayoutError, InvalidTraceDatabase, sqlite3.Error) as exc:
+        print(exc, file=sys.stderr)
+        return 2
 
+
+def _run_command(args: argparse.Namespace) -> int:
     if args.command == "ingest":
         if not args.path.exists():
             print(f"path does not exist: {args.path}", file=sys.stderr)
@@ -778,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
         for tid in stored:
             print(tid)
         logger.info("Ingested %d trajectory(ies) into %s.", len(stored), args.db)
-        return 0
+        return 2 if not stored and args.path.is_file() else 0
 
     if args.command == "list":
         submitted = {"true": True, "false": False}.get(getattr(args, "submitted", None))

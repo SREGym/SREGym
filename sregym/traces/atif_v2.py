@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import atif
+from atif.v2 import Trajectory
 from atif.v2.documents import AtifTrajectoriesDocument
 from atif.v2.records import AtifRecord
 
@@ -19,6 +20,7 @@ from atif_converter.adapters._v2 import root_entry as root_entry
 V2_FILENAME = "trajectory.atif.jsonl"
 # SREGym's own run metadata (problem, run, grade, stages) on the root trajectory.
 SREGYM_EXTENSION = "org.sregym"
+_V1_EXTENSION = "com.harborframework.v1"
 RunOutcome = Literal["completed", "failed"]
 # A single result can take up most of the viewer's existing 64 MiB file budget.
 READ_LIMITS = atif.ReadLimits(max_line_bytes=64 * 1024 * 1024)
@@ -26,7 +28,19 @@ READ_LIMITS = atif.ReadLimits(max_line_bytes=64 * 1024 * 1024)
 
 def sregym_meta(doc: AtifTrajectoriesDocument) -> dict[str, Any]:
     """SREGym's run metadata from the root trajectory, or an empty dict."""
-    return dict((root_entry(doc).trajectory.extensions or {}).get(SREGYM_EXTENSION) or {})
+    return trajectory_metadata(root_entry(doc).trajectory)
+
+
+def trajectory_metadata(trajectory: Trajectory) -> dict[str, Any]:
+    """Read native metadata or the legacy extra preserved by the SDK's v2 migration."""
+    extensions = trajectory.extensions or {}
+    if SREGYM_EXTENSION in extensions:
+        metadata = extensions[SREGYM_EXTENSION]
+    else:
+        legacy = extensions.get(_V1_EXTENSION)
+        extra = legacy.get("extra") if isinstance(legacy, dict) else None
+        metadata = extra.get("sregym") if isinstance(extra, dict) else None
+    return dict(metadata) if isinstance(metadata, dict) else {}
 
 
 def set_outcome(doc: AtifTrajectoriesDocument, outcome: RunOutcome | None) -> None:

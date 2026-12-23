@@ -7,9 +7,9 @@ Three tables, because they answer different questions:
     duration and totals of the attempt.
 
 ``steps``
-    One row per step, including subagent steps. Carries ``offset_s`` and ``step_frac``,
-    measured from each trajectory's first step so trajectories of different
-    lengths and start times can be compared.
+    One row per recorded step, including subagent steps. Inherited Delta Mode
+    context is not duplicated. ``offset_s`` and ``step_frac`` use each trajectory's
+    first recorded step as the origin.
 
 ``tools``
     One row per action (a tool call and its output), for asking how two runs
@@ -22,6 +22,8 @@ or have to wait while CSV rows are written.
 
 Existing reports are only replaced if their ownership and access metadata can
 be preserved. Use a new output directory on filesystems that do not support this.
+Exports to the same directory cannot publish concurrently. Each file is replaced
+atomically; readers that need a matching set should wait for the export to finish.
 
 Cumulative columns (``cum_cost_usd``, ``cum_input_tokens``, ...) are
 precomputed rather than left to the plotting tool, because a running total is
@@ -38,6 +40,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import json
 import logging
 import os
@@ -53,17 +56,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from urllib.parse import quote
 
-from sregym.traces.store import SCHEMA_VERSION, OldLayoutError, check_layout
+from sregym.traces.store import InvalidTraceDatabase, OldLayoutError, require_layout
 
 logger = logging.getLogger("all.sregym.traces.export")
 
 TABLES = ("runs", "steps", "tools")
-_TRACE_TABLES = {"documents", "trajectories", "steps", "actions"}
 _SNAPSHOT_STALL_SECONDS = 10
-
-
-class InvalidTraceDatabase(ValueError):
-    """The database does not contain the current trace store schema."""
 
 
 class ReportRollbackError(OSError):
@@ -189,13 +187,6 @@ def _connect(db_path: Path | str) -> sqlite3.Connection:
     return conn
 
 
-def _validate_schema(conn: sqlite3.Connection, db_path: Path | str) -> None:
-    check_layout(conn, db_path)  # Keep the rebuild advice for known older layouts.
-    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-    if conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION or not tables >= _TRACE_TABLES:
-        raise InvalidTraceDatabase(f"{db_path} is not an initialized SREGym trace database.")
-
-
 def _copy_snapshot(source: sqlite3.Connection, snapshot: sqlite3.Connection) -> None:
     best_remaining = None
     last_progress = time.monotonic()
@@ -222,10 +213,10 @@ def _snapshot(db_path: Path | str) -> Iterator[sqlite3.Connection]:
         closing(sqlite3.connect(Path(scratch) / "snapshot.db")) as snapshot,
     ):
         with closing(_connect(db_path)) as source:
-            _validate_schema(source, db_path)
+            require_layout(source, db_path)
             _copy_snapshot(source, snapshot)
         snapshot.row_factory = sqlite3.Row
-        _validate_schema(snapshot, db_path)
+        require_layout(snapshot, db_path)
         yield snapshot
 
 
@@ -431,6 +422,57 @@ def _access_attributes(fd: int) -> dict[str, bytes]:
     return {name: os.getxattr(fd, name) for name in os.listxattr(fd)}
 
 
+def _copy_darwin_attributes(source: int, target: int) -> None:
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Darwin's copyfile.h. Copy only xattrs; leave the staged report data intact.
+    copyfile_xattr = 1 << 2
+    libc.fcopyfile.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    if libc.fcopyfile(source, target, None, copyfile_xattr) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, f"Cannot copy existing report extended attributes: {os.strerror(error)}")
+
+    # fcopyfile's ACL option merges inherited entries instead of copying the
+    # exact access list. Read and set it directly through Darwin's sys/acl.h.
+    acl_type_extended = 0x100
+    libc.acl_get_fd_np.argtypes = [ctypes.c_int, ctypes.c_int]
+    libc.acl_get_fd_np.restype = ctypes.c_void_p
+    libc.acl_init.argtypes = [ctypes.c_int]
+    libc.acl_init.restype = ctypes.c_void_p
+    libc.acl_set_fd_np.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    acl = libc.acl_get_fd_np(source, acl_type_extended)
+    if not acl and ctypes.get_errno() == errno.ENOENT:
+        acl = libc.acl_init(0)  # Remove any ACL the staging directory supplied.
+    if not acl:
+        error = ctypes.get_errno()
+        raise OSError(error, f"Cannot read existing report ACL: {os.strerror(error)}")
+    try:
+        if libc.acl_set_fd_np(target, acl, acl_type_extended) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, f"Cannot preserve existing report ACL: {os.strerror(error)}")
+    finally:
+        libc.acl_free(acl)
+
+
+def _copy_report_attributes(source: int, target: int, path: Path) -> None:
+    if sys.platform == "darwin":
+        _copy_darwin_attributes(source, target)
+        return
+    if not hasattr(os, "listxattr"):
+        raise OSError(f"Cannot verify existing report access metadata on this platform: {path}; use a new output path.")
+    attrs = _access_attributes(source)
+    inherited = _access_attributes(target)
+    for name in inherited.keys() - attrs.keys():
+        os.removexattr(target, name)
+    for name, value in attrs.items():
+        if inherited.get(name) != value:
+            os.setxattr(target, name, value)
+    if _access_attributes(target) != attrs:
+        raise OSError(f"Cannot preserve existing report access metadata: {path}")
+
+
 def _back_up_report(path: Path, staged: Path, backup: Path) -> Path | None:
     """Keep the previous inode and give the replacement the same access metadata."""
     try:
@@ -441,32 +483,23 @@ def _back_up_report(path: Path, staged: Path, backup: Path) -> Path | None:
         raise OSError(f"Existing report is not a regular file: {path}")
     if previous.st_uid != os.geteuid() or not previous.st_mode & 0o222:
         raise PermissionError(f"Existing report is not owned and writable by this user: {path}")
-    if not hasattr(os, "listxattr"):
-        raise OSError(f"Cannot verify existing report access metadata on this platform: {path}; use a new output path.")
-
     source = os.open(path, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         current = os.fstat(source)
         if not os.path.samestat(previous, current):
             raise OSError(f"Existing report changed while preparing export: {path}")
-        attrs = _access_attributes(source)
         with staged.open("rb") as handle:
             target = handle.fileno()
             if os.fstat(target).st_gid != current.st_gid:
                 os.fchown(target, -1, current.st_gid)
             os.fchmod(target, stat.S_IMODE(current.st_mode))
-            inherited = _access_attributes(target)
-            for name in inherited.keys() - attrs.keys():
-                os.removexattr(target, name)
-            for name, value in attrs.items():
-                if inherited.get(name) != value:
-                    os.setxattr(target, name, value)
+            _copy_report_attributes(source, target, path)
             replacement = os.fstat(target)
             if (replacement.st_uid, replacement.st_gid, stat.S_IMODE(replacement.st_mode)) != (
                 current.st_uid,
                 current.st_gid,
                 stat.S_IMODE(current.st_mode),
-            ) or _access_attributes(target) != attrs:
+            ):
                 raise OSError(f"Cannot preserve existing report access metadata: {path}")
         os.link(path, backup, follow_symlinks=False)
         if not os.path.samestat(current, backup.lstat()):
@@ -524,11 +557,12 @@ def _write_files(
             with staged.open("w", encoding="utf-8", newline="") as handle:
                 count = _write_table(conn, table, handle, delimiter=delimiter, **filters)
             completed.append((path, staged, count))
-        ready = [
-            (path, staged, _back_up_report(path, staged, scratch / f"{path.name}.previous"))
-            for path, staged, _ in completed
-        ]
-        _publish_reports(ready)
+        with _publication_lock(out_dir):
+            ready = [
+                (path, staged, _back_up_report(path, staged, scratch / f"{path.name}.previous"))
+                for path, staged, _ in completed
+            ]
+            _publish_reports(ready)
     except ReportRollbackError as exc:
         keep_backups = True
         raise OSError(f"{exc}. Remaining backups are in {scratch}.") from exc
@@ -536,6 +570,22 @@ def _write_files(
         if not keep_backups:
             shutil.rmtree(scratch)
     return [(path, count) for path, _, count in completed]
+
+
+@contextmanager
+def _publication_lock(out_dir: Path) -> Iterator[None]:
+    """Prevent another exporter from racing with publication or rollback."""
+    import fcntl
+
+    fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise OSError(f"Another export is publishing reports in {out_dir}; try again.") from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

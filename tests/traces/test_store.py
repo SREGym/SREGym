@@ -122,6 +122,21 @@ def test_sample_round_trips(tmp_path):
     assert _json(store.get("t1", db)) == _json(doc)
 
 
+def test_store_reads_a_record_at_the_input_byte_limit(tmp_path, monkeypatch):
+    path = tmp_path / atif_v2.V2_FILENAME
+    db = tmp_path / "traces.db"
+    doc = _sample("at-limit")
+    step = atif_v2.root_entry(doc).steps[-1]
+    step.content.append(ContentPart(type="text", text="x" * 4096))
+    step.metrics.cost_usd = 1e-7  # SDK and standard-library JSON spell this differently.
+    max_line = max(len(atif.dump_record(record)) for record in doc.to_records())
+    monkeypatch.setattr(atif_v2, "READ_LIMITS", atif.ReadLimits(max_line_bytes=max_line))
+
+    atif_v2.write_v2(doc, path)
+    assert store.ingest_trajectory_file(path, db) == "at-limit"
+    assert atif.dumps(store.get("at-limit", db)) == atif.dumps(atif_v2.load_v2(path))
+
+
 def test_round_trip_preserves_native_wire_envelopes(tmp_path):
     doc = build_document(
         [Step(step_id=1, source="agent")],
@@ -304,10 +319,69 @@ def test_file_import_rejects_same_root_from_another_source(tmp_path, caplog):
     assert store.ingest_tree(results, db) == ["copilot-cli"]
     assert "already belongs to" in caplog.text
     assert store.query(db_path=db)[0].problem_id == "before"
+    assert store.main(["--db", str(db), "ingest", str(second)]) == 2
 
     atif_v2.write_v2(_sample("copilot-cli", problem_id="rerun"), first)
     assert store.ingest_trajectory_file(first, db) == "copilot-cli"
     assert store.query(db_path=db)[0].problem_id == "rerun"
+
+
+def test_direct_upsert_preserves_file_source(tmp_path):
+    db = tmp_path / "traces.db"
+    path = tmp_path / atif_v2.V2_FILENAME
+    atif_v2.write_v2(_sample("same-root", problem_id="original"), path)
+    assert store.ingest_trajectory_file(path, db) == "same-root"
+
+    store.upsert(_sample("same-root", problem_id="updated-in-memory"), db)
+    assert store.query(db_path=db)[0].problem_id == "updated-in-memory"
+    assert store.ingest_trajectory_file(path, db) == "same-root"
+    assert store.query(db_path=db)[0].problem_id == "original"
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE TABLE application_data (value TEXT); INSERT INTO application_data VALUES ('keep me');",
+        "PRAGMA user_version = 42;",
+        "PRAGMA application_id = 9876;",
+        "CREATE VIEW application_view AS SELECT 'keep me';",
+    ],
+    ids=["unrelated-table", "unrelated-version", "application-id", "unrelated-view"],
+)
+def test_store_commands_do_not_adopt_foreign_databases(tmp_path, capsys, sql):
+    db = tmp_path / "other-app.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript(sql)
+    before = db.read_bytes()
+    path = tmp_path / atif_v2.V2_FILENAME
+    atif_v2.write_v2(_sample(), path)
+
+    for command in (["list"], ["stats"], ["ingest", str(path)]):
+        assert store.main(["--db", str(db), *command]) == 2
+        assert "not an initialized SREGym trace database" in capsys.readouterr().err
+        assert db.read_bytes() == before
+
+
+def test_list_missing_database_does_not_create_it(tmp_path, capsys):
+    db = tmp_path / "missing.db"
+    assert store.main(["--db", str(db), "list"]) == 2
+    assert "No such trace database" in capsys.readouterr().err
+    assert not db.exists()
+
+
+def test_queries_use_readonly_connections(tmp_path, monkeypatch):
+    db = tmp_path / "traces #5?local.db"
+    store.upsert(_sample("read-only"), db)
+    connect = sqlite3.connect
+
+    def require_readonly(database, **kwargs):
+        assert kwargs.get("uri") and database.endswith("?mode=ro")
+        return connect(database, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", require_readonly)
+    assert store.get("read-only", db) is not None
+    assert store.query(db_path=db)[0].trajectory_id == "read-only"
+    assert store.stats(db)["total"] == 1
 
 
 def test_old_v1_database_is_refused_not_wiped(tmp_path):
@@ -316,7 +390,7 @@ def test_old_v1_database_is_refused_not_wiped(tmp_path):
         conn.execute("CREATE TABLE tool_calls (id INTEGER PRIMARY KEY)")
         conn.execute("INSERT INTO tool_calls DEFAULT VALUES")
 
-    with pytest.raises(store.OldLayoutError, match="Delete it"):
+    with pytest.raises(store.OldLayoutError, match="rebuild from the trajectory files"):
         store.init_db(db)
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0] == 1
@@ -329,7 +403,7 @@ def test_old_v2_database_is_refused_not_wiped(tmp_path):
         conn.execute("CREATE TABLE trajectories (trajectory_id TEXT PRIMARY KEY)")
         conn.execute("INSERT INTO trajectories VALUES ('old-run')")
 
-    with pytest.raises(store.OldLayoutError, match="Delete it"):
+    with pytest.raises(store.OldLayoutError, match="rebuild from the trajectory files"):
         store.init_db(db)
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT trajectory_id FROM trajectories").fetchone()[0] == "old-run"

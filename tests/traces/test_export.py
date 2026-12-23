@@ -10,8 +10,11 @@ import csv
 import io
 import json
 import os
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 from functools import partial
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -403,6 +406,29 @@ def test_cli_writes_all_three_tables(db, tmp_path, capsys):
     assert len(list(csv.DictReader(io.StringIO((out / "runs.csv").read_text())))) == 2
 
 
+def test_cli_rejects_overlapping_publication(db, tmp_path, monkeypatch, capsys):
+    out = tmp_path / "reports"
+    args = ["--db", str(db), "--out-dir", str(out)]
+    assert export.main(args) == 0
+    original = type(out).replace
+    tried = False
+
+    def publish(self, target):
+        nonlocal tried
+        if not tried:
+            tried = True
+            with pytest.raises(SystemExit) as error:
+                export.main([*args, "--problem", "different-filter"])
+            assert error.value.code == 2
+            assert "Another export" in capsys.readouterr().err
+        return original(self, target)
+
+    monkeypatch.setattr(type(out), "replace", publish)
+    assert export.main(args) == 0
+    assert tried
+    assert len(list(csv.DictReader(io.StringIO((out / "runs.csv").read_text())))) == 2
+
+
 def test_export_preserves_group_and_acl_attributes(db, tmp_path):
     if not hasattr(os, "listxattr"):
         pytest.skip("requires xattr support")
@@ -426,6 +452,40 @@ def test_export_preserves_group_and_acl_attributes(db, tmp_path):
     assert report.read_text() != "before\n"
 
 
+@pytest.mark.skipif(not shutil.which("setfacl") or not shutil.which("getfacl"), reason="needs Linux ACL tools")
+def test_export_preserves_a_linux_posix_acl(db, tmp_path):
+    report = tmp_path / "runs.csv"
+    report.write_text("before\n")
+    setting = subprocess.run(["setfacl", "-m", "u:65534:r--", report], capture_output=True, text=True)
+    if setting.returncode != 0:
+        pytest.skip(f"filesystem does not support POSIX ACLs: {setting.stderr}")
+    before = subprocess.check_output(["getfacl", "-c", report])
+    assert export.main(["--db", str(db), "--out-dir", str(tmp_path), "--table", "runs"]) == 0
+    assert subprocess.check_output(["getfacl", "-c", report]) == before
+    assert report.read_text() != "before\n"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires native macOS ACL and xattr APIs")
+@pytest.mark.parametrize("with_acl", [False, True])
+def test_repeat_export_preserves_macos_metadata(db, tmp_path, with_acl):
+    report = tmp_path / "runs.csv"
+    args = ["--db", str(db), "--out-dir", str(tmp_path), "--table", "runs"]
+    assert export.main(args) == 0
+    report.chmod(0o640)
+    if with_acl:
+        subprocess.run(["/bin/chmod", "+a", "everyone allow read", report], check=True)
+    subprocess.run(["/usr/bin/xattr", "-w", "com.sregym.trace-test", "keep", report], check=True)
+    acl_before = subprocess.check_output(["/bin/ls", "-le", report]).splitlines()[1:]
+    before = report.stat()
+
+    assert export.main([*args, "--problem", "no-match"]) == 0
+    assert not list(csv.DictReader(io.StringIO(report.read_text())))
+    assert stat.S_IMODE(report.stat().st_mode) == stat.S_IMODE(before.st_mode)
+    assert (report.stat().st_uid, report.stat().st_gid) == (before.st_uid, before.st_gid)
+    assert subprocess.check_output(["/bin/ls", "-le", report]).splitlines()[1:] == acl_before
+    assert subprocess.check_output(["/usr/bin/xattr", "-p", "com.sregym.trace-test", report]).strip() == b"keep"
+
+
 def test_cli_refuses_to_replace_a_readonly_report(db, tmp_path, capsys):
     old = tmp_path / "runs.csv"
     old.write_text("protected report\n")
@@ -440,7 +500,10 @@ def test_cli_refuses_to_replace_a_readonly_report(db, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("existing_first", [True, False], ids=["restore-old-file", "remove-new-file"])
-@pytest.mark.skipif(not hasattr(os, "listxattr"), reason="requires access metadata support to replace old reports")
+@pytest.mark.skipif(
+    sys.platform != "darwin" and not hasattr(os, "listxattr"),
+    reason="requires access metadata support to replace old reports",
+)
 def test_cli_rolls_back_reports_when_publication_fails(db, tmp_path, monkeypatch, capsys, existing_first):
     out = tmp_path / "reports"
     out.mkdir()
@@ -589,7 +652,7 @@ def test_cli_refuses_old_database_before_overwriting_exports(tmp_path, capsys, t
             export.main(["--db", str(db), *output])
         assert exc.value.code == 2
         captured = capsys.readouterr()
-        assert "sregym.traces.store ingest" in captured.err
+        assert "sregym.traces.store --db <new-db> ingest" in captured.err
         assert not captured.out
     assert old_csv.read_text() == "previous export\n"
     assert not (tmp_path / "steps.csv").exists()
