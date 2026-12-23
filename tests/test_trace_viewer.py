@@ -12,6 +12,9 @@ from urllib.parse import parse_qs, urlsplit
 import atif
 import pytest
 from atif.v1 import Trajectory
+from atif.v2 import AgentMetadata, AtifTrajectoriesDocument, ContentPart, Step, TrajectoryWithSteps
+from atif.v2 import Trajectory as NativeTrajectory
+from atif.v2.documents import DocumentMeta
 from fastapi.testclient import TestClient
 
 from sregym.traces.atif_v2 import SREGYM_EXTENSION, root_entry
@@ -220,6 +223,60 @@ def test_subagents_use_trajectory_id_and_not_shared_session(tmp_path):
     assert "Subagent: reviewer" in page and "Back to the parent trace" in page
     page = client.get("/", params={**TRACE, "doc": "-1"}).text
     assert "The subagent trajectory does not exist" in page
+
+
+def test_delta_child_links_and_jump_use_step_ids_not_positions(tmp_path):
+    doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="trajectories"),
+        trajectories=[
+            TrajectoryWithSteps(
+                trajectory_id="root",
+                trajectory=NativeTrajectory(agent=AgentMetadata(name="main")),
+                steps=[Step(step_id=1, source="agent")],
+            ),
+            TrajectoryWithSteps(
+                trajectory_id="delta",
+                trajectory=NativeTrajectory(
+                    agent=AgentMetadata(name="worker"),
+                    parent_trajectory_id="root",
+                    parent_reason="fork",
+                    parent_step_id=1,
+                    parent_steps_excluded=True,
+                    first_step_id=2,
+                ),
+                steps=[
+                    Step(
+                        step_id=2,
+                        source="agent",
+                        content=[
+                            ContentPart(type="text", text="CHILD_TWO" + "x" * 8100),
+                            ContentPart.model_validate(
+                                {"type": "image", "source": {"uri": "picture.png", "media_type": "image/png"}}
+                            ),
+                        ],
+                    ),
+                    Step(step_id=3, source="agent", content=[ContentPart(type="text", text="CHILD_THREE")]),
+                ],
+            ),
+        ],
+    )
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    path = tmp_path / "trajectory.atif.jsonl"
+    image = b"\x89PNG\r\n\x1a\n" + b"delta image"
+    (tmp_path / "picture.png").write_bytes(image)
+    atif.dump(doc, path)
+    with TestClient(create_app(path)) as client:
+        query = {"run": path.name, "doc": "delta"}
+        page = client.get("/", params=query)
+        assert page.status_code == 200 and 'min="2" max="3"' in page.text
+        assert "step=2" in page.text and "Read the full text" in page.text
+        first = client.get("/text", params={**query, "step": 2})
+        last = client.get("/text", params={**query, "step": 3})
+        assert first.status_code == 200 and "CHILD_TWO" in first.text and "CHILD_THREE" not in first.text
+        assert last.status_code == 200 and "CHILD_THREE" in last.text
+        assert client.get("/text", params={**query, "step": 1}).status_code == 404
+        attachment = client.get("/image", params={**query, "step": 2, "field": "message", "part": 1})
+        assert attachment.status_code == 200 and attachment.content == image
 
 
 @pytest.mark.parametrize("recorded", [True, False])

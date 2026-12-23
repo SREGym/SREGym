@@ -66,10 +66,11 @@ def create_app(source: Path) -> FastAPI:
             raise HTTPException(404, str(exc)) from exc
 
     def selected_field(document: TrajectoryWithSteps, step: int, field: str) -> str | list[ContentPart] | None:
-        if step < 1 or step > len(document.steps):
+        selected_step = next((entry for entry in document.steps if entry.step_id == step), None)
+        if selected_step is None:
             raise HTTPException(404, "The step does not exist.")
         try:
-            return field_value(document.steps[step - 1], field)
+            return field_value(selected_step, field)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
 

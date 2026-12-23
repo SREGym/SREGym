@@ -189,11 +189,13 @@
     </details>
   </form>
   <div class="trace-toolbar">
+    {% if document.steps %}
     <form class="jump" action="/jump" method="get">
       {{ hidden(['focus', 'step_page']) }}
-      <label>Go to step <input type="number" name="focus" min="1" max="{{ document.steps|length }}" value="{{ query.get('focus', '') }}" required></label>
+      <label>Go to step <input type="number" name="focus" min="{{ document.steps[0].step_id }}" max="{{ document.steps[-1].step_id }}" value="{{ query.get('focus', '') }}" required></label>
       <button class="secondary">Go</button>
     </form>
+    {% endif %}
     <p class="trace-count">{{ step_count }} of {{ document.steps|length }} steps{% if 'Unknown' in stage_options %} · Some stages were not recorded.{% endif %}</p>
     <nav aria-label="Step view">
       <a href="{{ url(mode=none, step_page=none, focus=none) }}" {% if query.get('mode') != 'tools' %}aria-current="true"{% endif %}>All steps</a>
