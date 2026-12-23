@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, cast
 
-from atif.v1 import Trajectory
+from atif.v2.documents import AtifTrajectoriesDocument
 
 from .adapters import claudecode, cloudthinker, codex, copilot, gemini, mini_sre, opencode, stratus
 from .errors import (
@@ -29,6 +29,8 @@ SUPPORTED_AGENTS: tuple[AgentName, ...] = (
     "stratus",
 )
 
+# Every adapter gives ATIF v2: the official atif SDK adapters (Claude Code, Codex)
+# and the adapters that build v2 natively.
 _CONVERTERS = {
     "claudecode": claudecode.convert_file,
     "cloudthinker": cloudthinker.convert_file,
@@ -244,11 +246,15 @@ def convert(
     *,
     agent: AgentName | str | None = None,
     telemetry_files: Sequence[Path | str] | None = None,
-) -> Trajectory:
-    """Convert one native agent session file into a validated ATIF trajectory.
+    trajectory_id: str | None = None,
+) -> AtifTrajectoriesDocument:
+    """
+    Convert one native agent session file into an ATIF v2 document.
 
     The agent is detected from file contents unless ``agent`` explicitly selects
-    one of :data:`SUPPORTED_AGENTS`.
+    one of :data:`SUPPORTED_AGENTS`. ``trajectory_id`` names the top-level
+    trajectory; by default it is the session id.
+
     Copilot callers can also supply native OTel JSONL files from the same run
     for token counts absent from the CLI stream. Other agents do not accept
     this option. The converter does not discover telemetry files itself.
@@ -267,15 +273,14 @@ def convert(
     telemetry = [_require_file(file) for file in telemetry_files] if telemetry_files is not None else []
 
     try:
-        trajectory = (
-            copilot.convert_file(path, telemetry_files=telemetry)
-            if telemetry_files is not None
-            else _CONVERTERS[selected](path)
-        )
+        if selected == "copilot":
+            doc = copilot.convert_file(path, telemetry_files=telemetry, trajectory_id=trajectory_id)
+        else:
+            doc = _CONVERTERS[selected](path, trajectory_id=trajectory_id)
     except AtifConverterError:
         raise
     except Exception as exc:
         raise ConversionFailedError(f"{selected} conversion failed for {path}: {exc}") from exc
-    if trajectory is None:
+    if doc is None:
         raise ConversionFailedError(f"{selected} converter produced no trajectory for {path}")
-    return trajectory
+    return doc

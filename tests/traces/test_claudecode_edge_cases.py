@@ -9,9 +9,12 @@ and unreadable/malformed lines.
 import json
 from pathlib import Path
 
-from atif_converter import Trajectory
+import atif
+import pytest
+
 from atif_converter.adapters import claudecode
-from sregym.traces import convert
+from sregym.traces import convert, postprocess, store
+from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 
 def _write_session(run_dir: Path, records: list[dict], *, project: str = "-app") -> None:
@@ -44,7 +47,7 @@ def _assistant(msg_id: str, content: list[dict], *, ts: str, usage: dict | None 
     }
 
 
-def _tool_result(call_id: str, content: str, *, ts: str, is_error: bool = False) -> dict:
+def _tool_result(call_id: str, content: str | dict, *, ts: str, is_error: bool = False) -> dict:
     return {
         "type": "user",
         "uuid": f"u-{call_id}-{ts}",
@@ -65,7 +68,16 @@ def _tool_result(call_id: str, content: str, *, ts: str, is_error: bool = False)
     }
 
 
-def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path):
+@pytest.mark.parametrize(
+    "content",
+    [
+        "old log line: Submission received earlier",
+        {"message": "old log line: Submission received earlier"},
+        {"stdout": "Submission received"},
+    ],
+    ids=["text", "data-unrelated-message", "data-unrelated-field"],
+)
+def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path, content):
     # An agent greps a prior log that merely *contains* the phrase. This must
     # NOT be treated as a submission boundary (no structured envelope).
     run_dir = tmp_path / "results" / "b" / "claudecode" / "p_hotel_reservation" / "run_1"
@@ -78,15 +90,23 @@ def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path):
                 [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "grep x log"}}],
                 ts="2026-06-29T05:00:00.000Z",
             ),
-            _tool_result("c1", "old log line: Submission received earlier", ts="2026-06-29T05:00:01.000Z"),
+            _tool_result("c1", content, ts="2026-06-29T05:00:01.000Z"),
         ],
     )
     traj = convert.convert_run(run_dir)
     assert traj is not None
-    assert "diagnosis_submitted_step" not in traj.extra["sregym"]
+    assert "diagnosis_submitted_step" not in sregym_meta(traj)
 
 
-def test_real_submission_envelope_is_detected(tmp_path):
+@pytest.mark.parametrize(
+    ("content", "part_type"),
+    [
+        ('{"status":"200","message":"Submission received"}', "text"),
+        ({"status": "accepted", "message": "Submission received", "stage": "diagnosis"}, "data"),
+    ],
+    ids=["text", "data"],
+)
+def test_real_submission_envelope_is_detected(tmp_path, content, part_type):
     run_dir = tmp_path / "results" / "b" / "claudecode" / "p_hotel_reservation" / "run_1"
     run_dir.mkdir(parents=True)
     _write_session(
@@ -99,13 +119,19 @@ def test_real_submission_envelope_is_detected(tmp_path):
             ),
             _tool_result(
                 "c1",
-                '{"status":"200","message":"Submission received"}',
+                content,
                 ts="2026-06-29T05:00:01.000Z",
             ),
         ],
     )
-    traj = convert.convert_run(run_dir)
-    assert traj.extra["sregym"]["diagnosis_submitted_step"] == 1
+    path = postprocess.write_trajectory(run_dir)
+    assert path is not None
+    doc = atif.load(path)
+    assert root_entry(doc).steps[0].actions[0].output[0].type == part_type
+    assert sregym_meta(doc)["diagnosis_submitted_step"] == 1
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert store.get(tid, db).extra["sregym"]["diagnosis_submitted_step"] == 1
 
 
 def test_no_submission_still_has_complete_sregym_meta(tmp_path):
@@ -119,11 +145,38 @@ def test_no_submission_still_has_complete_sregym_meta(tmp_path):
         [_assistant("m1", [{"type": "text", "text": "thinking..."}], ts="2026-06-29T05:00:00.000Z")],
     )
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["problem_id"] == "p_social_network"
     assert sregym["application"] == "Social Network"
     assert sregym["run"] == 2
     assert "diagnosis_submitted_step" not in sregym
+
+
+def test_published_cost_survives_a_session_without_usage(tmp_path):
+    run_dir = tmp_path / "results" / "b" / "claudecode" / "problem" / "run_1"
+    event = _assistant("m1", [{"type": "text", "text": "Done."}], ts="2026-06-29T05:00:00Z")
+    del event["message"]["usage"]
+    _write_session(run_dir, [event])
+    (run_dir / "claude-code.txt").write_text('{"type":"result","total_cost_usd":0.125}\n', encoding="utf-8")
+
+    path = postprocess.write_trajectory(run_dir)
+
+    doc = atif.load(path)
+    assert atif.validate_document(doc) == []
+    root = root_entry(doc)
+    assert root.trajectory.final_metrics.total_cost_usd == 0.125
+    assert root.trajectory.final_metrics.total_steps == 1
+    assert root.trajectory.final_metrics.total_input_tokens is None
+    (session,) = doc.sessions
+    (preview,) = doc.meta.manifest.sessions
+    assert session.session.final_metrics.total_cost_usd == preview.session.final_metrics.total_cost_usd == 0.125
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert store.get(tid, db).final_metrics.total_cost_usd == 0.125
+
+
+def _assert_valid(doc):
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
 
 
 def test_orphan_tool_result_becomes_a_step(tmp_path):
@@ -157,6 +210,7 @@ def test_orphan_tool_result_becomes_a_step(tmp_path):
     )
     traj = claudecode.convert_file(_session_file(run_dir))
     assert traj is not None
-    Trajectory.model_validate(traj.to_json_dict())
-    ghost = [s for s in traj.steps if s.tool_calls and any(tc.tool_call_id == "ghost" for tc in s.tool_calls)]
+    _assert_valid(traj)
+    ghost = [a for s in root_entry(traj).steps for a in s.actions or [] if a.action_id == "ghost"]
     assert len(ghost) == 1
+    assert ghost[0].output[0].text == "orphan output"

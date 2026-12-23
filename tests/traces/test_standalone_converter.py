@@ -11,11 +11,12 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import atif
 import pytest
+from atif.v2.documents import AtifTrajectoriesDocument
 
 from atif_converter import (
     ConversionFailedError,
-    Trajectory,
     UnsupportedAgentError,
     UnsupportedFormatError,
     convert,
@@ -56,18 +57,22 @@ SESSION_CASES = [
 ]
 
 
+def _root(doc):
+    return next(e for e in doc.trajectories if e.trajectory.parent_trajectory_id is None)
+
+
 @pytest.mark.parametrize(("agent", "session_file"), SESSION_CASES)
 def test_detect_and_convert_real_session_files(agent: str, session_file: Path):
     assert detect_agent(session_file) == agent
-    trajectory = convert(session_file)
-    assert isinstance(trajectory, Trajectory)
-    assert trajectory.agent.name == agent
-    Trajectory.model_validate(trajectory.to_json_dict())
+    doc = convert(session_file)
+    assert isinstance(doc, AtifTrajectoriesDocument)
+    assert _root(doc).trajectory.agent.name == agent
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
 
 
 @pytest.mark.parametrize(("agent", "session_file"), SESSION_CASES)
 def test_explicit_agent_override(agent: str, session_file: Path):
-    assert convert(session_file, agent=agent).agent.name == agent
+    assert _root(convert(session_file, agent=agent)).trajectory.agent.name == agent
 
 
 def test_detects_legacy_gemini_json(tmp_path: Path):
@@ -91,7 +96,7 @@ def test_detects_legacy_gemini_json(tmp_path: Path):
     )
 
     assert detect_agent(session_file) == "gemini"
-    assert convert(session_file).session_id == "legacy-gemini"
+    assert _root(convert(session_file)).session_id == "legacy-gemini"
 
 
 def test_public_failure_contract(tmp_path: Path):
@@ -146,7 +151,7 @@ def test_recognized_but_unconvertible_file_raises(tmp_path: Path):
     session_file = tmp_path / "codex.jsonl"
     session_file.write_text('{"type":"session_meta","payload":{}}\n', encoding="utf-8")
     assert detect_agent(session_file) == "codex"
-    with pytest.raises(ConversionFailedError, match="produced no trajectory"):
+    with pytest.raises(ConversionFailedError, match="codex conversion failed|produced no trajectory"):
         convert(session_file)
 
 
@@ -227,16 +232,17 @@ import sys
 from atif_converter import convert
 
 kwargs = {"telemetry_files": ["telemetry.jsonl"]} if sys.argv[1] == "copilot" else {}
-trajectory = convert("session.jsonl", **kwargs)
-assert trajectory.agent.name == sys.argv[1]
+doc = convert("session.jsonl", **kwargs)
+(root,) = [e.trajectory for e in doc.trajectories if e.trajectory.parent_trajectory_id is None]
+assert root.agent.name == sys.argv[1]
 if kwargs:
-    assert trajectory.final_metrics.total_prompt_tokens == 100
-    assert trajectory.final_metrics.total_completion_tokens == 40
-    assert trajectory.final_metrics.total_cached_tokens == 50
-    assert trajectory.final_metrics.extra["reasoning_tokens"] == 10
+    assert root.final_metrics.total_input_tokens == 100
+    assert root.final_metrics.total_output_tokens == 40
+    assert root.final_metrics.total_cache_read_tokens == 50
+    assert root.final_metrics.total_reasoning_tokens == 10
 assert not any(name == "sregym" or name.startswith("sregym.") for name in sys.modules)
 assert not any(name == "clients" or name.startswith("clients.") for name in sys.modules)
-print(trajectory.schema_version)
+print(doc.meta.schema_version)
 """
     env = dict(os.environ)
     env["PYTHONPATH"] = str(tmp_path)
@@ -249,4 +255,4 @@ print(trajectory.schema_version)
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "ATIF-v1.7"
+    assert result.stdout.strip() == "ATIF-v2.0"

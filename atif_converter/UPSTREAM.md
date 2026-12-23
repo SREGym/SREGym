@@ -1,53 +1,38 @@
 # Upstream provenance
 
-## ATIF models
+## ATIF SDK
 
-The ATIF v1 Pydantic models come from the official `atif` package (`atif.v1`),
-published by the Harbor project. They used to be vendored here verbatim from
-Harbor commit `fd1a8ea6d411b336c9f377aafae1818fe7b18c8d` (ATIF v1.7).
-The SDK adds audio support in v1.8. Direct `atif.v1.Trajectory(...)`
-construction defaults to `ATIF-v1.8`.
+The converter uses the official `atif` package. Claude Code and Codex use
+the SDK's adapters. The other adapters use `atif.v2` models directly.
 
-If you need a v1.7 model, pass `schema_version="ATIF-v1.7"`.
+The trace store and viewer still read a v1 projection. Direct construction
+with `atif.v1.Trajectory(...)` defaults to ATIF v1.8.
+To construct a v1.7 trajectory, pass `schema_version="ATIF-v1.7"`.
 
-The adapters still create ATIF v1.7 models. SREGym converts these models to
-ATIF v2 before it writes `trajectory.atif.jsonl`.
+## Adapter sources
 
-## Ported adapters (`atif_converter/adapters/`)
+The Copilot, Gemini, and OpenCode adapters began as ports from
+`src/harbor/agents/installed/` at Harbor commit
+`fd1a8ea6d411b336c9f377aafae1818fe7b18c8d`. They do not import Harbor or
+SREGym.
 
-The per-tool adapters are **clean ports** of Harbor's installed-agent converters
-(`src/harbor/agents/installed/`, same upstream commit) into standalone pure
-functions with no `harbor` or SREGym dependency. Each adapter accepts the
-native agent session file and returns a validated `Trajectory`.
+| Adapter | Source |
+| :-- | :-- |
+| `claudecode.py` | ATIF SDK, format `claude-code` |
+| `codex.py` | ATIF SDK, format `codex` |
+| `opencode.py` | Harbor's `opencode.py` |
+| `copilot.py` | Harbor's `copilot_cli.py` |
+| `gemini.py` | Harbor's `gemini_cli.py` |
+| `cloudthinker.py`, `mini_sre.py`, `stratus.py` | SREGym adapters |
 
-| Adapter | Harbor source | Notes |
-| :-- | :-- | :-- |
-| `claudecode.py` | `claude_code.py` | session-dir JSONL |
-| `codex.py` | `codex.py` | session-dir JSONL; api-call grouping |
-| `opencode.py` | `opencode.py` | exported session JSON |
-| `copilot.py` | `copilot_cli.py` | `copilot-cli.jsonl`; flat + session-event schemas |
-| `gemini.py` | `gemini_cli.py` | archived `sessions/**/session-*.json`; legacy JSON + JSONL |
-| `stratus.py` | *(none — bespoke)* | SREGym's own LangGraph agent; see below |
+Stratus writes cumulative LangGraph snapshots. The adapter reads the last
+snapshot for each stage and combines the stages into one trajectory.
+The standalone adapter stores stage boundaries in the `org.sregym.stratus`
+extension. The SREGym run converter moves them to `org.sregym`.
 
-### `stratus.py` is bespoke (no Harbor source)
+Stratus matches tool results by `tool_call_id`. If an older log does not
+have IDs, the adapter matches results by position.
+The adapter reads token counts from `usage_metadata` and `response_metadata`.
 
-Stratus is SREGym's own agent, so there is no Harbor converter to port. The
-adapter is built from Stratus's emitted trajectory
-(`clients/stratus/stratus_agent/driver/driver.py::save_combined_trajectory`):
-cumulative LangGraph snapshots (last event per stage = full stage history),
-multi-stage (`diagnosis` / `mitigation_attempt_N`) concatenated into one ATIF
-trajectory with per-stage boundaries under `extra.stratus.stages`. SREGym's
-run converter maps that metadata back to `extra.sregym`. Because it's
-our agent, the emitter was extended to serialize `tool_call_id` (id-based tool
-matching, with positional fallback for older runs) and `usage_metadata` /
-`response_metadata` (per-step token `Metrics`).
-
-### Deliberate deviations from Harbor
-
-- **`copilot.py` emits `ATIF-v1.7`**, not Harbor's hardcoded `ATIF-v1.6` — to
-  match the other adapters and the `atif.v1` models (the converter uses
-  `ObservationResult.extra`, a v1.7 field).
-- **`copilot.py` maps reasoning to first-class `reasoning_content`**: real
-  Copilot output carries the turn's reasoning in `assistant.message.data.reasoningText`
-  (Harbor leaves it in `extra`) and also emits duplicate standalone
-  `assistant.reasoning` events (which we skip). Grounded in `results/0704_2011`.
+Copilot uses `assistant.message.data.reasoningText` for ATIF reasoning
+content. The adapter skips duplicate `assistant.reasoning` events.

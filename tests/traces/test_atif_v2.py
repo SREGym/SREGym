@@ -12,8 +12,9 @@ from atif.v2.documents import AtifTrajectoriesDocument, TrajectoryWithSteps
 from atif.v2.models import AgentMetadata, DocumentMeta, Step, Trajectory
 
 from atif_converter import convert
-from sregym.traces import atif_v2, postprocess, store
+from sregym.traces import atif_v2, export, postprocess, store
 from sregym.viewer.catalog import Catalog
+from sregym.viewer.reader import field_value
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -26,12 +27,18 @@ AGENT_LOGS = {
     "opencode": "opencode_run/sessions/**/*.json",
     "stratus": "stratus_run/*.jsonl",
     "cloudthinker": "cloudthinker_run/*.json",
+    "mini-sre": "mini_sre_run/*.jsonl",
 }
 
 
-def _v1_payload(agent: str) -> dict:
+def _v2_doc(agent: str) -> AtifTrajectoriesDocument:
     log = next(FIXTURES.glob(AGENT_LOGS[agent]))
-    return convert(log, agent=agent).to_json_dict()
+    return convert(log, agent=agent)
+
+
+def _v1_payload(agent: str) -> dict:
+    (trajectory,) = atif.downgrade_to_v1(_v2_doc(agent))
+    return trajectory.to_json_dict()
 
 
 def _comparable(value):
@@ -64,6 +71,95 @@ def test_v2_file_round_trip_loses_nothing(tmp_path, agent):
 
     assert atif.validate_document(doc) == []
     assert _comparable(atif_v2.load_v1(path).to_json_dict()) == _comparable(payload)
+
+
+@pytest.mark.parametrize("agent", sorted(AGENT_LOGS))
+def test_converted_v2_document_survives_write_and_read(tmp_path, agent):
+    doc = _v2_doc(agent)
+    path = tmp_path / atif_v2.V2_FILENAME
+
+    atif_v2.write_v2(doc, path)
+
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    assert atif.dumps(atif.load(path)) == atif.dumps(doc)
+
+
+@pytest.mark.parametrize(
+    ("agent", "call_count", "reasoning", "cache_write"),
+    [
+        ("claudecode", 13, None, 17710),
+        ("codex", 21, 2942, None),
+        ("copilot", 0, None, None),
+        ("gemini", 35, 6748, None),
+        ("opencode", 13, 2388, 0),
+        ("stratus", 22, None, None),
+        ("cloudthinker", 2, None, None),
+        ("mini-sre", 4, 20, None),
+    ],
+)
+def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, call_count, reasoning, cache_write):
+    path = tmp_path / atif_v2.V2_FILENAME
+    doc = _v2_doc(agent)
+    atif_v2.write_v2(doc, path)
+
+    catalog = Catalog(tmp_path)
+    (run,) = catalog.runs()
+    assert run.error is None
+    projection = catalog.load(run.key).trajectory
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert tid
+    stored = store.get(tid, db)
+    assert stored is not None
+    assert stored.to_json_dict() == projection.to_json_dict()
+    step_rows = list(export.iter_rows(db, "steps"))
+    assert sum(row["llm_call_count"] or 0 for row in step_rows) == call_count
+    assert all(row["llm_call_count"] is None for row in step_rows if row["source"] != "agent")
+    assert stored.final_metrics is not None
+    extra = stored.final_metrics.extra or {}
+    assert extra.get("reasoning_tokens") == reasoning
+    assert extra.get("cache_write_tokens") == cache_write
+    if agent == "mini-sre":
+        step = next(step for step in projection.steps if step.source == "agent")
+        assert json.loads(field_value(step, "extra"))["stage"] == "diagnosis"
+        assert stored.extra["mini_sre"]["stages"][0]["stage"] == "diagnosis"
+        assert stored.agent.extra["protocol"] == "mini"
+        assert step.observation.results[0].extra["exit_code"] == 0
+    if agent == "copilot":
+        assert extra["copilot_result"]["exitCode"] == 0
+
+
+def test_forked_codex_rollout_passes_through_writer_and_reader(tmp_path):
+    run_dir = tmp_path / "results" / "b" / "codex" / "problem" / "run_1"
+    sessions = run_dir / "sessions" / "logs"
+    sessions.mkdir(parents=True)
+    source = next(FIXTURES.glob(AGENT_LOGS["codex"]))
+    found_session_meta = False
+    with source.open(encoding="utf-8") as original, (sessions / source.name).open("w", encoding="utf-8") as fork:
+        for line in original:
+            event = json.loads(line)
+            if event["type"] == "session_meta":
+                found_session_meta = True
+                event["payload"]["forked_from_id"] = "external-session"
+            fork.write(json.dumps(event) + "\n")
+    assert found_session_meta
+    (run_dir / "problem_results.csv").write_text(
+        "problem_id,attempt,run_status\nproblem,1,complete\n", encoding="utf-8"
+    )
+
+    path = postprocess.write_trajectory(run_dir)
+
+    assert path is not None
+    doc = atif.load(path)
+    assert atif.validate_document(doc) == []
+    root = atif_v2.root_entry(doc)
+    assert root.trajectory.parent_trajectory_id == "external-session"
+    assert root.trajectory.parent_reason == "fork"
+    assert root.trajectory.status == "completed"
+    (preview,) = doc.meta.manifest.trajectories
+    assert preview.trajectory.status == root.trajectory.status
+    assert atif_v2.sregym_meta(doc)["problem_id"] == "problem"
+    assert store.ingest_trajectory_file(path, tmp_path / "traces.db") == root.trajectory_id
 
 
 @pytest.mark.parametrize(
@@ -291,3 +387,21 @@ def test_load_v1_rejects_a_v1_file(tmp_path):
 
     with pytest.raises((ValueError, atif.AtifError)):
         atif_v2.load_v1(path)
+
+
+@pytest.mark.parametrize("agent", ["claudecode", "stratus"])
+def test_store_ingests_written_runs(tmp_path, agent):
+    """Claude Code is built in v2 by the SDK; Stratus is upgraded from v1. Both keep the run id."""
+    problem = "service_port_conflict_hotel_reservation"
+    run_dir = tmp_path / "results" / "0629_1125" / agent / problem / "run_1"
+    run_dir.parent.mkdir(parents=True)
+    shutil.copytree(FIXTURES / f"{agent}_run", run_dir)
+    out = postprocess.write_trajectory(run_dir)
+    db = tmp_path / "traces.db"
+
+    (stored_id,) = store.ingest_tree(tmp_path / "results", db)
+
+    assert stored_id == f"0629_1125/{agent}/{problem}/run_1"
+    stored = store.get(stored_id, db)
+    assert stored.extra["sregym"]["problem_id"] == problem
+    assert len(stored.steps) == len(atif.load(out).trajectories[0].steps)
