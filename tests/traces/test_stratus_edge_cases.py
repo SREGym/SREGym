@@ -81,7 +81,9 @@ def test_standalone_token_breakdowns_survive_readback(tmp_path, details, field, 
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid is not None
-    assert store.get(tid, db).steps[0].metrics.extra[TOKENS_EXTENSION] == withheld
+    stored_metrics = _steps(store.get(tid, db))[0].metrics
+    assert getattr(stored_metrics, field) is None
+    assert stored_metrics.extensions[TOKENS_EXTENSION] == withheld
 
 
 def test_no_trajectory_file_returns_none(tmp_path):
@@ -200,8 +202,8 @@ def test_numeric_tool_ids_match_out_of_order_results(tmp_path):
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid is not None
-    (stored,) = store.get(tid, db).steps
-    assert {r.source_call_id: r.content for r in stored.observation.results} == {
+    (stored,) = _steps(store.get(tid, db))
+    assert {action.action_id: action.output[0].text for action in stored.actions} == {
         action.action_id: action.output[0].text for action in step.actions
     }
 

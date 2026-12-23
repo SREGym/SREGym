@@ -2,11 +2,8 @@
 Read and write SREGym trajectories as ATIF v2 (``trajectory.atif.jsonl``).
 
 v2 stores one JSON record per line. SREGym's run metadata lives in the root
-trajectory's ``org.sregym`` extension. Adapters that still build ATIF v1 are
-upgraded with ``to_v2``, which uses the official ``atif`` SDK.
-
-``load_v1`` projects v2 onto the SDK's v1 models for the trace store
-and viewer. The original v2 file remains the source of truth.
+trajectory's ``org.sregym`` extension. The adapters in ``atif_converter`` build
+v2 directly, and the trace store and viewer read it with ``load_v2``.
 """
 
 from collections.abc import Iterator
@@ -14,12 +11,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import atif
-from atif.v1 import Trajectory
 from atif.v2.documents import AtifTrajectoriesDocument
 from atif.v2.records import AtifRecord
 
 from atif_converter.adapters._v2 import root_entry as root_entry
-from sregym.traces._v1_compat import preserve_native_fields
 
 V2_FILENAME = "trajectory.atif.jsonl"
 # SREGym's own run metadata (problem, run, grade, stages) on the root trajectory.
@@ -45,13 +40,6 @@ def set_outcome(doc: AtifTrajectoriesDocument, outcome: RunOutcome | None) -> No
             if preview.trajectory_id == root.trajectory_id:
                 preview.trajectory.status = outcome
                 break
-
-
-def to_v2(payload: dict[str, Any], *, outcome: RunOutcome | None = None) -> AtifTrajectoriesDocument:
-    """Upgrade v1 to v2 and record the root outcome when it is known."""
-    doc = atif.upgrade_v1(Trajectory.model_validate(payload))
-    set_outcome(doc, outcome)
-    return doc
 
 
 def write_v2(doc: AtifTrajectoriesDocument, path: Path) -> None:
@@ -87,32 +75,3 @@ def load_v2(path: Path) -> AtifTrajectoriesDocument:
             raise ValueError(f"Invalid ATIF v2 trajectory: {finding.rule_id}")
     root_entry(doc)  # raises ValueError unless there is exactly one root
     return doc
-
-
-def load_v1(path: Path) -> Trajectory:
-    """
-    Read a ``trajectory.atif.jsonl`` and return the SDK's v1 projection.
-
-    Raises ``ValueError`` or ``atif.AtifError`` when the file is invalid or
-    does not hold exactly one top-level v2 trajectory.
-    """
-    doc = atif.load(path, limits=_READ_LIMITS)
-    if not isinstance(doc, AtifTrajectoriesDocument):
-        raise ValueError("Only ATIF v2 trajectory documents are supported.")
-    # Downgrading can repair invalid source records, such as duplicate step IDs.
-    for finding in atif.validate_document(doc):
-        if finding.severity == atif.Severity.ERROR:
-            raise ValueError(f"Invalid ATIF v2 trajectory: {finding.rule_id}")
-    preserve_native_fields(doc)
-    trajectories = atif.downgrade_to_v1(doc)
-    if len(trajectories) != 1:
-        raise ValueError(f"The file holds {len(trajectories)} top-level trajectories, expected one.")
-    trajectory = trajectories[0]
-    extensions = root_entry(doc).trajectory.extensions or {}
-    extra = dict(trajectory.extra or {})
-    if mini_sre := extensions.get("org.sregym.mini_sre"):
-        extra["mini_sre"] = mini_sre
-    if meta := extensions.get(SREGYM_EXTENSION):
-        extra["sregym"] = meta
-    trajectory.extra = extra or trajectory.extra
-    return trajectory

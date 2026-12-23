@@ -5,9 +5,8 @@
 The converter uses the official `atif` package. Claude Code and Codex use
 the SDK's adapters. The other adapters use `atif.v2` models directly.
 
-The trace store and viewer still read a v1 projection. Direct construction
-with `atif.v1.Trajectory(...)` defaults to ATIF v1.8.
-To construct a v1.7 trajectory, pass `schema_version="ATIF-v1.7"`.
+The adapters build ATIF v2, and SREGym's trace store and viewer read v2
+directly.
 
 ## Adapter sources
 
