@@ -44,5 +44,11 @@
   "dark/sphinx.png": "Rendered from logos/sphinx.svg with its original #EEE7E3 fill",
   "harness-light.svg": "https://www.harness.io/ (inline header wordmark)",
   "harness-dark.svg": "https://cdn.prod.website-files.com/69e786e187c925d08ee02b90/69e786e187c925d08ee05fe0_harness%20main%20white%20logo.svg (official footer wordmark)",
-  "coreweave.svg": "https://www.coreweave.com/ (inline header logo; blue symbol preserved and currentColor resolved for each theme)"
+  "coreweave.svg": "https://www.coreweave.com/ (inline header logo; blue symbol preserved and currentColor resolved for each theme)",
+  "soongsil-signature.png": "https://raw.githubusercontent.com/project-talos-sre/.github/main/assets/soongsil-signature.png (supplied by the Talos team in https://github.com/SREGym/SREGym/issues/1265#issuecomment-7890046042)",
+  "soongsil-light.png": "https://ssu.ac.kr/wp-content/themes/SSUMainSiteV2/assets/images/renewal/logo_renewal.png (matching transparent signature from the university website)",
+  "soongsil-dark.png": "https://ssu.ac.kr/wp-content/themes/SSUMainSiteV2/assets/images/renewal/logo_renewal_white.png (official dark-background signature)",
+  "meldhq-mark.svg": "https://meldhq.net/meldhq-mark.svg (official symbol)",
+  "meldhq-light.svg": "Official header lockup from https://meldhq.net/: symbol plus DM Sans from https://meldhq.net/assets/fonts/dm-sans-latin.woff2; lettering outlined with weight 600 for Meld, 400 for HQ, and -1.3px tracking per https://meldhq.net/website.css; dark colors for light backgrounds",
+  "meldhq-dark.svg": "Same outlined official header lockup as meldhq-light.svg, preserving header colors #f0ece3, #eef1e9 and #d1d9ce"
 }
