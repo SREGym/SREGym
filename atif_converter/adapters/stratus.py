@@ -112,6 +112,13 @@ def _text_content(text: str) -> list[ContentPart]:
     return [ContentPart(type="text", text=text)] if text else []
 
 
+def _tool_match_key(value: Any) -> str | int | None:
+    """Match string and integer IDs without conflating 1, "1", and true."""
+    if type(value) is int or (isinstance(value, str) and value):
+        return value
+    return None
+
+
 def _actions_from_ai(msg: dict[str, Any], used_ids: set[str]) -> list[Action]:
     """Extract ATIF actions from a serialized AIMessage's ``tool_calls``."""
     actions: list[Action] = []
@@ -133,13 +140,13 @@ def _convert_messages(messages: list[dict[str, Any]], start_step_id: int, used_i
     Convert a stage's serialized messages into ATIF steps.
 
     Tool results become the output of the issuing action, matched by
-    ``tool_call_id`` when present, else positionally (the earliest action still
-    waiting for a result). Returns (steps, next_step_id).
+    ``tool_call_id`` when present. Only results without an ID match positionally
+    (the earliest action still waiting for a result). Returns (steps, next_step_id).
     """
     steps: list[Step] = []
     step_id = start_step_id
     # Raw tool_call_id -> action, for id-based matching (post-fix runs).
-    by_call_id: dict[str, Action] = {}
+    by_call_id: dict[str | int, Action] = {}
     # Actions still waiting for a result, in emission order (positional fallback).
     waiting: list[Action] = []
 
@@ -172,15 +179,16 @@ def _convert_messages(messages: list[dict[str, Any]], start_step_id: int, used_i
             )
             raw_ids = [tc.get("id") for tc in msg.get("tool_calls") or [] if isinstance(tc, dict)]
             for raw_id, action in zip(raw_ids, actions, strict=False):
-                if isinstance(raw_id, str) and raw_id:
-                    by_call_id[raw_id] = action
+                if (key := _tool_match_key(raw_id)) is not None:
+                    by_call_id[key] = action
             waiting.extend(actions)
 
         elif mtype == "ToolMessage":
             text = _msg_text(msg)
             call_id = msg.get("tool_call_id")
-            owner = by_call_id.get(call_id) if call_id else None
-            if owner is None:
+            key = _tool_match_key(call_id)
+            owner = by_call_id.get(key) if key is not None else None
+            if owner is None and (call_id is None or call_id == ""):
                 owner = waiting[0] if waiting else None
             if owner is not None:
                 if owner in waiting:
@@ -190,8 +198,12 @@ def _convert_messages(messages: list[dict[str, Any]], start_step_id: int, used_i
                 if msg.get("name"):
                     owner.extensions = {STRATUS_EXTENSION: {"tool_name": msg["name"]}}
             else:
-                # No issuing call found: keep as its own step rather than drop.
-                _new_step(source="user", content=_text_content(text or "Tool result"))
+                # Keep unmatched results without assigning them to another call.
+                _new_step(
+                    source="user",
+                    content=_text_content(text or "Tool result"),
+                    extensions={STRATUS_EXTENSION: {"unmatched_tool_result": True, "tool_call_id": call_id}},
+                )
 
     return steps, step_id
 
