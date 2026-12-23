@@ -111,22 +111,24 @@ def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, call_co
     assert tid
     stored = store.get(tid, db)
     assert stored is not None
-    assert stored.to_json_dict() == projection.to_json_dict()
-    step_rows = list(export.iter_rows(db, "steps"))
-    assert sum(row["llm_call_count"] or 0 for row in step_rows) == call_count
-    assert all(row["llm_call_count"] is None for row in step_rows if row["source"] != "agent")
-    assert stored.final_metrics is not None
-    extra = stored.final_metrics.extra or {}
-    assert extra.get("reasoning_tokens") == reasoning
-    assert extra.get("cache_write_tokens") == cache_write
+    assert atif.dumps(stored) == atif.dumps(atif_v2.load_v2(path))
+    stored_root = atif_v2.root_entry(stored).trajectory
+    namespace = f"org.sregym.{agent.replace('-', '_')}"
+    # The viewer still shows the v1 projection's call count until it reads v2.
+    assert sum(step.llm_call_count or 0 for step in projection.steps) == call_count
+    (run_row,) = export.iter_rows(db, "runs")
+    assert (run_row["total_reasoning_tokens"], run_row["total_cache_write_tokens"]) == (reasoning, cache_write)
+    assert stored_root.final_metrics is not None
+    assert stored_root.final_metrics.total_reasoning_tokens == reasoning
+    assert stored_root.final_metrics.total_cache_write_tokens == cache_write
     if agent == "mini-sre":
         step = next(step for step in projection.steps if step.source == "agent")
         assert json.loads(field_value(step, "extra"))["stage"] == "diagnosis"
-        assert stored.extra["mini_sre"]["stages"][0]["stage"] == "diagnosis"
-        assert stored.agent.extra["protocol"] == "mini"
+        assert stored_root.extensions[namespace]["stages"][0]["stage"] == "diagnosis"
+        assert stored_root.agent.extensions[namespace]["protocol"] == "mini"
         assert step.observation.results[0].extra["exit_code"] == 0
     if agent == "copilot":
-        assert extra["copilot_result"]["exitCode"] == 0
+        assert stored_root.extensions[namespace]["result"]["exitCode"] == 0
 
 
 def test_forked_codex_rollout_passes_through_writer_and_reader(tmp_path):
@@ -322,12 +324,12 @@ def test_native_v2_opens_in_the_viewer_and_round_trips_through_the_store(tmp_pat
     db = tmp_path / "traces.db"
     assert store.ingest_trajectory_file(path, db) == "native"
     stored = store.get("native", db)
-    assert stored.to_json_dict() == projection.to_json_dict()
-    (step,) = stored.steps
-    assert step.message == "Read the logs"
-    assert step.tool_calls[0].arguments == {"component": "frontend"}
-    assert step.observation.results[0].content == "All clear"
-    assert (step.metrics.prompt_tokens, step.metrics.completion_tokens) == (10, 5)
+    assert atif.dumps(stored) == atif.dumps(atif.load(path))
+    (step,) = atif_v2.root_entry(stored).steps
+    assert step.content[0].text == "Read the logs"
+    assert step.actions[0].arguments == {"component": "frontend"}
+    assert step.actions[0].output[0].text == "All clear"
+    assert (step.metrics.input_tokens, step.metrics.output_tokens) == (10, 5)
 
 
 def test_invalid_v2_step_ids_are_rejected_before_projection(tmp_path):
@@ -377,8 +379,8 @@ def test_large_codex_tool_result_round_trips_through_writer_and_readers(tmp_path
     db = tmp_path / "trace.db"
     tid = store.ingest_trajectory_file(path, db)
     assert tid is not None
-    for recovered in (trajectory, store.get(tid, db)):
-        assert recovered.steps[0].observation.results[0].content == output
+    assert trajectory.steps[0].observation.results[0].content == output
+    assert atif_v2.root_entry(store.get(tid, db)).steps[0].actions[0].output[0].text == output
 
 
 def test_load_v1_rejects_a_v1_file(tmp_path):
@@ -416,5 +418,5 @@ def test_store_ingests_written_runs(tmp_path, agent):
 
     assert stored_id == f"0629_1125/{agent}/{problem}/run_1"
     stored = store.get(stored_id, db)
-    assert stored.extra["sregym"]["problem_id"] == problem
-    assert len(stored.steps) == len(atif.load(out).trajectories[0].steps)
+    assert atif_v2.sregym_meta(stored)["problem_id"] == problem
+    assert atif.dumps(stored) == atif.dumps(atif.load(out))

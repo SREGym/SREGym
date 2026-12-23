@@ -131,7 +131,7 @@ def test_real_submission_envelope_is_detected(tmp_path, content, part_type):
     assert sregym_meta(doc)["diagnosis_submitted_step"] == 1
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
-    assert store.get(tid, db).extra["sregym"]["diagnosis_submitted_step"] == 1
+    assert sregym_meta(store.get(tid, db))["diagnosis_submitted_step"] == 1
 
 
 def test_no_submission_still_has_complete_sregym_meta(tmp_path):
@@ -172,7 +172,7 @@ def test_published_cost_survives_a_session_without_usage(tmp_path):
     assert session.session.final_metrics.total_cost_usd == preview.session.final_metrics.total_cost_usd == 0.125
     db = tmp_path / "traces.db"
     tid = store.ingest_trajectory_file(path, db)
-    assert store.get(tid, db).final_metrics.total_cost_usd == 0.125
+    assert root_entry(store.get(tid, db)).trajectory.final_metrics.total_cost_usd == 0.125
 
 
 def _assert_valid(doc):

@@ -72,6 +72,23 @@ def write_v2(doc: AtifTrajectoriesDocument, path: Path) -> None:
     atif.write_records(checked_records(), path, atomic=True)
 
 
+def load_v2(path: Path) -> AtifTrajectoriesDocument:
+    """
+    Read and validate a ``trajectory.atif.jsonl`` with one root trajectory.
+
+    Raises ``ValueError`` or ``atif.AtifError`` when the file is invalid, is not
+    a v2 trajectory document, or does not hold exactly one root trajectory.
+    """
+    doc = atif.load(path, limits=_READ_LIMITS)
+    if not isinstance(doc, AtifTrajectoriesDocument):
+        raise ValueError("Only ATIF v2 trajectory documents are supported.")
+    for finding in atif.validate_document(doc):
+        if finding.severity == atif.Severity.ERROR:
+            raise ValueError(f"Invalid ATIF v2 trajectory: {finding.rule_id}")
+    root_entry(doc)  # raises ValueError unless there is exactly one root
+    return doc
+
+
 def load_v1(path: Path) -> Trajectory:
     """
     Read a ``trajectory.atif.jsonl`` and return the SDK's v1 projection.

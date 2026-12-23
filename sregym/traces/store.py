@@ -1,28 +1,30 @@
 """
-SQLite store for normalized ATIF trajectories, indexed by problem type.
+SQLite store for ATIF v2 trajectories, indexed by problem type.
 
-Part two of the "uniform agent trace" work. Once a run's raw logs are normalized
-into a validated ATIF ``trajectory.atif.jsonl`` (see ``sregym.traces.postprocess``),
-this module ingests those trajectories into a single SQLite database so callers
-can query by problem type / agent / application, and drill into reasoning traces
-and tool calls **with SQL** instead of writing another parser.
+Once a run's raw logs are normalized into a ``trajectory.atif.jsonl`` (see
+``sregym.traces.postprocess``), this module ingests those files into a single
+SQLite database so callers can query by problem type / agent / application,
+and drill into reasoning and tool calls **with SQL** instead of writing another
+parser.
 
 Design:
 
-* Normalized relational schema mirroring ATIF: a trajectory has many steps, a
-  step has many tool_calls and many observation_results. Everything ATIF fixes
-  (a defined name and type) is a real typed column; the irreducibly variable /
-  array-of-scalar leaves live in ``JSONB`` columns (SQLite 3.45+ binary JSON).
-  Each field of the SDK's v1 projection maps to a column or a JSONB column.
-  ``get()`` reconstructs that projection. The original file retains v2-only data.
-* Embedded ``subagent_trajectories`` are stored as their own trajectory rows
-  linked by ``parent_trajectory_id`` and re-nested on read.
-* Idempotent: ``trajectory_id`` (the canonical results path) is the primary key;
-  re-ingesting deletes the trajectory's child rows via ``ON DELETE CASCADE`` and
+* Relational schema mirroring ATIF v2: a trajectory has many steps, a step has
+  many actions (a tool call together with its output). The fields people query
+  are typed columns; content, arguments, outputs and extensions are ``JSONB``
+  columns (SQLite 3.45+ binary JSON).
+* Every other v2 field goes into a per-row ``rest`` JSONB column, so the store
+  is lossless without a column for each of v2's many optional fields. ``get()``
+  rebuilds the whole v2 document from the columns plus ``rest``.
+* Subagent trajectories in the same file are their own rows, linked by
+  ``parent_trajectory_id`` and to the file's root by ``root_trajectory_id``.
+* Idempotent: the root ``trajectory_id`` (the canonical results path) is the key
+  of a file; re-ingesting deletes its rows via ``ON DELETE CASCADE`` and
   re-inserts, so a rerun is a clean replace.
 
 The DB is a derived, rebuildable index -- the ``trajectory.atif.jsonl`` files remain
-the source of truth.
+the source of truth. A DB from before v2 (``tool_calls`` table) is refused with a
+message to delete it and ingest again; it is never wiped silently.
 
 Usage::
 
@@ -46,18 +48,7 @@ from pathlib import Path
 from typing import Any
 
 import atif
-from atif.v1 import (
-    Agent,
-    ContentPart,
-    FinalMetrics,
-    Metrics,
-    Observation,
-    ObservationResult,
-    Step,
-    SubagentTrajectoryRef,
-    ToolCall,
-    Trajectory,
-)
+from atif.v2 import Action, AtifTrajectoriesDocument, Step, TrajectoryWithSteps
 from pydantic import TypeAdapter
 
 from sregym.traces import atif_v2
@@ -71,26 +62,23 @@ DEFAULT_DB_PATH = Path("traces.db")
 # ``--db`` flag.
 CLI_DEFAULT_DB_PATH = Path("results") / DEFAULT_DB_PATH
 
-# Every ATIF field lands in the DB. Fields ATIF fixes (defined name +
-# type) are typed columns; the JSONB columns below hold the leaves that CANNOT
-# be fixed columns -- not omissions, just the irreducibly variable shapes:
-#   * arguments / *_extra      -> free-form / open-ended objects (per tool, custom)
-#   * message_parts / content_parts -> multimodal ContentPart[]
-#   * subagent_ref             -> SubagentTrajectoryRef[]
-#   * tool_definitions         -> OpenAI-style function defs (variable)
-#   * prompt/completion_token_ids, logprobs -> variable-length per-token arrays
-#     (a per-token table would be 10^4+ rows per step; add one only if RL tooling
-#     needs per-token SQL -- see open question 4 in the plan).
+SCHEMA_VERSION = 2
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS trajectories (
     trajectory_id            TEXT PRIMARY KEY,
-    parent_trajectory_id     TEXT REFERENCES trajectories(trajectory_id) ON DELETE CASCADE,
-    sibling_seq              INTEGER,            -- order within parent's subagent_trajectories[]
+    root_trajectory_id       TEXT NOT NULL REFERENCES trajectories(trajectory_id) ON DELETE CASCADE,
+    parent_trajectory_id     TEXT,               -- can name a trajectory in another file
+    seq                      INTEGER NOT NULL,   -- order in the file
     session_id               TEXT,
     schema_version           TEXT NOT NULL,
-    agent_name               TEXT NOT NULL,
+    status                   TEXT,
+    agent_name               TEXT,
     agent_version            TEXT,
     model_name               TEXT,
+    start_time               TEXT,
+    end_time                 TEXT,
+    notes                    TEXT,
     problem_id               TEXT,
     application              TEXT,
     batch                    TEXT,
@@ -99,76 +87,137 @@ CREATE TABLE IF NOT EXISTS trajectories (
     submitted                INTEGER,
     diagnosis_submitted_step INTEGER,
     num_steps                INTEGER NOT NULL,
-    total_prompt_tokens      INTEGER,
-    total_completion_tokens  INTEGER,
-    total_cached_tokens      INTEGER,
+    total_input_tokens       INTEGER,
+    total_output_tokens      INTEGER,
+    total_cache_read_tokens  INTEGER,
+    total_cache_write_tokens INTEGER,
+    total_reasoning_tokens   INTEGER,
     total_cost_usd           REAL,
     total_steps              INTEGER,
-    notes                    TEXT,
-    continued_trajectory_ref TEXT,
-    tool_definitions         JSONB,
-    agent_extra              JSONB,
-    final_metrics_extra      JSONB,
-    extra                    JSONB,
+    extensions               JSONB,
+    agent_extensions         JSONB,
+    final_metrics_extensions JSONB,
+    rest                     JSONB NOT NULL,
+    document                 JSONB,              -- root row only: the file's meta and sessions
     ingested_at              TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
 CREATE TABLE IF NOT EXISTS steps (
-    id                   INTEGER PRIMARY KEY,
-    trajectory_id        TEXT NOT NULL REFERENCES trajectories(trajectory_id) ON DELETE CASCADE,
-    step_id              INTEGER NOT NULL,
-    timestamp            TEXT,
-    source               TEXT NOT NULL,
-    model_name           TEXT,
-    reasoning_effort     TEXT,
-    message              TEXT,
-    message_parts        JSONB,
-    reasoning_content    TEXT,
-    llm_call_count       INTEGER,
-    is_copied_context    INTEGER,
-    prompt_tokens        INTEGER,
-    completion_tokens    INTEGER,
-    cached_tokens        INTEGER,
-    cost_usd             REAL,
-    prompt_token_ids     JSONB,
-    completion_token_ids JSONB,
-    logprobs             JSONB,
-    metrics_extra        JSONB,
-    extra                JSONB,
+    id                 INTEGER PRIMARY KEY,
+    trajectory_id      TEXT NOT NULL REFERENCES trajectories(trajectory_id) ON DELETE CASCADE,
+    seq                INTEGER NOT NULL,
+    step_id            INTEGER NOT NULL,
+    source             TEXT NOT NULL,
+    start_time         TEXT,
+    end_time           TEXT,
+    model_name         TEXT,
+    stop_reason        TEXT,
+    text               TEXT,                     -- text parts joined, for search
+    reasoning          TEXT,                     -- reasoning parts joined, for search
+    content            JSONB,
+    input_tokens       INTEGER,
+    output_tokens      INTEGER,
+    cache_read_tokens  INTEGER,
+    cache_write_tokens INTEGER,
+    reasoning_tokens   INTEGER,
+    cost_usd           REAL,
+    metrics_extensions JSONB,
+    extensions         JSONB,
+    rest               JSONB NOT NULL,
     UNIQUE (trajectory_id, step_id)
 );
 
-CREATE TABLE IF NOT EXISTS tool_calls (
-    id            INTEGER PRIMARY KEY,
-    step_pk       INTEGER NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
-    seq           INTEGER NOT NULL,
-    tool_call_id  TEXT NOT NULL,
-    function_name TEXT NOT NULL,
-    arguments     JSONB NOT NULL,
-    extra         JSONB
+CREATE TABLE IF NOT EXISTS actions (
+    id          INTEGER PRIMARY KEY,
+    step_pk     INTEGER NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
+    seq         INTEGER NOT NULL,
+    action_id   TEXT NOT NULL,
+    name        TEXT,
+    type        TEXT,
+    errored     INTEGER,
+    arguments   JSONB,
+    output_text TEXT,                            -- text output parts joined, for search
+    output      JSONB,
+    extensions  JSONB,
+    rest        JSONB NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS observation_results (
-    id             INTEGER PRIMARY KEY,
-    step_pk        INTEGER NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
-    seq            INTEGER NOT NULL,
-    source_call_id TEXT,
-    content        TEXT,
-    content_parts  JSONB,
-    subagent_ref   JSONB,
-    extra          JSONB
-);
-
+CREATE INDEX IF NOT EXISTS idx_traj_root    ON trajectories(root_trajectory_id);
 CREATE INDEX IF NOT EXISTS idx_traj_problem ON trajectories(problem_id);
 CREATE INDEX IF NOT EXISTS idx_traj_agent   ON trajectories(agent_name);
 CREATE INDEX IF NOT EXISTS idx_traj_app     ON trajectories(application);
 CREATE INDEX IF NOT EXISTS idx_traj_parent  ON trajectories(parent_trajectory_id);
 CREATE INDEX IF NOT EXISTS idx_steps_traj   ON steps(trajectory_id);
 CREATE INDEX IF NOT EXISTS idx_steps_source ON steps(source);
-CREATE INDEX IF NOT EXISTS idx_tc_step      ON tool_calls(step_pk);
-CREATE INDEX IF NOT EXISTS idx_tc_fn        ON tool_calls(function_name);
-CREATE INDEX IF NOT EXISTS idx_obs_step     ON observation_results(step_pk);
+CREATE INDEX IF NOT EXISTS idx_act_step     ON actions(step_pk);
+CREATE INDEX IF NOT EXISTS idx_act_name     ON actions(name);
 """
+
+# Typed columns and where each value sits in the model's JSON dump. Everything
+# not listed stays in ``rest``; ``get()`` puts the listed values back.
+_TRAJECTORY_PATHS = {
+    "parent_trajectory_id": ("parent_trajectory_id",),
+    "status": ("status",),
+    "agent_name": ("agent", "name"),
+    "agent_version": ("agent", "version"),
+    "model_name": ("agent", "model", "name"),
+    "start_time": ("start_time",),
+    "end_time": ("end_time",),
+    "notes": ("notes",),
+    "total_input_tokens": ("final_metrics", "total_input_tokens"),
+    "total_output_tokens": ("final_metrics", "total_output_tokens"),
+    "total_cache_read_tokens": ("final_metrics", "total_cache_read_tokens"),
+    "total_cache_write_tokens": ("final_metrics", "total_cache_write_tokens"),
+    "total_reasoning_tokens": ("final_metrics", "total_reasoning_tokens"),
+    "total_cost_usd": ("final_metrics", "total_cost_usd"),
+    "total_steps": ("final_metrics", "total_steps"),
+    "extensions": ("extensions",),
+    "agent_extensions": ("agent", "extensions"),
+    "final_metrics_extensions": ("final_metrics", "extensions"),
+}
+_STEP_PATHS = {
+    "step_id": ("step_id",),
+    "source": ("source",),
+    "start_time": ("start_time",),
+    "end_time": ("end_time",),
+    "model_name": ("model", "name"),
+    "stop_reason": ("stop_reason",),
+    "content": ("content",),
+    "input_tokens": ("metrics", "input_tokens"),
+    "output_tokens": ("metrics", "output_tokens"),
+    "cache_read_tokens": ("metrics", "cache_read_tokens"),
+    "cache_write_tokens": ("metrics", "cache_write_tokens"),
+    "reasoning_tokens": ("metrics", "reasoning_tokens"),
+    "cost_usd": ("metrics", "cost_usd"),
+    "metrics_extensions": ("metrics", "extensions"),
+    "extensions": ("extensions",),
+}
+_ACTION_PATHS = {
+    "action_id": ("action_id",),
+    "name": ("name",),
+    "type": ("type",),
+    "errored": ("errored",),
+    "arguments": ("arguments",),
+    "output": ("output",),
+    "extensions": ("extensions",),
+}
+# Columns stored as JSONB (bound through jsonb(?), read back through json(col)).
+_JSON_COLUMNS = {
+    "extensions",
+    "agent_extensions",
+    "final_metrics_extensions",
+    "metrics_extensions",
+    "content",
+    "arguments",
+    "output",
+    "rest",
+    "document",
+}
+_BOOL_COLUMNS = {"errored"}
+
+
+class OldLayoutError(RuntimeError):
+    """The database was built by the v1 store and has to be rebuilt."""
 
 
 @dataclass(frozen=True)
@@ -176,13 +225,22 @@ class TrajectorySummary:
     """Lightweight row view for listings (no full payload)."""
 
     trajectory_id: str
-    agent: str
+    agent: str | None
     problem_id: str | None
     application: str | None
     run: int | None
     submitted: bool | None
     num_steps: int
     total_cost_usd: float | None
+
+
+def _check_layout(conn: sqlite3.Connection, db_path: Path | str) -> None:
+    old = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tool_calls'").fetchone()
+    if old is not None:
+        raise OldLayoutError(
+            f"{db_path} uses the old ATIF v1 layout. Delete it and run "
+            "`python -m sregym.traces.store ingest results/` again to rebuild it from the trajectory files."
+        )
 
 
 @contextmanager
@@ -192,7 +250,9 @@ def connect(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connectio
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
+        _check_layout(conn, db_path)
         conn.executescript(_SCHEMA)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         yield conn
         conn.commit()
     finally:
@@ -205,11 +265,11 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         pass
 
 
-# --- JSONB helpers ----------------------------------------------------------
+# --- JSON helpers -----------------------------------------------------------
 #
 # Writes bind a json.dumps string wrapped by SQLite's jsonb() function; reads
-# pull it back with json() -> text -> json.loads. Callers doing SQL drill-down
-# use json_extract(col, '$.path') / col ->> '$.path' directly on the blob.
+# select json(col) and parse the text. Callers doing SQL drill-down use
+# json_extract(col, '$.path') / col ->> '$.path' directly on the blob.
 
 _JSON_VALUE = TypeAdapter(Any)
 
@@ -226,6 +286,90 @@ def _dump(value: Any) -> str | None:
     return json.dumps(_json_compatible(value), ensure_ascii=False)
 
 
+def _load(value: Any) -> Any:
+    """Decode a value read as ``json(col)`` text back into Python, or None."""
+    if value is None:
+        return None
+    return json.loads(value)
+
+
+def _model_json(model: Any) -> dict[str, Any]:
+    return model.model_dump(mode="json", exclude_none=True)
+
+
+def _take(data: dict[str, Any], path: tuple[str, ...]) -> Any:
+    """Remove and return the value at ``path``, or None. Parent dicts stay, even when empty."""
+    node: Any = data
+    for key in path[:-1]:
+        node = node.get(key) if isinstance(node, dict) else None
+        if node is None:
+            return None
+    return node.pop(path[-1], None) if isinstance(node, dict) else None
+
+
+def _put(data: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    """Set ``path`` to ``value``, creating parent dicts; a None value is left out."""
+    if value is None:
+        return
+    node = data
+    for key in path[:-1]:
+        node = node.setdefault(key, {})
+    node[path[-1]] = value
+
+
+def _split(data: dict[str, Any], paths: dict[str, tuple[str, ...]]) -> dict[str, Any]:
+    """Move the values at ``paths`` out of ``data`` into column values."""
+    return {column: _take(data, path) for column, path in paths.items()}
+
+
+def _join(row: sqlite3.Row, paths: dict[str, tuple[str, ...]]) -> dict[str, Any]:
+    """Rebuild a model's JSON from its ``rest`` column plus its typed columns."""
+    data = _load(row["rest"]) or {}
+    for column, path in paths.items():
+        value = row[column]
+        if column in _JSON_COLUMNS:
+            value = _load(value)
+        elif column in _BOOL_COLUMNS and value is not None:
+            value = bool(value)
+        _put(data, path, value)
+    return data
+
+
+def _bind(column: str, value: Any) -> Any:
+    if column in _JSON_COLUMNS:
+        return _dump(value)
+    if column in _BOOL_COLUMNS and value is not None:
+        return int(bool(value))
+    return value
+
+
+def _insert(conn: sqlite3.Connection, table: str, values: dict[str, Any]) -> int:
+    columns = list(values)
+    marks = ", ".join("jsonb(?)" if c in _JSON_COLUMNS else "?" for c in columns)
+    cursor = conn.execute(
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({marks})",
+        [_bind(c, values[c]) for c in columns],
+    )
+    return cursor.lastrowid or 0
+
+
+def _select(table: str, columns: list[str]) -> str:
+    cols = ", ".join(f"json({c}) AS {c}" if c in _JSON_COLUMNS else c for c in columns)
+    return f"SELECT {cols} FROM {table}"
+
+
+def _joined_text(parts: list[Any] | None, kind: str) -> str | None:
+    """Join the text of the ``kind`` parts (``text`` or ``reasoning``), or None."""
+    texts = []
+    for part in parts or []:
+        if getattr(part, "type", None) != kind:
+            continue
+        value = part.text if kind == "text" else getattr(part.reasoning, "text", None)
+        if value:
+            texts.append(value)
+    return "\n\n".join(texts) if texts else None
+
+
 def _batch_from_results_path(results_path: str | None) -> str | None:
     """First path segment of ``<batch>/<tool>/<problem>/run_<n>``."""
     if not results_path:
@@ -234,184 +378,130 @@ def _batch_from_results_path(results_path: str | None) -> str | None:
     return parts[0] if parts else None
 
 
-def _message_columns(message: str | list[ContentPart]) -> tuple[str | None, str | None]:
-    """Split an ATIF ``message`` into (plain_text, parts_json)."""
-    if isinstance(message, str):
-        return message, None
-    return None, _dump([p.model_dump(exclude_none=True) for p in message])
-
-
-def _content_columns(content: Any) -> tuple[str | None, str | None]:
-    """Split an ObservationResult ``content`` into (plain_text, parts_json)."""
-    if content is None:
-        return None, None
-    if isinstance(content, str):
-        return content, None
-    # list[ContentPart]
-    return None, _dump([p.model_dump(exclude_none=True) for p in content])
-
-
 # --- Write path -------------------------------------------------------------
 
 
 def _insert_trajectory(
     conn: sqlite3.Connection,
-    trajectory: Trajectory,
+    entry: TrajectoryWithSteps,
     *,
-    parent_trajectory_id: str | None,
-    sibling_seq: int | None = None,
+    root_id: str,
+    seq: int,
+    schema_version: str,
+    document: dict[str, Any] | None,
 ) -> None:
-    """Insert one trajectory + its steps/tool_calls/observations; recurse subagents."""
-    if not trajectory.trajectory_id:
-        raise ValueError("Trajectory.trajectory_id is required for storage")
+    """Insert one trajectory with its steps and actions."""
+    trajectory = _model_json(entry.trajectory)
+    columns = _split(trajectory, _TRAJECTORY_PATHS)
+    entry_rest = _model_json(entry)
+    for key in ("trajectory", "steps", "session_id", "trajectory_id"):
+        entry_rest.pop(key, None)
 
-    # The index also reads values from this JSON metadata into scalar columns.
-    sregym = _json_compatible((trajectory.extra or {}).get("sregym"))
-    if not isinstance(sregym, dict):
-        sregym = {}
-    agent = trajectory.agent
-    fm = trajectory.final_metrics
+    sregym = {}
+    if document is not None:
+        sregym = _json_compatible((entry.trajectory.extensions or {}).get(atif_v2.SREGYM_EXTENSION))
+        if not isinstance(sregym, dict):
+            sregym = {}
     submitted = sregym.get("submitted")
+    _insert(
+        conn,
+        "trajectories",
+        {
+            "trajectory_id": entry.trajectory_id,
+            "root_trajectory_id": root_id,
+            "seq": seq,
+            "session_id": entry.session_id,
+            "schema_version": schema_version,
+            **columns,
+            "problem_id": sregym.get("problem_id"),
+            "application": sregym.get("application"),
+            "batch": _batch_from_results_path(sregym.get("results_path")),
+            "run": sregym.get("run"),
+            "results_path": sregym.get("results_path"),
+            "submitted": None if submitted is None else int(bool(submitted)),
+            "diagnosis_submitted_step": sregym.get("diagnosis_submitted_step"),
+            "num_steps": len(entry.steps),
+            "rest": {"entry": entry_rest, "trajectory": trajectory},
+            "document": document,
+        },
+    )
+    for step_seq, step in enumerate(entry.steps):
+        _insert_step(conn, entry.trajectory_id, step_seq, step)
 
-    conn.execute(
-        """
-        INSERT INTO trajectories (
-            trajectory_id, parent_trajectory_id, sibling_seq, session_id, schema_version,
-            agent_name, agent_version, model_name, problem_id, application,
-            batch, run, results_path, submitted, diagnosis_submitted_step,
-            num_steps, total_prompt_tokens, total_completion_tokens,
-            total_cached_tokens, total_cost_usd, total_steps, notes,
-            continued_trajectory_ref, tool_definitions, agent_extra,
-            final_metrics_extra, extra
-        ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            jsonb(?), jsonb(?), jsonb(?), jsonb(?)
-        )
-        """,
-        (
-            trajectory.trajectory_id,
-            parent_trajectory_id,
-            sibling_seq,
-            trajectory.session_id,
-            trajectory.schema_version,
-            agent.name,
-            agent.version,
-            agent.model_name,
-            sregym.get("problem_id"),
-            sregym.get("application"),
-            _batch_from_results_path(sregym.get("results_path")),
-            sregym.get("run"),
-            sregym.get("results_path"),
-            None if submitted is None else int(bool(submitted)),
-            sregym.get("diagnosis_submitted_step"),
-            len(trajectory.steps),
-            fm.total_prompt_tokens if fm else None,
-            fm.total_completion_tokens if fm else None,
-            fm.total_cached_tokens if fm else None,
-            fm.total_cost_usd if fm else None,
-            fm.total_steps if fm else None,
-            trajectory.notes,
-            trajectory.continued_trajectory_ref,
-            _dump(agent.tool_definitions),
-            _dump(agent.extra),
-            _dump(fm.extra if fm else None),
-            _dump(trajectory.extra),
-        ),
+
+def _insert_step(conn: sqlite3.Connection, trajectory_id: str, seq: int, step: Step) -> None:
+    data = _model_json(step)
+    # Actions get their own rows. An empty list stays as a marker so "no actions"
+    # and "actions: []" both rebuild exactly.
+    if "actions" in data:
+        data["actions"] = []
+    columns = _split(data, _STEP_PATHS)
+    step_pk = _insert(
+        conn,
+        "steps",
+        {
+            "trajectory_id": trajectory_id,
+            "seq": seq,
+            **columns,
+            "text": _joined_text(step.content, "text"),
+            "reasoning": _joined_text(step.content, "reasoning"),
+            "rest": data,
+        },
+    )
+    for action_seq, action in enumerate(step.actions or []):
+        _insert_action(conn, step_pk, action_seq, action)
+
+
+def _insert_action(conn: sqlite3.Connection, step_pk: int, seq: int, action: Action) -> None:
+    data = _model_json(action)
+    columns = _split(data, _ACTION_PATHS)
+    _insert(
+        conn,
+        "actions",
+        {
+            "step_pk": step_pk,
+            "seq": seq,
+            **columns,
+            "output_text": _joined_text(action.output, "text"),
+            "rest": data,
+        },
     )
 
-    for step in trajectory.steps:
-        _insert_step(conn, trajectory.trajectory_id, step)
 
-    for seq, sub in enumerate(trajectory.subagent_trajectories or []):
-        _insert_trajectory(conn, sub, parent_trajectory_id=trajectory.trajectory_id, sibling_seq=seq)
-
-
-def _insert_step(conn: sqlite3.Connection, trajectory_id: str, step: Step) -> None:
-    message, message_parts = _message_columns(step.message)
-    m = step.metrics
-    cursor = conn.execute(
-        """
-        INSERT INTO steps (
-            trajectory_id, step_id, timestamp, source, model_name,
-            reasoning_effort, message, message_parts, reasoning_content,
-            llm_call_count, is_copied_context, prompt_tokens, completion_tokens,
-            cached_tokens, cost_usd, prompt_token_ids, completion_token_ids,
-            logprobs, metrics_extra, extra
-        ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, jsonb(?), ?, ?, ?, ?, ?, ?, ?,
-            jsonb(?), jsonb(?), jsonb(?), jsonb(?), jsonb(?)
-        )
-        """,
-        (
-            trajectory_id,
-            step.step_id,
-            step.timestamp,
-            step.source,
-            step.model_name,
-            step.reasoning_effort,
-            message,
-            message_parts,
-            step.reasoning_content,
-            step.llm_call_count,
-            None if step.is_copied_context is None else int(step.is_copied_context),
-            m.prompt_tokens if m else None,
-            m.completion_tokens if m else None,
-            m.cached_tokens if m else None,
-            m.cost_usd if m else None,
-            _dump(m.prompt_token_ids if m else None),
-            _dump(m.completion_token_ids if m else None),
-            _dump(m.logprobs if m else None),
-            _dump(m.extra if m else None),
-            _dump(step.extra),
-        ),
-    )
-    step_pk = cursor.lastrowid
-
-    for seq, tc in enumerate(step.tool_calls or []):
-        conn.execute(
-            """
-            INSERT INTO tool_calls (step_pk, seq, tool_call_id, function_name, arguments, extra)
-            VALUES (?, ?, ?, ?, jsonb(?), jsonb(?))
-            """,
-            (step_pk, seq, tc.tool_call_id, tc.function_name, _dump(tc.arguments), _dump(tc.extra)),
-        )
-
-    if step.observation is not None:
-        for seq, res in enumerate(step.observation.results):
-            content, content_parts = _content_columns(res.content)
-            subagent_ref = (
-                _dump([r.model_dump(exclude_none=True) for r in res.subagent_trajectory_ref])
-                if res.subagent_trajectory_ref
-                else None
-            )
-            conn.execute(
-                """
-                INSERT INTO observation_results (
-                    step_pk, seq, source_call_id, content, content_parts, subagent_ref, extra
-                ) VALUES (?, ?, ?, ?, jsonb(?), jsonb(?), jsonb(?))
-                """,
-                (step_pk, seq, res.source_call_id, content, content_parts, subagent_ref, _dump(res.extra)),
-            )
-
-
-def upsert(trajectory: Trajectory, db_path: Path | str = DEFAULT_DB_PATH) -> str:
-    """Insert or replace one trajectory (and its subagents); return its id."""
+def upsert(doc: AtifTrajectoriesDocument, db_path: Path | str = DEFAULT_DB_PATH) -> str:
+    """Insert or replace one v2 document (root and subagents); return the root id."""
+    root = atif_v2.root_entry(doc)
+    document = _model_json(doc)
+    document.pop("trajectories", None)
+    schema_version = doc.meta.schema_version
     with connect(db_path) as conn:
-        # Delete-then-insert (child rows cascade) so a rerun is a clean replace.
-        conn.execute("DELETE FROM trajectories WHERE trajectory_id = ?", (trajectory.trajectory_id,))
-        _insert_trajectory(conn, trajectory, parent_trajectory_id=None)
-    return trajectory.trajectory_id or ""
+        # Delete-then-insert (rows cascade from the root) so a rerun is a clean replace.
+        conn.execute("DELETE FROM trajectories WHERE root_trajectory_id = ?", (root.trajectory_id,))
+        conn.execute("DELETE FROM trajectories WHERE trajectory_id = ?", (root.trajectory_id,))
+        # The root goes first: every other row references it.
+        ordered = [root] + [entry for entry in doc.trajectories if entry is not root]
+        positions = {id(entry): n for n, entry in enumerate(doc.trajectories)}
+        for entry in ordered:
+            _insert_trajectory(
+                conn,
+                entry,
+                root_id=root.trajectory_id,
+                seq=positions[id(entry)],
+                schema_version=schema_version,
+                document=document if entry is root else None,
+            )
+    return root.trajectory_id
 
 
 def ingest_trajectory_file(path: Path | str, db_path: Path | str = DEFAULT_DB_PATH) -> str | None:
-    """Load, validate, and store one ``trajectory.atif.jsonl``; return its id or None."""
+    """Load, validate, and store one ``trajectory.atif.jsonl``; return its root id or None."""
     path = Path(path)
     try:
-        trajectory = atif_v2.load_v1(path)
+        doc = atif_v2.load_v2(path)
     except (OSError, ValueError, atif.AtifError) as exc:
         logger.warning("Skipping %s: %s", path, exc)
         return None
-    return upsert(trajectory, db_path)
+    return upsert(doc, db_path)
 
 
 def ingest_tree(root: Path | str, db_path: Path | str = DEFAULT_DB_PATH) -> list[str]:
@@ -430,191 +520,64 @@ def ingest_tree(root: Path | str, db_path: Path | str = DEFAULT_DB_PATH) -> list
     return stored
 
 
-# --- Read path (row -> ATIF model) ------------------------------------------
+# --- Read path (rows -> v2 document) ----------------------------------------
+
+_TRAJECTORY_COLUMNS = ["trajectory_id", "session_id", "rest", *_TRAJECTORY_PATHS]
+_STEP_COLUMNS = ["id", "rest", *_STEP_PATHS]
+_ACTION_COLUMNS = ["rest", *_ACTION_PATHS]
 
 
-def _load(value: Any) -> Any:
-    """Decode a value read as ``json(col)`` text back into Python, or None."""
-    if value is None:
-        return None
-    return json.loads(value)
-
-
-def _build_metrics(row: sqlite3.Row) -> Metrics | None:
-    """Reassemble per-step Metrics from step columns, or None if all empty.
-
-    JSONB columns arrive already decoded to JSON text (the step SELECT wraps them
-    in ``json(col)``), so ``_load`` just parses the text.
-    """
-    fields = {
-        "prompt_tokens": row["prompt_tokens"],
-        "completion_tokens": row["completion_tokens"],
-        "cached_tokens": row["cached_tokens"],
-        "cost_usd": row["cost_usd"],
-        "prompt_token_ids": _load(row["prompt_token_ids"]),
-        "completion_token_ids": _load(row["completion_token_ids"]),
-        "logprobs": _load(row["logprobs"]),
-        "extra": _load(row["metrics_extra"]),
-    }
-    if all(v is None for v in fields.values()):
-        return None
-    return Metrics(**fields)
-
-
-# Every read SELECT wraps JSONB columns in ``json(col) AS col`` so the fetched
-# row already carries decodable JSON text -- no per-column re-fetch.
-_STEP_COLS = (
-    "id, step_id, timestamp, source, model_name, reasoning_effort, message, "
-    "json(message_parts) AS message_parts, reasoning_content, llm_call_count, "
-    "is_copied_context, prompt_tokens, completion_tokens, cached_tokens, cost_usd, "
-    "json(prompt_token_ids) AS prompt_token_ids, "
-    "json(completion_token_ids) AS completion_token_ids, json(logprobs) AS logprobs, "
-    "json(metrics_extra) AS metrics_extra, json(extra) AS extra"
-)
-_TRAJ_COLS = (
-    "trajectory_id, session_id, schema_version, agent_name, agent_version, "
-    "model_name, total_prompt_tokens, total_completion_tokens, total_cached_tokens, "
-    "total_cost_usd, total_steps, notes, continued_trajectory_ref, "
-    "json(tool_definitions) AS tool_definitions, json(agent_extra) AS agent_extra, "
-    "json(final_metrics_extra) AS final_metrics_extra, json(extra) AS extra"
-)
-
-
-def _build_step(conn: sqlite3.Connection, row: sqlite3.Row) -> Step:
-    step_pk = row["id"]
-
-    message: str | list[ContentPart]
-    if row["message_parts"] is not None:
-        message = [ContentPart.model_validate(p) for p in _load(row["message_parts"])]
-    else:
-        message = row["message"] if row["message"] is not None else ""
-
-    tool_calls = [
-        ToolCall(
-            tool_call_id=tc["tool_call_id"],
-            function_name=tc["function_name"],
-            arguments=_load(tc["arguments"]) or {},
-            extra=_load(tc["extra"]),
-        )
-        for tc in conn.execute(
-            "SELECT tool_call_id, function_name, json(arguments) AS arguments, "
-            "json(extra) AS extra FROM tool_calls WHERE step_pk = ? ORDER BY seq",
-            (step_pk,),
-        )
-    ]
-
-    obs_rows = list(
-        conn.execute(
-            "SELECT source_call_id, content, json(content_parts) AS content_parts, "
-            "json(subagent_ref) AS subagent_ref, json(extra) AS extra "
-            "FROM observation_results WHERE step_pk = ? ORDER BY seq",
-            (step_pk,),
-        )
-    )
-    observation: Observation | None = None
-    if obs_rows:
-        results = []
-        for orow in obs_rows:
-            if orow["content_parts"] is not None:
-                content: Any = [ContentPart.model_validate(p) for p in _load(orow["content_parts"])]
-            else:
-                content = orow["content"]
-            subagent_ref = None
-            if orow["subagent_ref"] is not None:
-                subagent_ref = [SubagentTrajectoryRef.model_validate(r) for r in _load(orow["subagent_ref"])]
-            results.append(
-                ObservationResult(
-                    source_call_id=orow["source_call_id"],
-                    content=content,
-                    subagent_trajectory_ref=subagent_ref,
-                    extra=_load(orow["extra"]),
-                )
+def _build_entry(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    rest = _load(row["rest"]) or {}
+    trajectory = rest.get("trajectory") or {}
+    for column, path in _TRAJECTORY_PATHS.items():
+        value = _load(row[column]) if column in _JSON_COLUMNS else row[column]
+        _put(trajectory, path, value)
+    steps = []
+    for step_row in conn.execute(
+        _select("steps", _STEP_COLUMNS) + " WHERE trajectory_id = ? ORDER BY seq", (row["trajectory_id"],)
+    ):
+        step = _join(step_row, _STEP_PATHS)
+        actions = [
+            _join(action_row, _ACTION_PATHS)
+            for action_row in conn.execute(
+                _select("actions", _ACTION_COLUMNS) + " WHERE step_pk = ? ORDER BY seq", (step_row["id"],)
             )
-        observation = Observation(results=results)
-
-    is_copied = row["is_copied_context"]
-    return Step(
-        step_id=row["step_id"],
-        timestamp=row["timestamp"],
-        source=row["source"],
-        model_name=row["model_name"],
-        reasoning_effort=row["reasoning_effort"],
-        message=message,
-        reasoning_content=row["reasoning_content"],
-        tool_calls=tool_calls or None,
-        observation=observation,
-        metrics=_build_metrics(row),
-        llm_call_count=row["llm_call_count"],
-        is_copied_context=None if is_copied is None else bool(is_copied),
-        extra=_load(row["extra"]),
-    )
+        ]
+        if actions or "actions" in step:
+            step["actions"] = actions
+        steps.append(step)
+    entry = dict(rest.get("entry") or {})
+    entry.update({"session_id": row["session_id"], "trajectory_id": row["trajectory_id"], "trajectory": trajectory})
+    entry["steps"] = steps
+    return entry
 
 
-def get(trajectory_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> Trajectory | None:
-    """Reassemble a stored trajectory into the ATIF ``Trajectory`` model.
+def get(trajectory_id: str, db_path: Path | str = DEFAULT_DB_PATH) -> AtifTrajectoriesDocument | None:
+    """Rebuild the v2 document that holds ``trajectory_id`` (a root or a subagent).
 
-    This is the granular-access path: the returned model carries every step,
-    reasoning trace, tool call, observation, and metric -- reconstructed from
-    the normalized rows, not from a stored blob, and validated by the ATIF
-    pydantic models.
+    The document is reassembled from the rows, not from a stored copy of the
+    file, and validated by the SDK's v2 models.
     """
     with connect(db_path) as conn:
-        return _get(conn, trajectory_id)
-
-
-def _get(conn: sqlite3.Connection, trajectory_id: str) -> Trajectory | None:
-    trow = conn.execute(f"SELECT {_TRAJ_COLS} FROM trajectories WHERE trajectory_id = ?", (trajectory_id,)).fetchone()
-    if trow is None:
-        return None
-
-    step_rows = conn.execute(
-        f"SELECT {_STEP_COLS} FROM steps WHERE trajectory_id = ? ORDER BY step_id", (trajectory_id,)
-    ).fetchall()
-    steps = [_build_step(conn, srow) for srow in step_rows]
-
-    fm = None
-    fm_fields = {
-        "total_prompt_tokens": trow["total_prompt_tokens"],
-        "total_completion_tokens": trow["total_completion_tokens"],
-        "total_cached_tokens": trow["total_cached_tokens"],
-        "total_cost_usd": trow["total_cost_usd"],
-        "total_steps": trow["total_steps"],
-        "extra": _load(trow["final_metrics_extra"]),
-    }
-    if any(v is not None for v in fm_fields.values()):
-        fm = FinalMetrics(**fm_fields)
-
-    agent = Agent(
-        name=trow["agent_name"],
-        version=trow["agent_version"],
-        model_name=trow["model_name"],
-        tool_definitions=_load(trow["tool_definitions"]),
-        extra=_load(trow["agent_extra"]),
-    )
-
-    # Re-nest embedded subagents in their original array order (sibling_seq).
-    sub_ids = [
-        r["trajectory_id"]
-        for r in conn.execute(
-            "SELECT trajectory_id FROM trajectories WHERE parent_trajectory_id = ? ORDER BY sibling_seq, trajectory_id",
-            (trajectory_id,),
+        found = conn.execute(
+            "SELECT root_trajectory_id FROM trajectories WHERE trajectory_id = ?", (trajectory_id,)
+        ).fetchone()
+        if found is None:
+            return None
+        root_id = found["root_trajectory_id"]
+        document = _load(
+            conn.execute(
+                "SELECT json(document) AS document FROM trajectories WHERE trajectory_id = ?", (root_id,)
+            ).fetchone()["document"]
         )
-    ]
-    subagents = [_get(conn, sid) for sid in sub_ids]
-    subagents = [s for s in subagents if s is not None]
-
-    return Trajectory(
-        schema_version=trow["schema_version"],
-        session_id=trow["session_id"],
-        trajectory_id=trow["trajectory_id"],
-        agent=agent,
-        steps=steps,
-        notes=trow["notes"],
-        final_metrics=fm,
-        continued_trajectory_ref=trow["continued_trajectory_ref"],
-        extra=_load(trow["extra"]),
-        subagent_trajectories=subagents or None,
-    )
+        rows = conn.execute(
+            _select("trajectories", _TRAJECTORY_COLUMNS) + " WHERE root_trajectory_id = ? ORDER BY seq",
+            (root_id,),
+        ).fetchall()
+        document = dict(document or {})
+        document["trajectories"] = [_build_entry(conn, row) for row in rows]
+    return AtifTrajectoriesDocument.model_validate(document)
 
 
 # --- Query / stats ----------------------------------------------------------
@@ -629,15 +592,16 @@ def query(
     include_subagents: bool = False,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> list[TrajectorySummary]:
-    """List trajectory summaries matching the filters (all optional).
+    """
+    List trajectory summaries matching the filters (all optional).
 
-    By default only root trajectories are listed (``parent_trajectory_id IS
-    NULL``); set ``include_subagents`` to include embedded subagent rows.
+    By default only each file's root trajectory is listed; set
+    ``include_subagents`` to include subagent rows.
     """
     clauses: list[str] = []
     params: list[Any] = []
     if not include_subagents:
-        clauses.append("parent_trajectory_id IS NULL")
+        clauses.append("trajectory_id = root_trajectory_id")
     if problem_id is not None:
         clauses.append("problem_id = ?")
         params.append(problem_id)
@@ -675,7 +639,7 @@ def query(
 
 def stats(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any]:
     """Counts overall and grouped by problem type and agent (root trajectories)."""
-    root = "WHERE parent_trajectory_id IS NULL"
+    root = "WHERE trajectory_id = root_trajectory_id"
     with connect(db_path) as conn:
         total = conn.execute(f"SELECT COUNT(*) AS n FROM trajectories {root}").fetchone()["n"]
         by_problem = {
@@ -701,7 +665,7 @@ def stats(db_path: Path | str = DEFAULT_DB_PATH) -> dict[str, Any]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m sregym.traces.store",
-        description="Store and query normalized ATIF trajectories in SQLite.",
+        description="Store and query ATIF v2 trajectories in SQLite.",
     )
     parser.add_argument("--db", type=Path, default=CLI_DEFAULT_DB_PATH, help="SQLite DB path.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging.")
@@ -749,7 +713,7 @@ def main(argv: list[str] | None = None) -> int:
         for s in summaries:
             cost = "" if s.total_cost_usd is None else f"${s.total_cost_usd:.4f}"
             print(
-                f"{s.agent:<11} {str(s.problem_id):<40} run={s.run} "
+                f"{str(s.agent):<11} {str(s.problem_id):<40} run={s.run} "
                 f"steps={s.num_steps:<4} submitted={s.submitted} {cost}\t{s.trajectory_id}"
             )
         logger.info("%d trajectory(ies).", len(summaries))

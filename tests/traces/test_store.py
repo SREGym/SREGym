@@ -1,226 +1,215 @@
-"""Tests for the SQLite ATIF trajectory store."""
+"""Tests for the SQLite ATIF v2 trajectory store."""
 
-from datetime import UTC, datetime
+import shutil
+import sqlite3
 from pathlib import Path
 
-import atif
 import pytest
-from pydantic import BaseModel, Field
+from atif.v2 import (
+    Action,
+    AgentMetadata,
+    ContentPart,
+    ReasoningContent,
+    Step,
+    StepMetrics,
+    Trajectory,
+    TrajectoryWithSteps,
+)
 
-from atif_converter import Trajectory
-from sregym.traces import store
-from sregym.traces.atif_v2 import load_v1, to_v2
+from atif_converter.adapters._v2 import build_document
+from sregym.traces import atif_v2, postprocess, store
 
-# Real normalized trajectories on disk (gitignored). Present when runs have been
-# postprocessed locally; absent on a clean checkout — the fixture test self-skips.
-_REAL_FIXTURES = sorted((Path(__file__).resolve().parents[2] / "results").rglob("trajectory.atif.jsonl"))
-
-
-def _sample_atif(
-    trajectory_id: str,
-    *,
-    problem_id: str = "service_port_conflict_hotel_reservation",
-    agent: str = "codex",
-    submitted: bool = True,
-) -> dict:
-    """A minimal-but-rich valid ATIF document exercising most fields."""
-    return {
-        "schema_version": "ATIF-v1.7",
-        "trajectory_id": trajectory_id,
-        "session_id": "sess-1",
-        "agent": {
-            "name": agent,
-            "version": "1.0",
-            "model_name": "test-model",
-            "tool_definitions": [{"type": "function", "function": {"name": "run_shell"}}],
-            "extra": {"vendor": "test"},
-        },
-        "steps": [
-            {"step_id": 1, "source": "user", "message": "diagnose the issue"},
-            {
-                "step_id": 2,
-                "source": "agent",
-                "model_name": "test-model",
-                "message": "checking",
-                "reasoning_content": "let me look at the pods",
-                "reasoning_effort": "high",
-                "llm_call_count": 1,
-                "tool_calls": [
-                    {
-                        "tool_call_id": "c1",
-                        "function_name": "run_shell",
-                        "arguments": {"cmd": "kubectl get pods"},
-                        "extra": {"timeout": 30},
-                    }
-                ],
-                "observation": {
-                    "results": [{"source_call_id": "c1", "content": "pod/foo Running", "extra": {"exit_code": 0}}]
-                },
-                "metrics": {"prompt_tokens": 100, "completion_tokens": 20, "cached_tokens": 50, "cost_usd": 0.5},
-                "extra": {"note": "step-extra"},
-            },
-        ],
-        "final_metrics": {
-            "total_prompt_tokens": 100,
-            "total_completion_tokens": 20,
-            "total_cached_tokens": 50,
-            "total_cost_usd": 0.5,
-            "total_steps": 2,
-            "extra": {"aggregate": "yes"},
-        },
-        "notes": "a note",
-        "extra": {
-            "sregym": {
-                "problem_id": problem_id,
-                "run": 1,
-                "results_path": f"0629_1125/{agent}/{problem_id}/run_1",
-                "application": "Hotel Reservation",
-                "submitted": submitted,
-                "diagnosis_submitted_step": 2,
-            }
-        },
-    }
+FIXTURES = Path(__file__).parent / "fixtures"
+PROBLEM = "service_port_conflict_hotel_reservation"
+# Run-directory name (the agent the suite launched) -> fixture folder.
+RUN_FIXTURES = {
+    "claudecode": "claudecode_run",
+    "codex": "codex_run",
+    "copilot": "copilot_run_real",
+    "gemini": "gemini_run",
+    "opencode": "opencode_run",
+    "stratus": "stratus_run",
+    "cloudthinker_rca": "cloudthinker_run",
+    "mini-sre": "mini_sre_run",
+}
 
 
-def _sample_with_subagent(trajectory_id: str) -> dict:
-    doc = _sample_atif(trajectory_id)
-    doc["subagent_trajectories"] = [
-        {
-            "schema_version": "ATIF-v1.7",
-            "trajectory_id": f"{trajectory_id}/sub-1",
-            "agent": {"name": "sub", "version": "1.0"},
-            "steps": [{"step_id": 1, "source": "agent", "message": "sub work"}],
-        }
+def _json(doc):
+    return doc.model_dump(mode="json", exclude_none=True)
+
+
+def _sample(trajectory_id="t1", *, problem_id=PROBLEM, agent="codex", submitted=True):
+    """A small v2 document with text, reasoning, an action with output, metrics and SREGym metadata."""
+    steps = [
+        Step(step_id=1, source="user", content=[ContentPart(type="text", text="diagnose the issue")]),
+        Step(
+            step_id=2,
+            source="agent",
+            content=[
+                ContentPart(type="reasoning", reasoning=ReasoningContent(text="let me look at the pods")),
+                ContentPart(type="text", text="checking"),
+                ContentPart(type="action", action_id="c1"),
+            ],
+            actions=[
+                Action(
+                    action_id="c1",
+                    name="run_shell",
+                    arguments={"cmd": "kubectl get pods"},
+                    output=[ContentPart(type="text", text="pod/foo Running")],
+                    extensions={"org.sregym.codex": {"exit_code": 0}},
+                )
+            ],
+            metrics=StepMetrics(
+                input_tokens=100, output_tokens=20, cache_read_tokens=50, reasoning_tokens=5, cost_usd=0.5
+            ),
+            extensions={"org.sregym.codex": {"note": "step-extra"}},
+        ),
     ]
+    meta = {
+        "problem_id": problem_id,
+        "run": 1,
+        "results_path": f"0629_1125/{agent}/{problem_id}/run_1",
+        "application": "Hotel Reservation",
+        "submitted": submitted,
+        "diagnosis_submitted_step": 2,
+    }
+    doc = build_document(
+        steps,
+        agent=AgentMetadata(name=agent, version="1.0"),
+        trajectory_id=trajectory_id,
+        extensions={atif_v2.SREGYM_EXTENSION: meta},
+    )
+    atif_v2.set_outcome(doc, "completed")
     return doc
 
 
-def test_upsert_and_get_roundtrip_fidelity(tmp_path):
+def _with_subagent(trajectory_id="root"):
+    doc = _sample(trajectory_id)
+    root = atif_v2.root_entry(doc)
+    child = TrajectoryWithSteps(
+        session_id=root.session_id,
+        trajectory_id=f"{trajectory_id}/sub-1",
+        trajectory=Trajectory(parent_trajectory_id=trajectory_id, agent=AgentMetadata(name="sub")),
+        steps=[Step(step_id=1, source="agent", content=[ContentPart(type="text", text="sub work")])],
+    )
+    doc.trajectories.append(child)
+    return doc
+
+
+@pytest.mark.parametrize("agent", sorted(RUN_FIXTURES))
+def test_every_agent_round_trips(tmp_path, agent):
+    """The rebuilt document equals the file, so the tables and rest columns drop nothing."""
+    run_dir = tmp_path / "results" / "0629_1125" / agent / PROBLEM / "run_1"
+    run_dir.parent.mkdir(parents=True)
+    shutil.copytree(FIXTURES / RUN_FIXTURES[agent], run_dir)
+    path = postprocess.write_trajectory(run_dir)
     db = tmp_path / "traces.db"
-    doc = _sample_atif("t1")
-    orig = Trajectory.model_validate(doc)
 
-    store.upsert(orig, db)
-    got = store.get("t1", db)
+    stored = store.ingest_trajectory_file(path, db)
 
-    assert got is not None
-    # Reconstructed model must equal the original, byte-for-byte at the model
-    # level -- proves the normalized shape drops nothing.
-    assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
+    assert stored == f"0629_1125/{agent}/{PROBLEM}/run_1"
+    assert _json(store.get(stored, db)) == _json(atif_v2.load_v2(path))
 
 
-def test_upsert_does_not_serialize_the_validated_trajectory(tmp_path, monkeypatch):
+def test_sample_round_trips(tmp_path):
     db = tmp_path / "traces.db"
-    trajectory = Trajectory.model_validate(_sample_atif("t1"))
-
-    def reject_serialization(self):
-        pytest.fail("upsert must not serialize the entire trajectory before inserting it")
-
-    monkeypatch.setattr(Trajectory, "to_json_dict", reject_serialization)
-
-    assert store.upsert(trajectory, db) == "t1"
-    assert store.get("t1", db) == trajectory
+    doc = _sample()
+    assert store.upsert(doc, db) == "t1"
+    assert _json(store.get("t1", db)) == _json(doc)
 
 
-def test_upsert_normalizes_python_values_in_json_fields(tmp_path):
-    class Attachment(BaseModel):
-        path: Path = Field(serialization_alias="file")
-        note: str | None = None
-
+def test_columns_hold_v2_values(tmp_path):
     db = tmp_path / "traces.db"
-    doc = _sample_atif("t1")
-    doc["extra"]["attachment"] = Path("log.txt")
-    doc["extra"]["structured_attachment"] = Attachment(path=Path("details.txt"))
-    results_path = Path(doc["extra"]["sregym"]["results_path"])
-    doc["extra"]["sregym"]["results_path"] = results_path
-    doc["steps"][1]["tool_calls"][0]["arguments"]["cwd"] = Path("/tmp/logs")
-    doc["steps"][1]["extra"]["recorded_at"] = datetime(2026, 1, 1, tzinfo=UTC)
-    trajectory = Trajectory.model_validate(doc)
-    expected = trajectory.to_json_dict()
-
-    assert store.upsert(trajectory, db) == "t1"
-
-    assert store.get("t1", db).to_json_dict() == expected
+    store.upsert(_sample(), db)
     with store.connect(db) as conn:
-        index = conn.execute("SELECT results_path, batch FROM trajectories WHERE trajectory_id = ?", ("t1",)).fetchone()
-    assert tuple(index) == (str(results_path), results_path.parts[0])
-    assert trajectory.extra["attachment"] == Path("log.txt")
-
-
-def test_get_exposes_granular_fields(tmp_path):
-    db = tmp_path / "traces.db"
-    store.upsert(Trajectory.model_validate(_sample_atif("t1")), db)
-    got = store.get("t1", db)
-
-    step = got.steps[1]
-    assert step.reasoning_content == "let me look at the pods"
-    assert step.tool_calls[0].function_name == "run_shell"
-    assert step.tool_calls[0].arguments == {"cmd": "kubectl get pods"}
-    assert step.observation.results[0].content == "pod/foo Running"
-    assert step.metrics.prompt_tokens == 100
-    assert (got.extra or {})["sregym"]["problem_id"] == "service_port_conflict_hotel_reservation"
+        run = conn.execute(
+            "SELECT status, agent_name, problem_id, application, batch, run, submitted, diagnosis_submitted_step, "
+            "num_steps, total_input_tokens, total_cache_read_tokens, total_reasoning_tokens FROM trajectories"
+        ).fetchone()
+        step = conn.execute(
+            "SELECT text, reasoning, input_tokens, cache_read_tokens, reasoning_tokens FROM steps WHERE step_id = 2"
+        ).fetchone()
+        action = conn.execute("SELECT action_id, name, output_text FROM actions").fetchone()
+    assert tuple(run) == ("completed", "codex", PROBLEM, "Hotel Reservation", "0629_1125", 1, 1, 2, 2, 100, 50, 5)
+    assert tuple(step) == ("checking", "let me look at the pods", 100, 50, 5)
+    assert tuple(action) == ("c1", "run_shell", "pod/foo Running")
 
 
 def test_sql_without_parsing(tmp_path):
     db = tmp_path / "traces.db"
-    store.upsert(Trajectory.model_validate(_sample_atif("t1")), db)
+    store.upsert(_sample(), db)
     with store.connect(db) as conn:
-        # tool-call distribution straight from a table
-        n = conn.execute("SELECT COUNT(*) AS n FROM tool_calls WHERE function_name = 'run_shell'").fetchone()["n"]
-        assert n == 1
-        # reasoning steps via SQL
-        r = conn.execute("SELECT COUNT(*) AS n FROM steps WHERE reasoning_content IS NOT NULL").fetchone()["n"]
-        assert r == 1
-        # drill into a JSONB argument column
-        cmd = conn.execute("SELECT arguments ->> '$.cmd' AS cmd FROM tool_calls").fetchone()["cmd"]
-        assert cmd == "kubectl get pods"
+        assert conn.execute("SELECT COUNT(*) AS n FROM actions WHERE name = 'run_shell'").fetchone()["n"] == 1
+        assert conn.execute("SELECT COUNT(*) AS n FROM steps WHERE reasoning IS NOT NULL").fetchone()["n"] == 1
+        assert conn.execute("SELECT arguments ->> '$.cmd' AS cmd FROM actions").fetchone()["cmd"] == "kubectl get pods"
+        note = conn.execute("SELECT extensions ->> '$.\"org.sregym.codex\".note' AS note FROM steps WHERE step_id = 2")
+        assert note.fetchone()["note"] == "step-extra"
 
 
 def test_upsert_is_idempotent(tmp_path):
     db = tmp_path / "traces.db"
-    traj = Trajectory.model_validate(_sample_atif("t1"))
-    store.upsert(traj, db)
-    store.upsert(traj, db)  # clean replace, not duplicate
-    assert store.stats(db)["total"] == 1
+    store.upsert(_with_subagent(), db)
+    store.upsert(_with_subagent(), db)  # clean replace, not duplicate
     with store.connect(db) as conn:
-        assert conn.execute("SELECT COUNT(*) AS n FROM steps").fetchone()["n"] == 2
-        assert conn.execute("SELECT COUNT(*) AS n FROM tool_calls").fetchone()["n"] == 1
+        assert conn.execute("SELECT COUNT(*) AS n FROM trajectories").fetchone()["n"] == 2
+        assert conn.execute("SELECT COUNT(*) AS n FROM steps").fetchone()["n"] == 3
+        assert conn.execute("SELECT COUNT(*) AS n FROM actions").fetchone()["n"] == 1
 
 
-def test_subagent_nesting_roundtrip(tmp_path):
+def test_subagent_rows_round_trip(tmp_path):
     db = tmp_path / "traces.db"
-    orig = Trajectory.model_validate(_sample_with_subagent("root"))
-    store.upsert(orig, db)
+    doc = _with_subagent()
+    store.upsert(doc, db)
 
-    got = store.get("root", db)
-    assert got.subagent_trajectories is not None
-    assert len(got.subagent_trajectories) == 1
-    assert got.subagent_trajectories[0].trajectory_id == "root/sub-1"
-    assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
-    # Subagent is not listed as a root trajectory by default.
+    assert _json(store.get("root", db)) == _json(doc)
+    # A subagent id returns the whole file it came from.
+    assert _json(store.get("root/sub-1", db)) == _json(doc)
     assert {s.trajectory_id for s in store.query(db_path=db)} == {"root"}
+    assert {s.trajectory_id for s in store.query(include_subagents=True, db_path=db)} == {"root", "root/sub-1"}
+    assert store.stats(db)["total"] == 1
+
+
+def test_root_with_a_parent_in_another_file_is_still_a_root(tmp_path):
+    db = tmp_path / "traces.db"
+    doc = _sample("child-run")
+    atif_v2.root_entry(doc).trajectory.parent_trajectory_id = "some/other/file"
+    store.upsert(doc, db)
+    assert [s.trajectory_id for s in store.query(db_path=db)] == ["child-run"]
+    assert _json(store.get("child-run", db)) == _json(doc)
+
+
+def test_steps_without_actions_keep_their_shape(tmp_path):
+    db = tmp_path / "traces.db"
+    doc = _sample()
+    root = atif_v2.root_entry(doc)
+    root.steps[0].actions = None
+    root.steps.append(Step(step_id=3, source="agent", content=[ContentPart(type="text", text="done")], actions=[]))
+    store.upsert(doc, db)
+    assert _json(store.get("t1", db)) == _json(doc)
 
 
 def test_query_filters(tmp_path):
     db = tmp_path / "traces.db"
-    store.upsert(Trajectory.model_validate(_sample_atif("a", problem_id="p1", agent="codex", submitted=True)), db)
-    store.upsert(Trajectory.model_validate(_sample_atif("b", problem_id="p1", agent="gemini", submitted=False)), db)
-    store.upsert(Trajectory.model_validate(_sample_atif("c", problem_id="p2", agent="codex", submitted=True)), db)
-
+    store.upsert(_sample("a", problem_id="p1", agent="codex", submitted=True), db)
+    store.upsert(_sample("b", problem_id="p1", agent="stratus", submitted=False), db)
+    store.upsert(_sample("c", problem_id="p2", agent="codex", submitted=True), db)
     assert {s.trajectory_id for s in store.query(problem_id="p1", db_path=db)} == {"a", "b"}
     assert {s.trajectory_id for s in store.query(agent="codex", db_path=db)} == {"a", "c"}
-    assert {s.trajectory_id for s in store.query(problem_id="p1", agent="codex", db_path=db)} == {"a"}
     assert {s.trajectory_id for s in store.query(submitted=False, db_path=db)} == {"b"}
 
 
 def test_stats_groups(tmp_path):
     db = tmp_path / "traces.db"
-    store.upsert(Trajectory.model_validate(_sample_atif("a", problem_id="p1", agent="codex")), db)
-    store.upsert(Trajectory.model_validate(_sample_atif("b", problem_id="p1", agent="gemini")), db)
-    s = store.stats(db)
-    assert s["total"] == 2
-    assert s["by_problem"]["p1"] == 2
-    assert s["by_agent"]["codex"] == 1
+    store.upsert(_sample("a", problem_id="p1", agent="codex"), db)
+    store.upsert(_sample("b", problem_id="p1", agent="stratus"), db)
+    store.upsert(_sample("c", problem_id="p2", agent="codex"), db)
+    assert store.stats(db) == {"total": 3, "by_problem": {"p1": 2, "p2": 1}, "by_agent": {"codex": 2, "stratus": 1}}
+
+
+def test_stats_empty_db(tmp_path):
+    db = tmp_path / "traces.db"
+    store.init_db(db)
+    assert store.stats(db) == {"total": 0, "by_problem": {}, "by_agent": {}}
 
 
 def test_get_missing_returns_none(tmp_path):
@@ -234,195 +223,33 @@ def test_ingest_tree_walks_and_skips_bad(tmp_path):
     results = tmp_path / "results"
     good = results / "0629_1125" / "codex" / "p1" / "run_1"
     good.mkdir(parents=True)
-    atif.dump(to_v2(_sample_atif("g1", problem_id="p1")), good / "trajectory.atif.jsonl")
+    atif_v2.write_v2(_sample("g1", problem_id="p1"), good / atif_v2.V2_FILENAME)
     bad = results / "0629_1125" / "codex" / "p2" / "run_1"
     bad.mkdir(parents=True)
-    (bad / "trajectory.atif.jsonl").write_text("{not valid json", encoding="utf-8")
+    (bad / atif_v2.V2_FILENAME).write_text("{not valid json", encoding="utf-8")
 
-    stored = store.ingest_tree(results, db)
-    assert stored == ["g1"]
+    assert store.ingest_tree(results, db) == ["g1"]
     assert store.stats(db)["total"] == 1
 
 
-@pytest.mark.skipif(not _REAL_FIXTURES, reason="no results/**/trajectory.atif.jsonl on disk (gitignored)")
-@pytest.mark.parametrize("fixture", _REAL_FIXTURES, ids=lambda p: p.parent.relative_to(p.parents[4]).as_posix())
-def test_roundtrip_real_fixtures(tmp_path, fixture):
-    """Every real normalized trajectory must round-trip byte-identically.
-
-    Encodes the plan's headline guarantee ("reconstructs exactly over all real
-    trajectories") as a repeatable test, so a store.py regression against real
-    agent shapes is caught, not just synthetic ones.
-    """
+def test_old_v1_database_is_refused_not_wiped(tmp_path):
     db = tmp_path / "traces.db"
-    orig = load_v1(fixture)
-    store.upsert(orig, db)
-    got = store.get(orig.trajectory_id, db)
-    assert got is not None
-    assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE tool_calls (id INTEGER PRIMARY KEY)")
+        conn.execute("INSERT INTO tool_calls DEFAULT VALUES")
+
+    with pytest.raises(store.OldLayoutError, match="Delete it"):
+        store.init_db(db)
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0] == 1
 
 
-def _sample_atif_all_leaves(trajectory_id: str = "full") -> dict:
-    """One doc touching every JSONB column + coercion path, so CI (not just the
-    gitignored real fixtures) exercises multimodal parts, per-token arrays,
-    subagent refs, is_copied_context, llm_call_count=0 dispatch, and
-    continued_trajectory_ref."""
-    return {
-        "schema_version": "ATIF-v1.7",
-        "trajectory_id": trajectory_id,
-        "agent": {
-            "name": "codex",
-            "version": "1.0",
-            "tool_definitions": [{"type": "function", "function": {"name": "f"}}],
-            "extra": {"v": 1},
-        },
-        "steps": [
-            {
-                "step_id": 1,
-                "source": "user",
-                "message": [
-                    {"type": "text", "text": "look"},
-                    {"type": "image", "source": {"media_type": "image/png", "path": "a.png"}},
-                ],
-            },
-            {
-                "step_id": 2,
-                "source": "agent",
-                "message": "ok",
-                "is_copied_context": True,
-                "llm_call_count": 2,
-                "reasoning_content": "think",
-                "tool_calls": [
-                    {"tool_call_id": "c1", "function_name": "f", "arguments": {"a": 1}, "extra": {"timeout": 30}}
-                ],
-                "observation": {
-                    "results": [
-                        {
-                            "source_call_id": "c1",
-                            "content": [
-                                {"type": "text", "text": "out"},
-                                {"type": "image", "source": {"media_type": "image/jpeg", "path": "b.jpg"}},
-                            ],
-                            "extra": {"score": 0.9},
-                        },
-                        {
-                            "source_call_id": None,
-                            "subagent_trajectory_ref": [
-                                {"trajectory_id": "sub-x", "session_id": "s", "extra": {"k": "v"}}
-                            ],
-                        },
-                    ]
-                },
-                "metrics": {
-                    "prompt_tokens": 10,
-                    "prompt_token_ids": [1, 2, 3],
-                    "completion_token_ids": [4, 5],
-                    "logprobs": [-0.1, -0.2],
-                    "extra": {"m": 1},
-                },
-                "extra": {"s": 1},
-            },
-            {"step_id": 3, "source": "agent", "message": "dispatch", "llm_call_count": 0, "is_copied_context": False},
-        ],
-        "continued_trajectory_ref": "next.json",
-        "final_metrics": {"total_steps": 3, "extra": {"agg": 1}},
-        "extra": {"sregym": {"problem_id": "p1", "run": 1}},
-    }
-
-
-def test_all_variable_leaves_roundtrip(tmp_path):
-    """CI guard: every JSONB column + coercion path round-trips byte-identically.
-
-    Runs unconditionally (unlike the gitignored real-fixture test), so a
-    regression in any variable-leaf column is caught on a clean checkout.
-    """
+def test_cli_ingest_list_stats(tmp_path, capsys):
     db = tmp_path / "traces.db"
-    orig = Trajectory.model_validate(_sample_atif_all_leaves())
-    store.upsert(orig, db)
-    got = store.get("full", db)
-    assert got is not None
-    assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
-
-
-def test_subagent_array_order_preserved(tmp_path):
-    """Subagents must reconstruct in their original array order, not id-sorted."""
-    db = tmp_path / "traces.db"
-    doc = {
-        "schema_version": "ATIF-v1.7",
-        "trajectory_id": "root",
-        "agent": {"name": "a", "version": "1"},
-        "steps": [{"step_id": 1, "source": "agent", "message": "x"}],
-        "subagent_trajectories": [
-            {
-                "schema_version": "ATIF-v1.7",
-                "trajectory_id": "zzz",
-                "agent": {"name": "s", "version": "1"},
-                "steps": [{"step_id": 1, "source": "agent", "message": "z"}],
-            },
-            {
-                "schema_version": "ATIF-v1.7",
-                "trajectory_id": "aaa",
-                "agent": {"name": "s", "version": "1"},
-                "steps": [{"step_id": 1, "source": "agent", "message": "a"}],
-            },
-        ],
-    }
-    orig = Trajectory.model_validate(doc)
-    store.upsert(orig, db)
-    got = store.get("root", db)
-    assert [s.trajectory_id for s in got.subagent_trajectories] == ["zzz", "aaa"]
-    assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
-
-
-def test_nested_subagent_roundtrip(tmp_path):
-    """Depth-2 nesting (root -> sub -> inner) round-trips with correct linkage."""
-    db = tmp_path / "traces.db"
-    doc = {
-        "schema_version": "ATIF-v1.7",
-        "trajectory_id": "root",
-        "agent": {"name": "a", "version": "1"},
-        "steps": [{"step_id": 1, "source": "agent", "message": "x"}],
-        "subagent_trajectories": [
-            {
-                "schema_version": "ATIF-v1.7",
-                "trajectory_id": "root/a",
-                "agent": {"name": "s", "version": "1"},
-                "steps": [{"step_id": 1, "source": "agent", "message": "mid"}],
-                "subagent_trajectories": [
-                    {
-                        "schema_version": "ATIF-v1.7",
-                        "trajectory_id": "root/a/inner",
-                        "agent": {"name": "s2", "version": "1"},
-                        "steps": [{"step_id": 1, "source": "agent", "message": "deep"}],
-                    }
-                ],
-            }
-        ],
-    }
-    orig = Trajectory.model_validate(doc)
-    store.upsert(orig, db)
-    got = store.get("root", db)
-    assert got.subagent_trajectories[0].subagent_trajectories[0].trajectory_id == "root/a/inner"
-    assert got.model_dump(exclude_none=True, mode="json") == orig.model_dump(exclude_none=True, mode="json")
-
-
-def test_query_include_subagents(tmp_path):
-    db = tmp_path / "traces.db"
-    store.upsert(Trajectory.model_validate(_sample_with_subagent("root")), db)
-    # Default: only root trajectories.
-    assert {s.trajectory_id for s in store.query(db_path=db)} == {"root"}
-    # include_subagents surfaces the embedded subagent row too.
-    assert {s.trajectory_id for s in store.query(include_subagents=True, db_path=db)} == {"root", "root/sub-1"}
-
-
-def test_get_subagent_directly(tmp_path):
-    db = tmp_path / "traces.db"
-    store.upsert(Trajectory.model_validate(_sample_with_subagent("root")), db)
-    sub = store.get("root/sub-1", db)
-    assert sub is not None
-    assert sub.trajectory_id == "root/sub-1"
-
-
-def test_stats_empty_db(tmp_path):
-    db = tmp_path / "traces.db"
-    store.init_db(db)
-    assert store.stats(db) == {"total": 0, "by_problem": {}, "by_agent": {}}
+    path = tmp_path / atif_v2.V2_FILENAME
+    atif_v2.write_v2(_sample("cli"), path)
+    assert store.main(["--db", str(db), "ingest", str(path)]) == 0
+    assert store.main(["--db", str(db), "list"]) == 0
+    assert store.main(["--db", str(db), "stats"]) == 0
+    out = capsys.readouterr().out
+    assert "cli" in out and "total: 1" in out
