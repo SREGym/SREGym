@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 from atif.v2 import Action, AtifTrajectoriesDocument, ContentPart, Step, TrajectoryWithSteps
 
-from sregym.traces.atif_v2 import SREGYM_EXTENSION, root_entry
+from sregym.traces.atif_v2 import root_entry, trajectory_metadata
 
 from .catalog import Catalog
 
@@ -99,6 +99,17 @@ def select_document(document: AtifTrajectoriesDocument, key: str) -> TrajectoryW
     raise ValueError("The subagent trajectory does not exist.")
 
 
+def display_steps(root: AtifTrajectoriesDocument, entry: TrajectoryWithSteps) -> tuple[list[Step], bool]:
+    """Return the steps to display and whether inherited context is missing."""
+    if entry.trajectory.parent_steps_excluded:
+        try:
+            return root.resolve_delta_steps(entry.trajectory_id), False
+        except (KeyError, ValueError):
+            # A trace may refer to a parent stored in a different document.
+            return entry.steps, True
+    return entry.steps, False
+
+
 def _actions(step: Step) -> list[Action]:
     return list(step.actions or [])
 
@@ -162,8 +173,8 @@ class TraceReader:
         self.doc_key = query.get("doc", "")
         self.document = select_document(root, self.doc_key)
         # Stage boundaries refer to step IDs in the selected trajectory only.
-        metadata = (self.document.trajectory.extensions or {}).get(SREGYM_EXTENSION)
-        self.metadata = metadata if isinstance(metadata, dict) else {}
+        self.metadata = trajectory_metadata(self.document.trajectory)
+        self.steps, self.missing_parent_context = display_steps(root, self.document)
         agent = self.document.trajectory.agent
         self.default_model = agent.model.name if agent and agent.model else None
 
@@ -262,7 +273,7 @@ class TraceReader:
 
     def context(self) -> dict:
         document = self.document
-        steps = [step for step in document.steps if self._matches(step)]
+        steps = [step for step in self.steps if self._matches(step)]
         pages = max(1, (len(steps) + PAGE_SIZE - 1) // PAGE_SIZE)
         page = min(positive_integer(self.query.get("step_page")), pages)
         if self.query.get("focus"):
@@ -275,6 +286,8 @@ class TraceReader:
         root_id = root_entry(self.root).trajectory_id
         return {
             "document": document,
+            "trace_steps": self.steps,
+            "missing_parent_context": self.missing_parent_context,
             "children": [
                 {
                     "name": child.trajectory.agent.name if child.trajectory.agent else "Unknown",
@@ -287,10 +300,8 @@ class TraceReader:
             "step_page": page,
             "step_pages": pages,
             "step_count": len(steps),
-            "stage_options": sorted({stage_name(self.metadata, step.step_id) for step in document.steps}),
-            "tool_options": sorted(
-                {action.name for step in document.steps for action in _actions(step) if action.name}
-            ),
+            "stage_options": sorted({stage_name(self.metadata, step.step_id) for step in self.steps}),
+            "tool_options": sorted({action.name for step in self.steps for action in _actions(step) if action.name}),
             "parent_url": self._link(doc=parent_id if has_parent and parent_id != root_id else None),
             "metadata": pretty(document.trajectory.model_dump(mode="json", exclude_none=True))[:PREVIEW_SIZE],
         }

@@ -17,6 +17,7 @@ from atif.v2 import Trajectory as NativeTrajectory
 from atif.v2.documents import DocumentMeta
 from fastapi.testclient import TestClient
 
+from sregym.traces import export, store
 from sregym.traces.atif_v2 import SREGYM_EXTENSION, root_entry
 from sregym.viewer.app import PAGE_SIZE, create_app
 from sregym.viewer.browse import campaign_groups, fault_groups
@@ -74,6 +75,45 @@ def write_results(path, attempt="1", diagnosis="True", mitigation="False", statu
         writer = csv.DictWriter(stream, fieldnames=list(row))
         writer.writeheader()
         writer.writerow(row)
+
+
+def test_sdk_migrated_trace_keeps_attempt_grades_and_stage(tmp_path):
+    from atif.cli import main
+
+    path = tmp_path / TRACE["run"]
+    path.parent.mkdir(parents=True)
+    old = path.with_name("trajectory.json")
+    old.write_text(
+        json.dumps(
+            trajectory(
+                steps=2,
+                extra={
+                    "sregym": {
+                        "problem_id": "old_fault",
+                        "run": 1,
+                        "diagnosis_submitted_step": 1,
+                        "application": "Old App",
+                    }
+                },
+            )
+        )
+    )
+    assert main(["migrate", str(old), "--to", "v2", "-o", str(path)]) == 0
+    write_results(path, problem="old_fault", mitigation="True")
+    original = path.read_bytes()
+
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        (run,) = app.state.catalog.runs()
+        assert (run.name, run.attempt, run.diagnosis, run.mitigation) == ("old_fault", "1", "Pass", "Pass")
+        page = client.get("/", params={**TRACE, "stage": "After diagnosis submission"})
+        assert 'id="step-2"' in page.text and 'id="step-1"' not in page.text
+        assert client.get("/download", params=TRACE).content == original
+
+    db = tmp_path / "traces.db"
+    assert store.ingest_trajectory_file(path, db)
+    (row,) = export.iter_rows(db, "runs")
+    assert (row["problem_id"], row["application"], row["diagnosis_submitted_step"]) == ("old_fault", "Old App", 1)
 
 
 @pytest.fixture
@@ -232,7 +272,7 @@ def test_delta_child_links_and_jump_use_step_ids_not_positions(tmp_path):
             TrajectoryWithSteps(
                 trajectory_id="root",
                 trajectory=NativeTrajectory(agent=AgentMetadata(name="main")),
-                steps=[Step(step_id=1, source="agent")],
+                steps=[Step(step_id=1, source="agent", content=[ContentPart(type="text", text="Inherited context")])],
             ),
             TrajectoryWithSteps(
                 trajectory_id="delta",
@@ -268,15 +308,24 @@ def test_delta_child_links_and_jump_use_step_ids_not_positions(tmp_path):
     with TestClient(create_app(path)) as client:
         query = {"run": path.name, "doc": "delta"}
         page = client.get("/", params=query)
-        assert page.status_code == 200 and 'min="2" max="3"' in page.text
+        assert page.status_code == 200 and 'min="1" max="3"' in page.text
         assert "step=2" in page.text and "Read the full text" in page.text
         first = client.get("/text", params={**query, "step": 2})
         last = client.get("/text", params={**query, "step": 3})
         assert first.status_code == 200 and "CHILD_TWO" in first.text and "CHILD_THREE" not in first.text
         assert last.status_code == 200 and "CHILD_THREE" in last.text
-        assert client.get("/text", params={**query, "step": 1}).status_code == 404
+        inherited = client.get("/text", params={**query, "step": 1})
+        assert inherited.status_code == 200 and "Inherited context" in inherited.text
+        assert client.get("/text", params={**query, "step": 4}).status_code == 404
+        search = client.get("/", params={**query, "search": "Inherited context"})
+        assert 'id="step-1"' in search.text and 'id="step-2"' not in search.text
         attachment = client.get("/image", params={**query, "step": 2, "field": "message", "part": 1})
         assert attachment.status_code == 200 and attachment.content == image
+
+    db = tmp_path / "traces.db"
+    assert store.ingest_trajectory_file(path, db) == "root"
+    rows = [row for row in export.iter_rows(db, "steps") if row["trajectory_id"] == "delta"]
+    assert [row["step_id"] for row in rows] == [2, 3]  # Do not count inherited work again.
 
 
 @pytest.mark.parametrize("recorded", [True, False])

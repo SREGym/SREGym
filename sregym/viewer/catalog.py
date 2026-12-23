@@ -62,7 +62,7 @@ def grade(value: str | None) -> str:
 
 
 def sregym_metadata(document: AtifTrajectoriesDocument) -> dict[str, Any]:
-    """SREGym's run metadata (``org.sregym`` on the root trajectory), or an empty dict."""
+    """Read the root trajectory's native or SDK-migrated SREGym metadata."""
     try:
         return sregym_meta(document)
     except ValueError:

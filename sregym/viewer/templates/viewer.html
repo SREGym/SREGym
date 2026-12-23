@@ -189,14 +189,15 @@
     </details>
   </form>
   <div class="trace-toolbar">
-    {% if document.steps %}
+    {% if trace_steps %}
     <form class="jump" action="/jump" method="get">
       {{ hidden(['focus', 'step_page']) }}
-      <label>Go to step <input type="number" name="focus" min="{{ document.steps[0].step_id }}" max="{{ document.steps[-1].step_id }}" value="{{ query.get('focus', '') }}" required></label>
+      <label>Go to step <input type="number" name="focus" min="{{ trace_steps[0].step_id }}" max="{{ trace_steps[-1].step_id }}" value="{{ query.get('focus', '') }}" required></label>
       <button class="secondary">Go</button>
     </form>
     {% endif %}
-    <p class="trace-count">{{ step_count }} of {{ document.steps|length }} steps{% if 'Unknown' in stage_options %} · Some stages were not recorded.{% endif %}</p>
+    <p class="trace-count">{{ step_count }} of {{ trace_steps|length }} steps{% if 'Unknown' in stage_options %} · Some stages were not recorded.{% endif %}</p>
+    {% if missing_parent_context %}<p>Parent context is unavailable. Only recorded steps are shown.</p>{% endif %}
     <nav aria-label="Step view">
       <a href="{{ url(mode=none, step_page=none, focus=none) }}" {% if query.get('mode') != 'tools' %}aria-current="true"{% endif %}>All steps</a>
       <a href="{{ url(mode='tools', step_page=none, focus=none) }}" {% if query.get('mode') == 'tools' %}aria-current="true"{% endif %}>Tool calls only</a>

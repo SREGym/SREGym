@@ -3,7 +3,7 @@
 from functools import partial
 from pathlib import Path
 
-from atif.v2 import ContentPart, TrajectoryWithSteps
+from atif.v2 import ContentPart, Step
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -20,6 +20,7 @@ from .reader import (
     TRACE_FILTERS,
     TraceReader,
     content_text,
+    display_steps,
     field_value,
     positive_integer,
     pretty,
@@ -56,17 +57,19 @@ def create_app(source: Path) -> FastAPI:
         except (OSError, ValueError) as exc:
             raise HTTPException(404, str(exc)) from exc
 
-    def load_document(key: str, doc: str = "") -> tuple[Record, TrajectoryWithSteps]:
+    def load_steps(key: str, doc: str = "") -> tuple[Record, list[Step]]:
         record = load_record(key)
         if not record.document:
             raise HTTPException(422, record.error or "The file is not a supported ATIF trajectory.")
         try:
-            return record, select_document(record.document, doc)
+            entry = select_document(record.document, doc)
+            steps, _ = display_steps(record.document, entry)
+            return record, steps
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
 
-    def selected_field(document: TrajectoryWithSteps, step: int, field: str) -> str | list[ContentPart] | None:
-        selected_step = next((entry for entry in document.steps if entry.step_id == step), None)
+    def selected_field(steps: list[Step], step: int, field: str) -> str | list[ContentPart] | None:
+        selected_step = next((entry for entry in steps if entry.step_id == step), None)
         if selected_step is None:
             raise HTTPException(404, "The step does not exist.")
         try:
@@ -87,8 +90,8 @@ def create_app(source: Path) -> FastAPI:
 
     @app.get("/text")
     def full_text(request: Request, run: str, doc: str = "", step: int = 1, field: str = "message"):
-        _, document = load_document(run, doc)
-        value = selected_field(document, step, field)
+        _, steps = load_steps(run, doc)
+        value = selected_field(steps, step, field)
         back_query = {key: value for key, value in request.query_params.items() if key not in ("step", "field")}
         return templates.TemplateResponse(
             request=request,
@@ -103,8 +106,8 @@ def create_app(source: Path) -> FastAPI:
 
     @app.get("/image")
     def image_file(run: str, doc: str, step: int, field: str, part: int):
-        record, document = load_document(run, doc)
-        value = selected_field(document, step, field)
+        record, steps = load_steps(run, doc)
+        value = selected_field(steps, step, field)
         if not isinstance(value, list) or part < 0 or part >= len(value) or value[part].type != "image":
             raise HTTPException(404, "The image reference does not exist.")
         image = value[part].source
