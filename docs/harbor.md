@@ -199,8 +199,19 @@ the cluster uses it directly.
 
 ## Generate tasks
 
-SREGym 2.0 has 18 problems. `--suite 2.0-harbor` generates the 14 Harbor
-tasks. The full suite (`main.py --suite 2.0`) adds four native problems.
+SREGym 2.0 has 20 problems. `--suite 2.0-harbor` generates the 16 tasks in
+[Harbor revision 6](https://hub.harborframework.com/orgs/sregym/datasets/sregym-2.0/6/tasks)
+(`sregym/sregym-2.0@v2.0.5`). The official evaluation runs three attempts per
+task, with 30 minutes of agent time per attempt. Setup and grading run separately.
+
+Airport Meal Clearing, Metering Corrections Handoff and Shuffle Scale-Out
+each request at least 12 CPUs. Airport needs 28 GiB of memory and 50 GiB
+of disk. Metering and Shuffle each need 24 GiB of memory and 40 GiB of disk.
+Use Linux AMD64 for the complete suite. The Airport image builds the JARs
+using the bundled build scripts. The Shuffle image builds and preloads the
+order services and the helper image on the k3s workers.
+
+The full suite (`main.py --suite 2.0`) adds four native problems.
 Two use Chaos Mesh to delay network responses and two replace kube-proxy.
 The six postmortem recreations now use `--suite 3.0`.
 
@@ -212,7 +223,7 @@ The full suite counts the Astronomy Shop cache fallback once, using the
 # Every eligible problem
 uv run python -m sregym.harbor.adapter --output-dir datasets/sregym
 
-# SREGym 2.0 candidate. Build sregym-harbor:local from this checkout first (see below).
+# SREGym 2.0. Build sregym-harbor:local from this checkout first (see below).
 uv run python -m sregym.harbor.adapter --suite 2.0-harbor --backend-image sregym-harbor:local --output-dir datasets/sregym-2.0
 
 # SREGym-Lite, or selected problems
@@ -267,7 +278,7 @@ runs used 8 CPUs / 16 GiB.
 |---|---|---|
 | `--backend-image` | `ghcr.io/sregym/sregym-harbor:latest` | Image each task builds on (`docker/harbor`). |
 | `--agent-timeout` | `1800` | Agent time limit in seconds. |
-| `--cpus` / `--memory-mb` / `--storage-mb` | `8` / `16384` / `30720` | Resources requested for the task container. Cloud providers size the sandbox from these. Every generated task was validated at this size on plain Docker; with no limits, the largest working set was about 9 GB (Astronomy Shop) and the k3s volume reached 17 GB. Daytona refuses more than 4 / 8192 / 10240 unless the organization's limits are raised, so pass those values there. |
+| `--cpus` / `--memory-mb` / `--storage-mb` | `8` / `16384` / `30720` | Resource requests per task. Airport, Metering and Shuffle enforce the [higher minimums](#generate-tasks) above. Check provider limits before scheduling these workloads. |
 | `--dataset-name` | `sregym/<suite>` | Harbor Hub dataset name used in the README. |
 | `--limit`, `--overwrite` | | Standard Harbor adapter flags. |
 
@@ -541,7 +552,7 @@ with the local Docker environment.
 - **k3s-compatible problems only.** Problems that need real nodes, KIND node
   containers or Calico are skipped. Validate individual tasks with the oracle
   agent before relying on them.
-- **Sized for an 8-CPU, 16 GiB sandbox.** At Daytona's default 4 CPUs / 8 GiB,
+- **Most tasks default to 8 CPUs and 16 GiB.** The largest 2.0 task needs 12 CPUs and 28 GiB. At Daytona's default 4 CPUs / 8 GiB,
   Astronomy Shop, FleetCast and Saleor run close to their memory limit. Some
   generated problems are not reliable at any size: their alerts do not fire or
   clear in time, or their oracle is too strict. See [Generate tasks](#generate-tasks).

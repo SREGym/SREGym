@@ -178,10 +178,40 @@ Or start with SREGym-Lite:
 uv run main.py --suite sregym-lite --agent stratus --model gpt-5
 ```
 
-SREGym 2.0 has 18 problems. Run all 18 with `--suite 2.0` or the 14
+SREGym 2.0 has **20 problems**. Run all 20 with `--suite 2.0` or the 16
 [Harbor-compatible problems](docs/harbor.md#generate-tasks) with
-`--suite 2.0-harbor`. The other four require native SREGym.
+`--suite 2.0-harbor`. Both include Airport Meal Clearing, Metering Corrections
+Handoff and Shuffle Scale-Out. The other four require native SREGym.
 The six postmortem recreations previously labeled 2.0 now use `--suite 3.0`.
+
+<details>
+<summary>Prepare the native 2.0 suite</summary>
+
+On a Linux x86-64 host, run the following from the repository root after
+creating the benchmark cluster. The Airport build downloads and verifies
+the JDK, Flink and Kafka dependencies and builds the four JARs outside the
+agent's time limit. See the [airport operations guide](docs/airport-meal-clearing.md).
+
+```bash
+MEAL_BUILD_DISPATCH=1 bash sregym/conductor/problems/assets/airport_meal_clearing/stream/build.sh
+```
+
+Shuffle uses two workload images built from this checkout. For Kind, build
+and load them once per cluster. Set `KIND_CLUSTER_NAME` for a named cluster.
+
+```bash
+orders=ghcr.io/sregym/shuffle-orders:20261013.1
+helper=ghcr.io/sregym/shuffle-helper:20261013.1
+docker build --target runtime -t "$orders" docker/apps/shuffle
+docker build --target helper -t "$helper" docker/apps/shuffle
+kind load docker-image "$orders" "$helper" --name "${KIND_CLUSTER_NAME:-kind}"
+```
+
+For other clusters, make the same images available to the workers and set
+`SHUFFLE_IMAGE` and `SHUFFLE_HELPER_IMAGE` if their tags differ. The Harbor
+tasks build these dependencies automatically.
+
+</details>
 
 Or run the SREGym-Lite faults on Frappe, Saleor and Slack Spine (see [the ported suite](./docs/SREGym-Lite-Ported.md)):
 ```bash

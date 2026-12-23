@@ -150,6 +150,7 @@ SREGYM_1_1_PROBLEMS = (
 # SREGym 2.0 is the calibrated release. Each repository lists only the
 # problems its registry can construct. Generate Harbor tasks from 2.0-harbor.
 SREGYM_2_0_HARBOR_PROBLEMS = (
+    "airport_meal_clearing",
     "gitea_clinic_records_exposed",
     "gitea_savanna_plans_searchable",
     "gitea_ticket_shop_orders_rejected",
@@ -158,11 +159,12 @@ SREGYM_2_0_HARBOR_PROBLEMS = (
     "gitlab_team_notifications_missing",
     "larder_partner_outages_unpaged",
     "mapwell_customer_keys_suspended",
+    "metering_corrections_handoff",
     "n8n_invoice_payment_incident",
     "priority_preemption_cascade_hotel_reservation",
     "priority_preemption_cascade_saleor",
     "saleor_return_refunds_late",
-    "slack_distractor_volume_seq_lock",
+    "shuffle_scale_out",
     "timeline_redis_acl_key_restriction_social_network",
 )
 
