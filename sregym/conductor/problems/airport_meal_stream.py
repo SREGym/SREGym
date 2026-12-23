@@ -15,12 +15,14 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
+from sregym.service.apps.helpers import image_reference
+
 _ASSETS = Path(__file__).parent / "assets" / "airport_meal_clearing" / "stream"
 _SESSIONS = {
-    "1.18.1": ("flink-118", "flink@sha256:f0e9ffd07f3d43291dfaf7e0609eb2871462193275d452affbe5fac091017ae3"),
-    "1.19.0": ("flink-119", "flink@sha256:61355051b493c0b2784ae5755608798e7c54d9db0f8467e9e3f183e3a48e617a"),
+    "1.18.1": ("flink-118", image_reference("airport-flink-118")),
+    "1.19.0": ("flink-119", image_reference("airport-flink-119")),
 }
-_KAFKA_IMAGE = "apache/kafka@sha256:8bd63e1bd445e5e19427a4bdbcc3d23bf6efd774b058a41b36ba87fda7623e34"
+_KAFKA_IMAGE = image_reference("airport-kafka")
 _ROUTES = {"production": "issue-orders", "rehearsal": "preview-orders"}
 _TERMINAL = {"FINISHED", "CANCELED", "FAILED", "SUSPENDED"}
 _JOB_STATES = _TERMINAL | {

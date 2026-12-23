@@ -69,6 +69,8 @@ def test_scanning_current_sources_includes_ansible_and_dynamic_helpers():
     assert "pingcap/tidb-backup-manager:v1.6.0" in inventory.sources
     assert "pingcap/tidb-backup-manager:v1.6.3" in inventory.sources
     assert "str" not in inventory.sources
+    for key in ("airport-flink-118", "airport-flink-119", "airport-kafka"):
+        assert IMAGES[key] in inventory.sources
 
 
 def test_inventory_rejects_unresolved_templates_instead_of_silently_skipping():

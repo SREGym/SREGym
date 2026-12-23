@@ -160,6 +160,8 @@ def test_no_oracle_claims_a_harness_error_for_itself():
         # Before it had a reason code this state crashed the oracle, which
         # reached the same class by a worse route.
         "ImbalanceMitigationOracle",
+        # Missing handoff data or a broken departure probe prevented a measurement.
+        "AirportMealClearingOracle",
     }
     for name, table in _all_subclass_tables().items():
         if name in allowed:

@@ -339,3 +339,15 @@ def test_failed_setup_records_the_cluster_state(make_backend, tmp_path, monkeypa
     assert "kubectl describe pod -n app stuck" in snapshot
     assert "logs -n app stuck --all-containers --tail=80 --previous" in snapshot
     assert "-n app ok" not in snapshot
+
+
+def test_reference_recovery_does_not_repeat_terminal_checks(make_backend):
+    backend, session = make_backend()
+    session.terminal_evaluation_only = True
+    session.check_fault = lambda: {"success": False, "reason": "fault_present", "failure_class": "agent_error"}
+    assert backend.setup()
+    result = backend.recover()
+    assert result["settled"] is None and result["checks"] == 0
+    assert session.grades == 0
+    assert backend.grade()["success"] is True
+    assert session.grades == 1

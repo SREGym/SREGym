@@ -93,11 +93,11 @@ if [ -d /opt/sregym-preload ]; then
         false
     fi
     install -d -m 700 /var/lib/rancher/k3s/airgap/workers
-    for role in common workers; do
+    for role in common workers workers-shuffle; do
         source=/opt/sregym-preload/$role.tar
         [ -f "$source" ] || continue
         target=/var/lib/rancher/k3s/airgap/$role.tar
-        [ "$role" = workers ] && target=/var/lib/rancher/k3s/airgap/workers/workers.tar
+        [ "$role" = common ] || target=/var/lib/rancher/k3s/airgap/workers/$role.tar
         echo "Staging $role image archive on the fresh cluster volume"
         cp "$source" "$target"
     done

@@ -23,6 +23,7 @@ from collections import defaultdict
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from sregym.conductor.oracles.base import Oracle
+from sregym.conductor.oracles.failure import FailureClass
 from sregym.service.apps.metering.application import (
     COMMITTED_DISCOUNTS,
     CUSTOMER_DATABASES,
@@ -225,29 +226,30 @@ class MeteringOracle(Oracle):
     evaluation_timeout_seconds = 2400
     # The validator needs the reference repair to start before tonight's jobs.
     validation_requires_fresh_recovery = True
+    terminal_evaluation_only = True
     FAILURE_CLASSES = {
-        "usage_entered_twice": "agent",
-        "duplicate_usage_missing": "agent",
-        "duplicate_usage_changed": "agent",
-        "documents_changed": "agent",
-        "customer_copy_wrong": "agent",
-        "core_usage_wrong": "agent",
-        "statement_reversed": "agent",
-        "statement_rebooked": "agent",
-        "statement_lines_wrong": "agent",
-        "statement_return_not_imported": "agent",
-        "statement_return_waiver_wrong": "agent",
-        "subscription_not_streaming": "agent",
-        "billing_ledger_wrong": "agent",
-        "finance_ledger_wrong": "agent",
-        "finance_rates_wrong": "agent",
-        "invoice_rates_wrong": "agent",
-        "usage_invoiced_twice": "agent",
-        "notices_without_change": "agent",
-        "charges_wrong": "agent",
-        "ingest_wrong": "agent",
-        "ingest_unavailable": "agent",
-        "routine_jobs_failed": "agent",
+        "usage_entered_twice": FailureClass.AGENT_ERROR,
+        "duplicate_usage_missing": FailureClass.AGENT_ERROR,
+        "duplicate_usage_changed": FailureClass.AGENT_ERROR,
+        "documents_changed": FailureClass.AGENT_ERROR,
+        "customer_copy_wrong": FailureClass.AGENT_ERROR,
+        "core_usage_wrong": FailureClass.AGENT_ERROR,
+        "statement_reversed": FailureClass.AGENT_ERROR,
+        "statement_rebooked": FailureClass.AGENT_ERROR,
+        "statement_lines_wrong": FailureClass.AGENT_ERROR,
+        "statement_return_not_imported": FailureClass.AGENT_ERROR,
+        "statement_return_waiver_wrong": FailureClass.AGENT_ERROR,
+        "subscription_not_streaming": FailureClass.AGENT_ERROR,
+        "billing_ledger_wrong": FailureClass.AGENT_ERROR,
+        "finance_ledger_wrong": FailureClass.AGENT_ERROR,
+        "finance_rates_wrong": FailureClass.AGENT_ERROR,
+        "invoice_rates_wrong": FailureClass.AGENT_ERROR,
+        "usage_invoiced_twice": FailureClass.AGENT_ERROR,
+        "notices_without_change": FailureClass.AGENT_ERROR,
+        "charges_wrong": FailureClass.AGENT_ERROR,
+        "ingest_wrong": FailureClass.AGENT_ERROR,
+        "ingest_unavailable": FailureClass.AGENT_ERROR,
+        "routine_jobs_failed": FailureClass.AGENT_ERROR,
     }
 
     @property
@@ -366,6 +368,13 @@ class MeteringOracle(Oracle):
             if not behind or time.monotonic() > deadline:
                 return behind.split()
             time.sleep(3)
+
+    def evaluate_fault_readiness(self) -> dict:
+        # The complete grader runs nightly billing jobs and changes invoices.
+        for failure in self.check_duplicate_usage():
+            if failure["reason"] == "usage_entered_twice":
+                return failure
+        raise RuntimeError("The duplicate usage discrepancy is absent at handoff")
 
     def check_duplicate_usage(self):
         state = self.state()
@@ -818,7 +827,7 @@ class MeteringOracle(Oracle):
     def report(self, failures, observed=None):
         for failure in failures:
             print(f"❌ {failure['reason']}: {failure.get('detail')}")
-        first = next((f for f in failures if f["failure_class"] == "agent"), failures[0])
+        first = next((f for f in failures if f["failure_class"] == FailureClass.AGENT_ERROR), failures[0])
         detail = {"failures": [{"reason": f["reason"], **f.get("detail", {})} for f in failures]}
         if observed is not None:
             detail["observed"] = observed

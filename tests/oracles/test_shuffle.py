@@ -69,7 +69,9 @@ def test_lifecycle_recovery_resets_application_and_removes_hidden_fixture():
     problem.app = MagicMock()
     problem.kubectl = MagicMock()
     problem.namespace = "astronomy-shop"
-    problem.recover_fault()
+    with patch("sregym.conductor.problems.shuffle_scale_out.Jaeger") as jaeger:
+        problem.recover_fault()
+    jaeger.return_value.create_external_name_service.assert_called_once_with(problem.namespace)
     problem.app.cleanup.assert_called_once_with()
     problem.kubectl.wait_for_namespace_deletion.assert_called_once_with("astronomy-shop")
     problem.app.deploy.assert_called_once_with()
@@ -337,6 +339,9 @@ def test_capacity_requires_rate_and_independent_overlap(rate, overlap, passes):
         result = oracle.evaluate()
     assert result["phases"]["traffic"]["success"] is passes
     assert result["success"] is passes
+    if not passes:
+        assert result["failure_class"] == "agent_error"
+        assert result["reason"] == "shuffle_traffic"
 
 
 @pytest.mark.parametrize("failed", ["pause", "check", "payment-check"])
@@ -350,8 +355,18 @@ def test_early_failure_does_not_skip_history_or_provider(failed):
     with patch.object(MitigationOracle, "evaluate", return_value={"success": True}):
         result = oracle.evaluate()
     assert not result["success"]
+    assert result["failure_class"] == "harness_error"
     assert "history" in result["phases"] and "provider" in result["phases"]
     assert "persistence" in result["phases"]
+
+
+@pytest.mark.parametrize("incomplete", [None, {}, {"success": 1}])
+def test_incomplete_probe_is_unscored(incomplete):
+    oracle, _ = mitigation(lambda *args: incomplete if args[0] == "probe-stop" else good_helper(*args))
+    with patch.object(MitigationOracle, "evaluate", return_value={"success": True}):
+        result = oracle.evaluate()
+    assert result["failure_class"] == "harness_error"
+    assert result["reason"] == "shuffle_incomplete_evaluation"
 
 
 def test_restart_loss_fails_persistence():

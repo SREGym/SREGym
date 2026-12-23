@@ -1,4 +1,7 @@
 {
+  "airport-flink-118": "flink@sha256:f0e9ffd07f3d43291dfaf7e0609eb2871462193275d452affbe5fac091017ae3",
+  "airport-flink-119": "flink@sha256:61355051b493c0b2784ae5755608798e7c54d9db0f8467e9e3f183e3a48e617a",
+  "airport-kafka": "apache/kafka@sha256:8bd63e1bd445e5e19427a4bdbcc3d23bf6efd774b058a41b36ba87fda7623e34",
   "frappe-admin": "ghcr.io/sregym/frappe:20261014-admin-v2@sha256:64e540afa5ee7bdb4c9df89c7a7fad6dda4e9dea2698e7a8c62e191fe5721dd2",
   "frappe-admin-legacy": "ghcr.io/sregym/frappe:20261014-admin-v1@sha256:fa1423f3241ad94a17de6d590795d978b0b56909f1f7f888c65bff4da2d70eb7",
   "frappe-loadgen": "ghcr.io/sregym/frappe:20261014-loadgen-v2@sha256:fd6c2e6b5c5ca98849db0ea2fa18ddfbe59a17f1f4d1d356d0616f7535359c10",

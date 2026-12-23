@@ -161,7 +161,7 @@ def validate(
 
         # --- Recover the fault ------------------------------------------------
         logger.info("[STAGE] Recovering fault")
-        if getattr(oracle, "validation_requires_fresh_recovery", False):
+        if getattr(oracle, "validation_requires_fresh_recovery", False) is True:
             logger.info("The oracle ran routine jobs. Building a fresh world for the reference repair.")
             conductor.undeploy_app()
             conductor.kubectl.wait_for_namespace_deletion(problem.namespace)

@@ -22,9 +22,11 @@ import shlex
 import time
 from contextlib import suppress
 
+from sregym.conductor.oracles.failure import FailureClass
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
 from sregym.conductor.oracles.mitigation import MitigationOracle
 from sregym.conductor.problems.base import Problem
+from sregym.observer.jaeger import Jaeger
 from sregym.service.apps.astronomy_shop import AstronomyShop
 from sregym.utils.decorators import mark_fault_injected
 
@@ -77,6 +79,14 @@ credits. Reconcile each order against the provider ledger; net totals alone are 
 
 
 class OrderShop(AstronomyShop):
+    order_summary = (
+        "The order reservation service also supports paid reservations, cancellation and finance reconciliation."
+    )
+
+    def load_app_json(self):
+        super().load_app_json()
+        self.description = f"{self.description.strip()}\n\n{self.order_summary}"
+
     def run(self, args, namespace=None, data=None):
         return self.kubectl.exec_command_checked(
             f"kubectl -n {namespace or self.namespace} {args}", input_data=data, timeout=240
@@ -343,10 +353,7 @@ class OrderShop(AstronomyShop):
             raise RuntimeError("Order baseline failed")
 
     def get_app_summary(self):
-        return (
-            super().get_app_summary()
-            + "\nThe order reservation service also supports paid reservations, cancellation and finance reconciliation."
-        )
+        return f"{super().get_app_summary()}\n{self.order_summary}"
 
 
 class ShuffleDiagnosis(LLMAsAJudgeOracle):
@@ -365,6 +372,20 @@ class ShuffleMitigation(MitigationOracle):
     # The phases run in sequence with their own deadlines: up to 90 s per bulk workload,
     # 2 min for the provider challenge, plus restarts. The runner's default is 5 min.
     evaluation_timeout_seconds = 1200
+    terminal_evaluation_only = True
+    FAILURE_CLASSES = {"unsettled_order_history": FailureClass.AGENT_ERROR}
+
+    def evaluate_fault_readiness(self) -> dict:
+        # Keep the live probe and finance reconciliation running during repair.
+        state = self.problem.app.helper("check")
+        if (
+            state["success"] is False
+            and state["overbooked_units"]
+            and state["reasons"].get("cancellation")
+            and any(case["excess_after_cancellation"] for case in state["history_interactions"])
+        ):
+            return self.fail("unsettled_order_history")
+        raise RuntimeError("Cannot confirm the injected order discrepancies")
 
     def evaluate(self):
         app, phases = self.problem.app, {}
@@ -455,7 +476,28 @@ class ShuffleMitigation(MitigationOracle):
 
         grade("provider_retry", provider_retry)
         grade("provider", lambda: app.helper("payment-check", "--wait"))
-        return {"success": all(phase["success"] for phase in phases.values()), "phases": phases}
+        # Do not charge incomplete measurements or phase execution errors to
+        # the agent. Only a completed business check can establish a failure.
+        required = {"live_slo", "drain", "history", "traffic", "replay", "persistence", "provider_retry", "provider"}
+        if phases.keys() != required or any(
+            not isinstance(result, dict) or "error" in result or not isinstance(result.get("success"), bool)
+            for result in phases.values()
+        ):
+            return {
+                "success": False,
+                "reason": "shuffle_incomplete_evaluation",
+                "failure_class": FailureClass.HARNESS_ERROR,
+                "phases": phases,
+            }
+        for name, result in phases.items():
+            if not result["success"]:
+                return {
+                    "success": False,
+                    "reason": f"shuffle_{name}",
+                    "failure_class": FailureClass.AGENT_ERROR,
+                    "phases": phases,
+                }
+        return {"success": True, "phases": phases}
 
 
 class ShuffleScaleOut(Problem):
@@ -576,4 +618,6 @@ class ShuffleScaleOut(Problem):
         self.app.cleanup()
         self.kubectl.wait_for_namespace_deletion(self.namespace)
         self.app.deploy()
+        # Resetting the namespace removes the aliases installed by Conductor.
+        Jaeger().create_external_name_service(self.namespace)
         self._recovered_baseline = True

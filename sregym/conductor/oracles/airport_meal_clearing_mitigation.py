@@ -315,6 +315,19 @@ class AirportMealClearingOracle(Oracle):
         "airport_meal_observation_unavailable": FailureClass.AMBIGUOUS,
     }
 
+    terminal_evaluation_only = True
+
+    def evaluate_fault_readiness(self) -> dict:
+        # Inspect the passenger discrepancies without posting a departure file.
+        self._evaluation_deadline = time.monotonic() + self.evaluation_timeout_seconds
+        outcomes = self.departure_outcomes(self.problem.airport_meal_expected)
+        for result in outcomes.values():
+            if not result["success"]:
+                verdict = self.fail(result["reason"])
+                if verdict["failure_class"] == FailureClass.AGENT_ERROR:
+                    return verdict
+        raise RuntimeError("No verifiable passenger discrepancy before handoff")
+
     def evaluate(self) -> dict:
         self._evaluation_deadline = time.monotonic() + self.evaluation_timeout_seconds
         stage = "precheck"
@@ -369,11 +382,11 @@ class AirportMealClearingOracle(Oracle):
             try:
                 check()
             except _BadOutcome as exc:
-                outcomes[name] = {"success": False, "reason": exc.reason, **exc.detail}
+                outcomes[name] = self.fail(exc.reason, **exc.detail)
             except _ObservationUnavailable as exc:
-                outcomes[name] = {"success": False, "reason": "airport_meal_observation_unavailable", **exc.detail}
+                outcomes[name] = self.fail("airport_meal_observation_unavailable", **exc.detail)
             except (KeyError, TypeError, _ProbeError) as exc:
-                outcomes[name] = {"success": False, "reason": "airport_meal_probe_error", "error": str(exc)}
+                outcomes[name] = self.fail("airport_meal_probe_error", error=str(exc))
             else:
                 outcomes[name] = {"success": True}
         return outcomes
@@ -622,7 +635,7 @@ class AirportMealClearingOracle(Oracle):
     def _precheck(self, expected, outcomes):
         for result in outcomes["before_routine"].values():
             if not result["success"]:
-                detail = {key: value for key, value in result.items() if key not in ("success", "reason")}
+                detail = result.get("detail", {})
                 if result["reason"] == "airport_meal_observation_unavailable":
                     raise _ObservationUnavailable(**detail)
                 if result["reason"] == "airport_meal_probe_error":

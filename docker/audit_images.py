@@ -91,6 +91,14 @@ class Inventory:
 
 
 def collect_sources(inventory):
+    # Render both Flink releases and the broker image just as the Airport
+    # workload does. Leave any other placeholders for Inventory to reject.
+    stream = ROOT / "sregym/conductor/problems/assets/airport_meal_clearing/stream"
+    images = json.loads((ROOT / "docker/images.lock.json").read_text())
+    templates = {
+        stream / "flink.yaml": ("__FLINK_IMAGE__", ("airport-flink-118", "airport-flink-119")),
+        stream / "kafka.yaml": ("__KAFKA_IMAGE__", ("airport-kafka",)),
+    }
     for rel in run("git", "ls-files", "--cached", "--others", "--exclude-standard").splitlines():
         path = ROOT / rel
         if path.parts[len(ROOT.parts)] not in SOURCE_ROOTS or path.suffix not in {
@@ -105,7 +113,11 @@ def collect_sources(inventory):
         if rel.startswith(("sregym/observer/prometheus/", "sregym/observer/filebeat/", "sregym/observer/logstash/")):
             continue
         text = path.read_text()
-        if path.suffix in {".yaml", ".yml", ".json"}:
+        if path in templates:
+            marker, keys = templates[path]
+            for key in keys:
+                inventory.yaml(text.replace(marker, images[key]), rel, configuration=True)
+        elif path.suffix in {".yaml", ".yml", ".json"}:
             inventory.yaml(text, rel, configuration=True)
         else:
             inventory.add(source_images(text, python=path.suffix == ".py"), rel)

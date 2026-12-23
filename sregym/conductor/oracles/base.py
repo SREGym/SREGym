@@ -7,6 +7,9 @@ from sregym.conductor.oracles.failure import FailureClass, classify, worst_reaso
 
 class Oracle(ABC):
     requires_llm_judge = False
+    # Some graders submit business transactions or consume a live probe. Run
+    # them once, after the attempt, even when testing a reference recovery.
+    terminal_evaluation_only = False
     # Long-running oracles can request a larger grading budget. None preserves
     # the runner's default; this does not extend agent or cleanup deadlines.
     evaluation_timeout_seconds: float | None = None

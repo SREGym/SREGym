@@ -250,6 +250,10 @@ class ConductorSession:
         self.conductor.start_k8s_proxy()
         return self.conductor.get_agent_kubeconfig_path()
 
+    @property
+    def terminal_evaluation_only(self) -> bool:
+        return getattr(self.conductor.problem.mitigation_oracle, "terminal_evaluation_only", False)
+
     def grade(self) -> dict:
         return self.conductor._evaluate_mitigation("")
 
@@ -477,7 +481,11 @@ class Backend:
                 raise RuntimeError("the problem has already been graded")
             started = time.monotonic()
             self.session.recover()
-            settled, checks = self._wait_until_mitigated()
+            # Some oracles change the workload. Only the verifier may run them.
+            if getattr(self.session, "terminal_evaluation_only", False):
+                settled, checks = None, 0
+            else:
+                settled, checks = self._wait_until_mitigated()
             return {
                 "recovered": True,
                 "settled": settled,

@@ -80,3 +80,11 @@ def test_live_production_lookup_accepts_confirmed_running_job():
     stream, oracle = production_oracle(json.dumps(JOB_DETAILS) + "\n200")
     assert oracle._production_release(JOB) == RELEASE
     stream._kube.assert_called_once()
+
+
+def test_missing_handoff_is_a_probe_failure():
+    oracle = AirportMealClearingOracle(SimpleNamespace(airport_meal_expected=None))
+    result = oracle.evaluate()
+    assert not result["success"]
+    assert result["reason"] == "airport_meal_probe_error"
+    assert result["failure_class"] == "harness_error"

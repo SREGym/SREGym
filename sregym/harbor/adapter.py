@@ -47,6 +47,16 @@ DEFAULT_AGENT_TIMEOUT_S = 1800
 DEFAULT_CPUS = 8
 DEFAULT_MEMORY_MB = 16384
 DEFAULT_STORAGE_MB = 30720
+
+# Minimum allocations exercised by the larger workloads in Hub revision 6.
+# Requests above the tested minimum still apply.
+_RESOURCE_FLOORS = {
+    # CPU cores, memory MiB, storage MiB
+    "airport_meal_clearing": (12, 28672, 51200),
+    "metering_corrections_handoff": (12, 24576, 40960),
+    "shuffle_scale_out": (12, 24576, 40960),
+}
+
 # Default oracle budget: the base mitigation oracle waits up to 60s for
 # rollouts, and custom oracles can declare a longer evaluation_timeout_seconds.
 DEFAULT_GRADE_TIMEOUT_S = 900
@@ -452,6 +462,7 @@ class SREGymAdapter:
             namespace_block = f"Namespace: {info.namespaces[0]}"
         app_slug = task_name(info.app_name)
         image = self.task_image(info)
+        cpus, memory, storage = _RESOURCE_FLOORS.get(info.problem_id, (0, 0, 0))
         return {
             "docker_image_line": f'docker_image = "{image}"' if image else "",
             "task_name": task_name(info.problem_id),
@@ -462,9 +473,9 @@ class SREGymAdapter:
             "namespace_block": namespace_block,
             "keywords": json.dumps(["sregym", "sre", "kubernetes", app_slug]),
             "agent_timeout": f"{float(max(self.agent_timeout, info.min_agent_timeout_s))}",
-            "cpus": str(self.cpus),
-            "memory_mb": str(self.memory_mb),
-            "storage_mb": str(self.storage_mb),
+            "cpus": str(max(cpus, self.cpus)),
+            "memory_mb": str(max(memory, self.memory_mb)),
+            "storage_mb": str(max(storage, self.storage_mb)),
             "dataset_name": self.dataset_name,
             "grade_timeout": str(info.grade_timeout_s),
             "grade_timeout_hook": f"{float(info.grade_timeout_s + 60)}",
@@ -506,9 +517,44 @@ class SREGymAdapter:
         # Harbor's docker environment merges a task's own compose file, so the
         # settings the cluster needs travel with the task: no flags for users.
         shutil.copyfile(DOCKER_SETTINGS, task_dir / "environment" / "docker-compose.yaml")
+        environment = task_dir / "environment"
         if self.overlay_base:
-            self._write_overlay(task_dir / "environment")
+            self._write_overlay(environment)
+        if info.problem_id == "airport_meal_clearing":
+            # Build all four JARs with the checksummed JDK and Kafka libraries.
+            # There is no Docker daemon in the unprivileged trial container.
+            with (environment / "Dockerfile").open("a") as build:
+                build.write(
+                    "\nRUN --mount=type=cache,target=/var/cache/meal-build,sharing=locked "
+                    "cd /opt/sregym/sregym/conductor/problems/assets/airport_meal_clearing && "
+                    "MEAL_BUILD_CACHE=/var/cache/meal-build MEAL_BUILD_DISPATCH=1 bash stream/build.sh\n"
+                )
+        elif info.problem_id == "shuffle_scale_out":
+            self._bundle_shuffle(environment)
         return task_dir
+
+    @staticmethod
+    def _bundle_shuffle(environment: Path) -> None:
+        """Build the same two local images as native SREGym and preload the k3s workers."""
+        source = REPO_ROOT / "docker/apps/shuffle"
+        for name in ("go.mod", "go.sum", "harness.py", "provider.py", "bundle_images.py"):
+            shutil.copyfile(source / name, environment / name)
+        for folder in ("cmd", "producer", "shared"):
+            for path in (source / folder).rglob("*.go"):
+                dest = environment / path.relative_to(source)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, dest)
+        dockerfile = environment / "Dockerfile"
+        dockerfile.write_text(
+            (source / "Dockerfile").read_text()
+            + "\n"
+            + dockerfile.read_text()
+            + "\nCOPY harness.py provider.py /opt/sregym/docker/apps/shuffle/\n"
+            + "RUN --mount=type=bind,from=runtime,source=/,target=/orderfs,ro "
+            "--mount=type=bind,from=helper,source=/,target=/helperfs,ro "
+            "--mount=type=bind,source=bundle_images.py,target=/tmp/bundle_images.py,ro "
+            "python3 /tmp/bundle_images.py\n"
+        )
 
     def _write_overlay(self, environment: Path) -> None:
         if self._overlay is None:
@@ -545,9 +591,10 @@ class SREGymAdapter:
                         count=len(configs), apps=f"{len(apps)} application" + ("s" if len(apps) != 1 else "")
                     ),
                     "dataset_name": self.dataset_name,
-                    "cpus": str(self.cpus),
-                    "memory_mb": str(self.memory_mb),
-                    "storage_mb": str(self.storage_mb),
+                    **{
+                        key: str(max(c["environment"][key] for c in configs))
+                        for key in ("cpus", "memory_mb", "storage_mb")
+                    },
                 },
             )
         )

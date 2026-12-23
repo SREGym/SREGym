@@ -88,3 +88,21 @@ def test_failed_port_forward_cleanup_still_stops_proxy(monkeypatch, validator):
     assert not passed
     assert stages["cleanup"].status == validator.FAIL
     conductor.stop_k8s_proxy.assert_called_once()
+
+
+def test_destructive_grader_gets_fresh_recovery_only_when_requested(monkeypatch, validator):
+    conductor, original = _conductor(monkeypatch, validator)
+    original.mitigation_oracle.validation_requires_fresh_recovery = True
+    fresh = Mock(namespace=original.namespace)
+    fresh.mitigation_oracle.evaluate.return_value = {"success": True}
+    conductor.problems.get_problem_instance.side_effect = [original, fresh]
+    passed, _ = validator.validate("problem", 0, 0, 0)
+    assert passed
+    original.mitigation_oracle.evaluate.assert_called_once()
+    original.recover_fault.assert_not_called()
+    assert conductor.problem is fresh
+    fresh.mitigation_oracle.capture_baseline.assert_called_once()
+    fresh.inject_fault.assert_called_once()
+    fresh.recover_fault.assert_called_once()
+    fresh.mitigation_oracle.evaluate.assert_called_once()
+    fresh.app.cleanup.assert_called_once()

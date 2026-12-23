@@ -18,8 +18,9 @@ several minutes before the agent starts.
 
 ## Sandbox size
 
-Each task needs at least **{{cpus}} CPUs, {{memory_mb}} MiB of memory and
-{{storage_mb}} MiB of disk**, and an open-file limit of 524288. On local Docker,
+For one task at a time, allow up to **{{cpus}} CPUs, {{memory_mb}} MiB of memory and
+{{storage_mb}} MiB of disk**. See each task's `task.toml` for its request.
+Set the open-file limit to 524288. On local Docker,
 set `fs.inotify.max_user_instances` to at least 1024 when running tasks
 concurrently.
 

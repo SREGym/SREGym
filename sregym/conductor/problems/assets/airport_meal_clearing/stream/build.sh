@@ -63,3 +63,9 @@ tar -xf "$cache/$kafka" -C "$work/kafka" --strip-components=1 --wildcards "*/lib
 python3 pack_jar.py "$work/classes" "$work/kafka-ops.jar"
 mv "$work/kafka-ops.jar" "$dist/"
 (cd "$dist" && sha256sum ./*.jar)
+
+# Reuse the verified toolchain for dispatch before the temporary directory
+# goes away. This also works when there is no host JDK or Docker socket.
+if [[ ${MEAL_BUILD_DISPATCH:-0} == 1 ]]; then
+    MEAL_DISPATCH_JDK="$work/jdk" MEAL_DISPATCH_KAFKA_LIBS="$work/kafka/libs" bash ../dispatch/build.sh
+fi
