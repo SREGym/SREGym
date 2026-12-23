@@ -389,13 +389,26 @@ def test_load_v1_rejects_a_v1_file(tmp_path):
         atif_v2.load_v1(path)
 
 
-@pytest.mark.parametrize("agent", ["claudecode", "stratus"])
+# Run-directory name (the agent the suite launched) -> fixture folder.
+RUN_FIXTURES = {
+    "claudecode": "claudecode_run",
+    "codex": "codex_run",
+    "copilot": "copilot_run_real",
+    "gemini": "gemini_run",
+    "opencode": "opencode_run",
+    "stratus": "stratus_run",
+    "cloudthinker_rca": "cloudthinker_run",
+    "mini-sre": "mini_sre_run",
+}
+
+
+@pytest.mark.parametrize("agent", sorted(RUN_FIXTURES))
 def test_store_ingests_written_runs(tmp_path, agent):
-    """Claude Code is built in v2 by the SDK; Stratus is upgraded from v1. Both keep the run id."""
+    """Every agent's run is written, keeps the run id, and is stored"""
     problem = "service_port_conflict_hotel_reservation"
     run_dir = tmp_path / "results" / "0629_1125" / agent / problem / "run_1"
     run_dir.parent.mkdir(parents=True)
-    shutil.copytree(FIXTURES / f"{agent}_run", run_dir)
+    shutil.copytree(FIXTURES / RUN_FIXTURES[agent], run_dir)
     out = postprocess.write_trajectory(run_dir)
     db = tmp_path / "traces.db"
 

@@ -4,8 +4,11 @@ import json
 from pathlib import Path
 
 import atif
+import pytest
 
 from atif_converter.adapters import copilot
+from atif_converter.adapters._v2 import TOKENS_EXTENSION
+from sregym.traces import export, postprocess, store
 
 
 def _steps(doc):
@@ -252,3 +255,98 @@ def test_failed_tool_is_errored_and_missing_ids_are_generated_unique(tmp_path):
     assert actions[-1].errored is True
     assert actions[-1].output[0].text == "denied"
     assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+
+
+@pytest.mark.parametrize("attached", [True, False])
+def test_cli_totals_exclude_out_of_bounds_usage(tmp_path, attached):
+    run_dir = _run_dir(tmp_path)
+    first = {"type": "message", "role": "assistant" if attached else "user", "content": "one"}
+    _write_jsonl(
+        run_dir,
+        [
+            first,
+            {"type": "usage", "input_tokens": 10, "output_tokens": 5, "cached_input_tokens": 50},
+            {"type": "message", "role": "assistant", "content": "two"},
+            {"type": "usage", "input_tokens": 100, "output_tokens": 5, "cached_input_tokens": 5},
+        ],
+    )
+    path = postprocess.write_trajectory(run_dir)
+    assert path is not None
+    doc = atif.load(path)
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    final = doc.trajectories[0].trajectory.final_metrics
+    assert (final.total_input_tokens, final.total_cache_read_tokens) == (110, 5)
+    assert doc.sessions[0].session.final_metrics == final
+    assert doc.meta.manifest.sessions[0].session.final_metrics == final
+    withheld = {"unpromoted_cache_read_tokens": 50}
+    if attached:
+        invalid_step = _steps(doc)[0].metrics
+        assert invalid_step.cache_read_tokens is None
+        assert invalid_step.extensions[TOKENS_EXTENSION] == withheld
+
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert tid is not None
+    stored = store.get(tid, db).final_metrics
+    assert stored.total_cached_tokens == 5
+    assert stored.extra[TOKENS_EXTENSION]["withheld_cli_usage"] == [withheld]
+    (row,) = export.iter_rows(db, "runs")
+    assert row["total_cached_tokens"] == 5
+
+
+@pytest.mark.parametrize("valid_span", [True, False])
+def test_otel_totals_exclude_out_of_bounds_usage(tmp_path, valid_span):
+    run_dir = _run_dir(tmp_path)
+    _write_jsonl(
+        run_dir,
+        [
+            {"type": "assistant.message", "data": {"content": "done"}},
+            {
+                "type": "assistant.usage",
+                "data": {"inputTokens": 100, "outputTokens": 10, "cacheReadTokens": 3, "reasoningTokens": 1},
+            },
+        ],
+    )
+    spans = [
+        {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.usage.input_tokens": 10,
+            "gen_ai.usage.output_tokens": 5,
+            "gen_ai.usage.cache_read.input_tokens": 50,
+            "gen_ai.usage.reasoning.output_tokens": 8,
+        },
+        {"gen_ai.operation.name": "chat", "gen_ai.usage.cache_creation.input_tokens": 6},
+    ]
+    if valid_span:
+        spans.append(
+            {
+                "gen_ai.operation.name": "chat",
+                "gen_ai.usage.input_tokens": 100,
+                "gen_ai.usage.output_tokens": 20,
+                "gen_ai.usage.cache_read.input_tokens": 5,
+                "gen_ai.usage.reasoning.output_tokens": 2,
+            }
+        )
+    otel = run_dir / "otel"
+    otel.mkdir()
+    # An incomplete record must not suppress a later complete record for the same span.
+    entries = [
+        {"span_id": span_id, "attributes": attrs} for span_id, attrs in zip(("s1", "s2", "s2"), spans, strict=False)
+    ]
+    (otel / "spans.jsonl").write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+    path = postprocess.write_trajectory(run_dir)
+    assert path is not None
+    doc = atif.load(path)
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    final = doc.trajectories[0].trajectory.final_metrics
+    assert final.total_input_tokens == (110 if valid_span else 10)
+    assert final.total_output_tokens == (25 if valid_span else 5)
+    assert final.total_cache_read_tokens == (5 if valid_span else 3)
+    assert final.total_reasoning_tokens == (2 if valid_span else 1)
+    assert final.total_cache_write_tokens is None
+    assert final.extensions[TOKENS_EXTENSION]["withheld_otel_usage"] == [
+        {"unpromoted_cache_read_tokens": 50, "unpromoted_reasoning_tokens": 8},
+        {"unpromoted_cache_write_tokens": 6},
+    ]
+    step = _steps(doc)[0]
+    assert (step.metrics.cache_read_tokens, step.metrics.reasoning_tokens) == (3, 1)

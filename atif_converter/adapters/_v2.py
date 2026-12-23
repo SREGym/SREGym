@@ -19,6 +19,10 @@ from atif.v2 import (
 )
 
 SCHEMA_VERSION = "ATIF-v2.0"
+# v2 action names must be non-empty; the atif SDK's v1 upgrade uses the same name.
+UNNAMED_TOOL = "unnamed_tool"
+# Token counts that break v2's "input includes cache" rule are kept here instead.
+TOKENS_EXTENSION = "org.sregym.tokens"
 
 
 def root_entry(doc: AtifTrajectoriesDocument) -> TrajectoryWithSteps:
@@ -43,6 +47,72 @@ def timestamp(value: Any) -> str | None:
     elif parsed.utcoffset() == timedelta(0) and value.strip().endswith("Z"):
         return value.strip()  # already RFC 3339 UTC: keep its precision as written
     return parsed.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def tool_name(value: Any) -> str:
+    """A tool's name, or ``unnamed_tool`` when it is missing or not a string."""
+    return value if isinstance(value, str) and value else UNNAMED_TOOL
+
+
+def _move_aside(metrics: Any, names: list[str]) -> None:
+    kept = dict((metrics.extensions or {}).get(TOKENS_EXTENSION) or {})
+    for name in names:
+        value = getattr(metrics, name)
+        if value is not None:
+            kept[f"unpromoted_{name}"] = value
+            setattr(metrics, name, None)
+    metrics.extensions = {**(metrics.extensions or {}), TOKENS_EXTENSION: kept}
+
+
+def _keep_inclusive(metrics: Any, prefix: str = "") -> None:
+    """
+    Move counts that are negative or don't fit inside their parent count to an extension.
+
+    v2 counts cache reads and writes as part of ``input_tokens`` and reasoning
+    as part of ``output_tokens``, and needs the parent count whenever a part is
+    set. Some agents report input without cache, or a part without its parent;
+    the atif SDK's v1 upgrade keeps such counts aside rather than writing an
+    invalid document, and so does this.
+    """
+    if metrics is None:
+        return
+    # v2 counts and costs can't be negative. Keep a negative one aside too.
+    negative = [
+        name
+        for name in type(metrics).model_fields
+        if isinstance(value := getattr(metrics, name), int | float) and not isinstance(value, bool) and value < 0
+    ]
+    if negative:
+        _move_aside(metrics, negative)
+    for parent, parts in (
+        ("input_tokens", ["cache_read_tokens", "cache_write_tokens"]),
+        ("output_tokens", ["reasoning_tokens"]),
+    ):
+        names = [prefix + part for part in parts]
+        values = [getattr(metrics, name) for name in names]
+        if all(value is None for value in values):
+            continue
+        whole = getattr(metrics, prefix + parent)
+        # A part set to 0 still needs its parent count.
+        if whole is None or whole < sum(value or 0 for value in values):
+            _move_aside(metrics, names)
+
+
+def keep_tokens_inclusive(doc: AtifTrajectoriesDocument) -> AtifTrajectoriesDocument:
+    """Apply v2's token rules (no negatives, parts fit inside input and output) to every metrics copy in ``doc``"""
+    for entry in doc.trajectories:
+        for step in entry.steps:
+            _keep_inclusive(step.metrics)
+            for action in step.actions:
+                _keep_inclusive(action.metrics)
+        _keep_inclusive(entry.trajectory.final_metrics, "total_")
+    holders = [record.session for record in doc.sessions]
+    if doc.meta.manifest is not None:
+        holders += [preview.session for preview in doc.meta.manifest.sessions]
+        holders += [preview.trajectory for preview in doc.meta.manifest.trajectories]
+    for holder in holders:
+        _keep_inclusive(getattr(holder, "final_metrics", None), "total_")
+    return doc
 
 
 def unique_id(candidate: str, used: set[str]) -> str:
@@ -75,6 +145,8 @@ def set_reported_totals(doc: AtifTrajectoriesDocument, totals: dict[str, Any]) -
             # The lightweight trajectory preview can omit final metrics.
             if record.trajectory_id == root.trajectory_id and record.trajectory.final_metrics is not None:
                 record.trajectory.final_metrics = updated(record.trajectory.final_metrics, root_steps)
+    # Reported totals can break the v2 token rules (cache over input), like step counts can.
+    keep_tokens_inclusive(doc)
 
 
 def build_document(
@@ -94,6 +166,9 @@ def build_document(
     ``totals`` sets final-metrics fields the steps can't give (e.g. usage reported
     apart from any step); it is applied to every copy of the totals.
     """
+    # Fix step counts first so the totals hydration sums are valid too.
+    for step in steps:
+        _keep_inclusive(step.metrics)
     entry = TrajectoryWithSteps(
         session_id=session_id,
         trajectory_id=trajectory_id,
@@ -114,4 +189,4 @@ def build_document(
         root.final_metrics = FinalMetrics(total_steps=len(steps))
     if totals:
         set_reported_totals(doc, totals)
-    return doc
+    return keep_tokens_inclusive(doc)

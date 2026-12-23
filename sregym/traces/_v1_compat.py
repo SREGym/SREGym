@@ -5,6 +5,8 @@ from typing import Any
 from atif.v2 import Action, AgentMetadata, AtifTrajectoriesDocument, FinalMetrics, Step, StepMetrics
 from atif.v2.extensions import V1_EXTENSION_NAMESPACE
 
+from atif_converter.adapters._v2 import TOKENS_EXTENSION
+
 # These adapters expose one model call per agent step in v1. Copilot did not
 # report per-step counts, and an arbitrary imported v2 adapter can group calls.
 _ONE_CALL_PER_AGENT_STEP = {"claudecode", "cloudthinker", "codex", "gemini", "mini-sre", "opencode", "stratus"}
@@ -44,6 +46,20 @@ def _reported_breakdown(
     return values
 
 
+def _project_metrics_extra(metrics: StepMetrics | FinalMetrics, extra: dict[str, Any]) -> None:
+    """Expose withheld values as diagnostics, not as v1 token or cost fields."""
+    extensions = metrics.extensions or {}
+    withheld = extensions.get(TOKENS_EXTENSION)
+    if not extra and not withheld:
+        return
+    projection = extensions.get(V1_EXTENSION_NAMESPACE) or {}
+    if isinstance(previous := projection.get("extra"), dict):
+        extra = {**extra, **previous}
+    if withheld:
+        extra = {**extra, TOKENS_EXTENSION: withheld}
+    metrics.extensions = {**extensions, V1_EXTENSION_NAMESPACE: {**projection, "extra": extra}}
+
+
 def preserve_native_fields(doc: AtifTrajectoriesDocument) -> None:
     """Add compatibility fields to the in-memory document just before downgrade."""
     for entry in doc.trajectories:
@@ -74,8 +90,7 @@ def preserve_native_fields(doc: AtifTrajectoriesDocument) -> None:
                 and (uncached := (final.extensions or {}).get(namespace, {}).get("uncached_input_tokens")) is not None
             ):
                 extra["input_tokens"] = uncached
-            if extra:
-                _projection_fields(final, extra=extra)
+            _project_metrics_extra(final, extra)
 
         for step in entry.steps:
             step_fields: dict[str, Any] = {}
@@ -90,8 +105,7 @@ def preserve_native_fields(doc: AtifTrajectoriesDocument) -> None:
                 extra = _reported_breakdown(name, metrics.reasoning_tokens, metrics.cache_write_tokens)
                 if name == "gemini" and step_extra and "tool_tokens" in step_extra:
                     extra["tool_tokens"] = step_extra["tool_tokens"]
-                if extra:
-                    _projection_fields(metrics, extra=extra)
+                _project_metrics_extra(metrics, extra)
             for action in step.actions:
                 result_extra = (action.extensions or {}).get(namespace)
                 if result_extra:

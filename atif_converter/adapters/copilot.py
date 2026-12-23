@@ -57,7 +57,7 @@ from atif.v2 import (
 )
 
 from ._common import _load_jsonl, _sum_tokens
-from ._v2 import build_document, timestamp, unique_id
+from ._v2 import TOKENS_EXTENSION, _keep_inclusive, build_document, timestamp, tool_name, unique_id
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +66,7 @@ SESSION_ID = "copilot-cli"
 # Copilot fields v2 has no place for: per-message/tool extras, the final
 # ``result`` summary, and salvaged events.
 COPILOT_EXTENSION = "org.sregym.copilot"
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens")
 
 
 # --------------------------------------------------------------------------- #
@@ -142,7 +143,12 @@ def _int(value: Any) -> int | None:
 
 def _metrics(**tokens: Any) -> StepMetrics | None:
     values = {name: _int(value) for name, value in tokens.items()}
-    return StepMetrics(**values) if any(v is not None for v in values.values()) else None
+    if all(value is None for value in values.values()):
+        return None
+    metrics = StepMetrics(**values)
+    # Check each call before summing: counts from another call can hide an invalid breakdown.
+    _keep_inclusive(metrics)
+    return metrics
 
 
 @dataclass
@@ -167,7 +173,7 @@ class _State:
         raw = call_id if isinstance(call_id, str) and call_id else ""
         action = Action(
             action_id=unique_id(raw or f"{AGENT_NAME}_call_{self.next_id}", self.used_ids),
-            name=name if isinstance(name, str) else "",
+            name=tool_name(name),
             arguments=_normalize_tool_arguments(arguments),
         )
         if raw:
@@ -466,52 +472,46 @@ def _convert_events(raw_events: list[dict[str, Any]]) -> _State | None:
     return state if state.steps else None
 
 
-def _stream_totals(state: _State) -> dict[str, int | None]:
-    """Run totals from the usage events (message output tokens when there are none)."""
-    usage = list(state.call_metrics.values())
-    return {
-        "total_input_tokens": _sum_tokens(*(m.input_tokens for m in usage)),
-        "total_output_tokens": (
-            _sum_tokens(*(m.output_tokens for m in usage)) if usage else state.message_output_tokens
-        ),
-        "total_cache_read_tokens": _sum_tokens(*(m.cache_read_tokens for m in usage)),
-        "total_cache_write_tokens": _sum_tokens(*(m.cache_write_tokens for m in usage)),
-        "total_reasoning_tokens": _sum_tokens(*(m.reasoning_tokens for m in usage)),
-    }
+def _sum_usage(usage: Sequence[StepMetrics]) -> dict[str, int | None]:
+    return {f"total_{name}": _sum_tokens(*(getattr(m, name) for m in usage)) for name in _TOKEN_FIELDS}
 
 
 # --------------------------------------------------------------------------- #
 # Public entrypoint
 # --------------------------------------------------------------------------- #
-def _telemetry_totals(files: Sequence[Path | str]) -> dict[str, int | None]:
-    """Count native chat spans once, excluding aggregate parent spans."""
+def _telemetry_usage(files: Sequence[Path | str]) -> list[StepMetrics]:
+    """Count native chat spans once, and keep incomplete usage for inspection."""
     fields = {
-        "total_input_tokens": ("gen_ai.usage.input_tokens",),
-        "total_output_tokens": ("gen_ai.usage.output_tokens",),
-        "total_cache_read_tokens": ("gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens"),
-        "total_reasoning_tokens": ("gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens"),
-        "total_cache_write_tokens": ("gen_ai.usage.cache_creation.input_tokens",),
+        "input_tokens": ("gen_ai.usage.input_tokens",),
+        "output_tokens": ("gen_ai.usage.output_tokens",),
+        "cache_read_tokens": ("gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_read_input_tokens"),
+        "cache_write_tokens": ("gen_ai.usage.cache_creation.input_tokens",),
+        "reasoning_tokens": ("gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_tokens"),
     }
-    counts: dict[str, list[int | None]] = {name: [] for name in fields}
-    seen = set()
+    usage: list[StepMetrics] = []
+    seen: set[str | int] = set()
     for file in files:
         for event in _load_jsonl(Path(file)):
             if not isinstance(event, dict):
                 continue
             attrs = event.get("attributes")
-            if not isinstance(attrs, dict) or attrs.get("gen_ai.operation.name") not in {None, "chat"}:
-                continue
-            if not any(key in attrs for key in ("gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens")):
+            if not isinstance(attrs, dict) or attrs.get("gen_ai.operation.name") not in (None, "chat"):
                 continue
             span_id = event.get("span_id") or event.get("spanId")
+            if not isinstance(span_id, (str, int)):
+                span_id = None
             if span_id and span_id in seen:
                 continue
-            if span_id:
+            metrics = _metrics(
+                **{name: next((attrs[key] for key in keys if key in attrs), None) for name, keys in fields.items()}
+            )
+            if metrics is None:
+                continue
+            usage.append(metrics)
+            # A breakdown with neither parent total should not hide a later complete span.
+            if span_id and (metrics.input_tokens is not None or metrics.output_tokens is not None):
                 seen.add(span_id)
-            for name, keys in fields.items():
-                value = next((attrs[key] for key in keys if key in attrs), None)
-                counts[name].append(value)
-    return {name: _sum_tokens(*values) for name, values in counts.items()}
+    return usage
 
 
 def convert_file(
@@ -529,9 +529,21 @@ def convert_file(
     state = _convert_events(_read_copilot_cli_jsonl(Path(session_file)))
     if state is None:
         return None
-    totals = _stream_totals(state)
-    if telemetry_files:
-        totals.update({k: v for k, v in _telemetry_totals(telemetry_files).items() if v is not None})
+    cli_usage = list(state.call_metrics.values())
+    otel_usage = _telemetry_usage(telemetry_files)
+    totals: dict[str, Any] = _sum_usage(cli_usage)
+    if not cli_usage:
+        totals["total_output_tokens"] = state.message_output_tokens
+    totals.update({k: v for k, v in _sum_usage(otel_usage).items() if v is not None})
+    # A CLI usage event or OTel span does not always have a corresponding ATIF step.
+    withheld = {}
+    for source, usage in (("cli", cli_usage), ("otel", otel_usage)):
+        if parts := [
+            m.extensions[TOKENS_EXTENSION] for m in usage if m.extensions and TOKENS_EXTENSION in m.extensions
+        ]:
+            withheld[f"withheld_{source}_usage"] = parts
+    if withheld:
+        totals["extensions"] = {TOKENS_EXTENSION: withheld}
 
     default_model = next((s.model for s in state.steps if s.source == "agent" and s.model), None)
     return build_document(

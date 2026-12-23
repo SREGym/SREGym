@@ -59,7 +59,7 @@ from atif.v2 import (
 )
 
 from ._common import _stringify, _sum_tokens
-from ._v2 import build_document, timestamp, unique_id
+from ._v2 import build_document, timestamp, tool_name, unique_id
 
 logger = logging.getLogger(__name__)
 
@@ -282,7 +282,7 @@ def _convert(gemini_trajectory: dict[str, Any], trajectory_id: str | None) -> At
                 actions.append(
                     Action(
                         action_id=unique_id(raw_id or f"{AGENT_NAME}_call_{step_id}_{position}", used_ids),
-                        name=tc.get("name", "") or "",
+                        name=tool_name(tc.get("name")),
                         arguments=args if isinstance(args, dict) else ({} if not args else {"value": args}),
                         output=[ContentPart(type="text", text=output)] if output else [],
                     )
