@@ -64,6 +64,7 @@ CLI_DEFAULT_DB_PATH = Path("results") / DEFAULT_DB_PATH
 
 SCHEMA_VERSION = 4
 _TRACE_TABLES = {"documents", "trajectories", "steps", "actions"}
+_OLD_TRACE_TABLES = _TRACE_TABLES | {"tool_calls", "observation_results"}
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -270,10 +271,10 @@ def check_layout(conn: sqlite3.Connection, db_path: Path | str) -> bool:
         application_id == 0
         and 0 <= version < SCHEMA_VERSION
         and tables & {"tool_calls", "trajectories", "documents"}
-        and tables <= _TRACE_TABLES | {"tool_calls"}
+        and tables <= _OLD_TRACE_TABLES
     ):
         raise OldLayoutError(
-            f"{db_path} uses an old trace database layout. Run "
+            f"{db_path} uses an old trace database layout. Keep it as a backup. Run "
             "`python -m sregym.traces.store --db <new-db> ingest results/` to rebuild from the trajectory files."
         )
     raise InvalidTraceDatabase(f"{db_path} is not an initialized SREGym trace database.")

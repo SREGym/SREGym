@@ -387,11 +387,15 @@ def test_queries_use_readonly_connections(tmp_path, monkeypatch):
 def test_old_v1_database_is_refused_not_wiped(tmp_path):
     db = tmp_path / "traces.db"
     with sqlite3.connect(db) as conn:
-        conn.execute("CREATE TABLE tool_calls (id INTEGER PRIMARY KEY)")
+        # Every table in the layout previously created by main, not just tool_calls.
+        for table in ("trajectories", "steps", "tool_calls", "observation_results"):
+            conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
         conn.execute("INSERT INTO tool_calls DEFAULT VALUES")
 
+    original = db.read_bytes()
     with pytest.raises(store.OldLayoutError, match="rebuild from the trajectory files"):
         store.init_db(db)
+    assert db.read_bytes() == original
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0] == 1
 
