@@ -5,10 +5,16 @@ runs sit on different parts of an absolute time axis and cannot be overlaid.
 Everything else is bookkeeping.
 """
 
+import contextlib
 import csv
 import io
 import json
+import os
 import sqlite3
+import stat
+from functools import partial
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 import pytest
 from atif.v2 import (
@@ -156,6 +162,60 @@ def test_detail_exports_keep_subagents_separate_and_filter_by_run(tmp_path):
     assert all(row["action_count"] == 0 for row in _rows(db, "runs"))
 
 
+def test_subagent_keys_are_distinct_when_ids_contain_slashes(tmp_path):
+    db = tmp_path / "collision.db"
+    pairs = [("a/b", "c"), ("a", "b/c"), ("a%2Fb", "c")]
+    for root_id, child_id in pairs:
+        doc = _doc(root_id, [Step(step_id=1, source="agent")])
+        doc.trajectories.append(
+            TrajectoryWithSteps(
+                trajectory_id=child_id,
+                trajectory=Trajectory(parent_trajectory_id=root_id, agent=AgentMetadata(name="helper")),
+                steps=[Step(step_id=1, source="agent")],
+            )
+        )
+        store.upsert(doc, db)
+
+    keys = {
+        (row["root_trajectory_id"], row["trajectory_id"]): row["run_key"]
+        for row in _rows(db, "steps")
+        if row["root_trajectory_id"] != row["trajectory_id"]
+    }
+    assert set(keys) == set(pairs)
+    assert len(set(keys.values())) == len(pairs)
+
+
+def test_export_subagent_key_cannot_match_a_root_key(tmp_path):
+    db = tmp_path / "root-and-child.db"
+    doc = _doc("run1", [Step(step_id=1, source="agent")])
+    doc.trajectories.append(
+        TrajectoryWithSteps(
+            trajectory_id="abcd",
+            trajectory=Trajectory(parent_trajectory_id="run1", agent=AgentMetadata(name="helper")),
+            steps=[Step(step_id=1, source="agent")],
+        )
+    )
+    separate_root = build_document(
+        [Step(step_id=1, source="agent")],
+        agent=AgentMetadata(name="helper"),
+        trajectory_id="abcd",
+        extensions={atif_v2.SREGYM_EXTENSION: {"run": 1}},
+    )
+    store.upsert(doc, db)
+    store.upsert(separate_root, db)
+    rows_with_abcd = [row for row in _rows(db, "steps") if row["trajectory_id"] == "abcd"]
+    assert len(rows_with_abcd) == 2
+    assert len({row["run_key"] for row in rows_with_abcd}) == 2
+
+
+def test_run_keys_do_not_collide_for_shared_uuid_prefixes(tmp_path):
+    db = tmp_path / "run-key.db"
+    for tid in ("019f5e73-0010-7000-9000-000000000001", "019f5e73-0020-7000-9000-000000000002"):
+        store.upsert(_doc(tid, [Step(step_id=1, source="agent")]), db)
+    rows = _rows(db, "runs")
+    assert len({row["run_key"] for row in rows}) == len(rows) == 2
+
+
 def test_run_duration_spans_first_to_last_step(db):
     a = next(r for r in _rows(db, "runs") if r["trajectory_id"] == "traj-a")
     assert a["duration_s"] == pytest.approx(60.0)
@@ -220,6 +280,12 @@ def test_run_summary_counts_distinct_tools(db):
     assert a["distinct_action_count"] == 3
 
 
+def test_action_projection_does_not_read_tool_results(db):
+    with export._snapshot(db) as conn:
+        action, *_ = export._actions_for(conn, 1)
+    assert set(action.keys()) == {"seq", "name", "action_id", "errored", "arguments_json"}
+
+
 def test_filters_narrow_the_export(db):
     assert len(_rows(db, "runs", problem="wrong_selector")) == 2
     assert len(_rows(db, "runs", problem="nope")) == 0
@@ -251,6 +317,54 @@ def test_export_does_not_modify_the_database(db):
     for table in export.TABLES:
         list(export.iter_rows(db, table))
     assert db.read_bytes() == before
+
+
+@pytest.mark.parametrize("journal_mode", ["DELETE", "WAL"])
+def test_export_uses_one_snapshot_and_does_not_block_reingest(db, journal_mode):
+    with sqlite3.connect(db) as conn:
+        assert conn.execute(f"PRAGMA journal_mode = {journal_mode}").fetchone()[0] == journal_mode.lower()
+
+    replacement = _doc(
+        "traj-b",
+        [Step(step_id=1, source="agent", metrics=StepMetrics(input_tokens=999))],
+        problem="wrong_selector",
+        run=2,
+    )
+    with contextlib.closing(export.iter_rows(db, "runs")) as rows:
+        assert next(rows)["trajectory_id"] == "traj-a"
+        store.upsert(replacement, db)
+        (row,) = rows
+
+    assert (row["trajectory_id"], row["num_steps"], row["total_input_tokens"], row["duration_s"]) == (
+        "traj-b",
+        2,
+        110,
+        20.0,
+    )
+    fresh = next(row for row in _rows(db, "runs") if row["trajectory_id"] == "traj-b")
+    assert (fresh["num_steps"], fresh["total_input_tokens"]) == (1, 999)
+
+
+def test_snapshot_is_removed_when_export_iterator_closes(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(export, "TemporaryDirectory", partial(TemporaryDirectory, dir=tmp_path))
+    with contextlib.closing(export.iter_rows(db, "runs")) as rows:
+        assert next(rows)
+        assert len(list(tmp_path.glob("sregym-trace-export-*/snapshot.db"))) == 1
+    assert not list(tmp_path.glob("sregym-trace-export-*"))
+
+
+def test_snapshot_abandons_a_copy_that_keeps_restarting(monkeypatch):
+    ticks = iter((0, 1, 2, 3, 4, 5))
+    monkeypatch.setattr(export, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(export, "_SNAPSHOT_STALL_SECONDS", 3)
+
+    class RestartingBackup:
+        def backup(self, snapshot, *, pages, progress):
+            for remaining in (8, 4, 9, 8, 7):
+                progress(sqlite3.SQLITE_OK, remaining, 10)
+
+    with pytest.raises(TimeoutError, match="snapshot stalled"):
+        export._copy_snapshot(RestartingBackup(), None)
 
 
 @pytest.mark.parametrize("exit_mode", ["complete", "error", "early_close"])
@@ -286,11 +400,180 @@ def test_cli_writes_all_three_tables(db, tmp_path, capsys):
     assert export.main(["--db", str(db), "--out-dir", str(out)]) == 0
     for table in export.TABLES:
         assert (out / f"{table}.csv").exists()
+    assert len(list(csv.DictReader(io.StringIO((out / "runs.csv").read_text())))) == 2
+
+
+def test_export_preserves_group_and_acl_attributes(db, tmp_path):
+    if not hasattr(os, "listxattr"):
+        pytest.skip("requires xattr support")
+    out = tmp_path / "reports"
+    out.mkdir()
+    report = out / "runs.csv"
+    report.write_text("before\n")
+    group = next((group for group in os.getgroups() if group != os.getegid()), None)
+    if group is not None:
+        os.chown(report, -1, group)
+    report.chmod(0o640)
+    try:
+        os.setxattr(report, "user.trace-owner", b"test")
+    except OSError as exc:
+        pytest.skip(f"filesystem does not support test xattrs: {exc}")
+    original = report.stat()
+    assert export.main(["--db", str(db), "--out-dir", str(out), "--table", "runs"]) == 0
+    assert report.stat().st_gid == original.st_gid
+    assert stat.S_IMODE(report.stat().st_mode) == 0o640
+    assert os.getxattr(report, "user.trace-owner") == b"test"
+    assert report.read_text() != "before\n"
+
+
+def test_cli_refuses_to_replace_a_readonly_report(db, tmp_path, capsys):
+    old = tmp_path / "runs.csv"
+    old.write_text("protected report\n")
+    old.chmod(0o440)
+    original = old.stat()
+    with pytest.raises(SystemExit) as error:
+        export.main(["--db", str(db), "--out-dir", str(tmp_path)])
+    assert error.value.code == 2
+    assert "not owned and writable" in capsys.readouterr().err
+    assert old.read_text() == "protected report\n" and old.stat().st_ino == original.st_ino
+    assert not (tmp_path / "steps.csv").exists()
+
+
+@pytest.mark.parametrize("existing_first", [True, False], ids=["restore-old-file", "remove-new-file"])
+@pytest.mark.skipif(not hasattr(os, "listxattr"), reason="requires access metadata support to replace old reports")
+def test_cli_rolls_back_reports_when_publication_fails(db, tmp_path, monkeypatch, capsys, existing_first):
+    out = tmp_path / "reports"
+    out.mkdir()
+    runs = out / "runs.csv"
+    steps = out / "steps.csv"
+    if existing_first:
+        runs.write_text("previous runs\n")
+    steps.write_text("previous steps\n")
+    original = type(runs).replace
+
+    def fail_publishing_steps(self, target):
+        if target == steps:
+            raise PermissionError("steps publication failed")
+        return original(self, target)
+
+    monkeypatch.setattr(type(runs), "replace", fail_publishing_steps)
+    with pytest.raises(SystemExit) as error:
+        export.main(["--db", str(db), "--out-dir", str(out)])
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert "steps publication failed" in captured.err and not captured.out
+    assert (runs.read_text() if runs.exists() else None) == ("previous runs\n" if existing_first else None)
+    assert steps.read_text() == "previous steps\n"
+    assert not (out / "tools.csv").exists()
+    assert not list(out.glob(".trace-export-*"))
+
+
+def test_cli_uses_the_same_snapshot_for_all_three_tables(db, tmp_path, monkeypatch):
+    replacement = _doc(
+        "traj-a",
+        [Step(step_id=1, source="agent", actions=[Action(action_id="new", name="replacement-tool")])],
+        problem="wrong_selector",
+    )
+    original = export._steps_for
+    calls = 0
+
+    def reingest_after_runs(conn, root_id, trajectory_id):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            # The runs table read two trajectories. Change the DB as steps starts.
+            store.upsert(replacement, db)
+        return original(conn, root_id, trajectory_id)
+
+    monkeypatch.setattr(export, "_steps_for", reingest_after_runs)
+    assert export.main(["--db", str(db), "--out-dir", str(tmp_path)]) == 0
+    assert "replacement-tool" not in (tmp_path / "tools.csv").read_text()
+    steps = list(csv.DictReader(io.StringIO((tmp_path / "steps.csv").read_text())))
+    assert sum(row["trajectory_id"] == "traj-a" for row in steps) == 3
+    assert [r["name"] for r in _rows(db, "tools") if r["trajectory_id"] == "traj-a"] == ["replacement-tool"]
+
+
+def test_cli_keeps_existing_reports_if_a_later_table_fails(db, tmp_path, monkeypatch, capsys):
+    out_dir = tmp_path / "reports"
+    out_dir.mkdir()
+    old = {out_dir / f"{table}.csv": f"previous {table}\n" for table in export.TABLES}
+    for path, contents in old.items():
+        path.write_text(contents)
+    original = export._steps_for
+    calls = 0
+
+    def fail_after_runs(conn, root_id, trajectory_id):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise sqlite3.OperationalError("steps read failed")
+        return original(conn, root_id, trajectory_id)
+
+    monkeypatch.setattr(export, "_steps_for", fail_after_runs)
+    with pytest.raises(SystemExit) as error:
+        export.main(["--db", str(db), "--out-dir", str(out_dir)])
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert "steps read failed" in captured.err and not captured.out
+    assert set(out_dir.iterdir()) == set(old)
+    assert all(path.read_text() == contents for path, contents in old.items())
+
+
+def test_cli_does_not_publish_if_a_destination_is_a_directory(db, tmp_path, capsys):
+    out_dir = tmp_path / "reports"
+    out_dir.mkdir()
+    old = out_dir / "runs.csv"
+    old.write_text("previous runs\n")
+    (out_dir / "steps.csv").mkdir()
+
+    with pytest.raises(SystemExit) as error:
+        export.main(["--db", str(db), "--out-dir", str(out_dir)])
+    assert error.value.code == 2
+    assert "Output path is a directory" in capsys.readouterr().err
+    assert old.read_text() == "previous runs\n"
+    assert not (out_dir / "tools.csv").exists()
 
 
 def test_cli_rejects_a_missing_database(tmp_path):
     with pytest.raises(SystemExit):
         export.main(["--db", str(tmp_path / "nope.db"), "--out-dir", str(tmp_path)])
+
+
+@pytest.mark.parametrize("sql", ["", "CREATE TABLE unrelated (value TEXT)"], ids=["empty", "unrelated"])
+def test_cli_refuses_non_trace_databases_without_touching_output(tmp_path, capsys, sql):
+    db = tmp_path / "not-a-trace.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript(sql)
+    old_csv = tmp_path / "runs.csv"
+    old_csv.write_text("previous report\n")
+    for output in (["--out-dir", str(tmp_path)], ["--stdout", "--table", "runs"]):
+        with pytest.raises(SystemExit) as error:
+            export.main(["--db", str(db), *output])
+        assert error.value.code == 2
+        captured = capsys.readouterr()
+        assert "not an initialized SREGym trace database" in captured.err and not captured.out
+    assert old_csv.read_text() == "previous report\n"
+    assert not (tmp_path / "steps.csv").exists()
+
+
+def test_cli_reads_the_requested_database_when_its_path_contains_uri_characters(tmp_path):
+    db = tmp_path / "batch #5?local.db"
+    store.upsert(_doc("trace", [Step(step_id=1, source="agent")]), db)
+    assert export.main(["--db", str(db), "--out-dir", str(tmp_path)]) == 0
+    (row,) = csv.DictReader(io.StringIO((tmp_path / "runs.csv").read_text()))
+    assert row["trajectory_id"] == "trace"
+
+
+def test_cli_refuses_to_replace_the_input_database(tmp_path, capsys):
+    db = tmp_path / "runs.csv"
+    store.upsert(_doc("trace", [Step(step_id=1, source="agent")]), db)
+    before = db.read_bytes()
+
+    with pytest.raises(SystemExit) as error:
+        export.main(["--db", str(db), "--out-dir", str(tmp_path)])
+    assert error.value.code == 2
+    assert "Output path would replace the input database" in capsys.readouterr().err
+    assert db.read_bytes() == before
 
 
 @pytest.mark.parametrize("table", ["tool_calls", "trajectories"], ids=["v1", "early-v2"])
