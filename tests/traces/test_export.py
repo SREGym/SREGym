@@ -11,7 +11,16 @@ import json
 import sqlite3
 
 import pytest
-from atif.v2 import Action, AgentMetadata, ContentPart, ModelMetadata, Step, StepMetrics
+from atif.v2 import (
+    Action,
+    AgentMetadata,
+    ContentPart,
+    ModelMetadata,
+    Step,
+    StepMetrics,
+    Trajectory,
+    TrajectoryWithSteps,
+)
 
 from atif_converter.adapters._v2 import build_document
 from sregym.traces import atif_v2, export, store
@@ -105,6 +114,46 @@ def test_runs_table_has_one_row_per_trajectory(db):
     rows = _rows(db, "runs")
     assert len(rows) == 2
     assert {r["trajectory_id"] for r in rows} == {"traj-a", "traj-b"}
+
+
+def test_run_summary_does_not_count_a_subagent_as_an_attempt(tmp_path):
+    doc = _doc("run-a", [Step(step_id=1, source="agent")], problem="fault")
+    doc.trajectories.append(
+        TrajectoryWithSteps(
+            trajectory_id="worker",
+            trajectory=Trajectory(parent_trajectory_id="run-a", agent=AgentMetadata(name="helper")),
+            steps=[Step(step_id=1, source="agent")],
+        )
+    )
+    db = tmp_path / "traces.db"
+    store.upsert(doc, db)
+
+    assert _rows(db, "runs") == _rows(db, "runs", problem="fault")
+    assert [row["trajectory_id"] for row in _rows(db, "runs")] == ["run-a"]
+
+
+def test_detail_exports_keep_subagents_separate_and_filter_by_run(tmp_path):
+    db = tmp_path / "traces.db"
+    for root_id, problem, action in (("run-a", "fault-a", "search"), ("run-b", "fault-b", "inspect")):
+        doc = _doc(root_id, [Step(step_id=1, source="agent")], problem=problem)
+        doc.trajectories.append(
+            TrajectoryWithSteps(
+                trajectory_id="worker",
+                trajectory=Trajectory(parent_trajectory_id=root_id, agent=AgentMetadata(name="helper")),
+                steps=[Step(step_id=1, source="agent", actions=[Action(action_id="call-1", name=action)])],
+            )
+        )
+        store.upsert(doc, db)
+
+    child_steps = [row for row in _rows(db, "steps") if row["trajectory_id"] == "worker"]
+    assert {row["root_trajectory_id"]: row["action_names"] for row in child_steps} == {
+        "run-a": "search",
+        "run-b": "inspect",
+    }
+    assert len({row["run_key"] for row in child_steps}) == 2
+    (tool,) = _rows(db, "tools", problem="fault-a", agent="stratus", model="opus")
+    assert (tool["root_trajectory_id"], tool["trajectory_id"], tool["name"]) == ("run-a", "worker", "search")
+    assert all(row["action_count"] == 0 for row in _rows(db, "runs"))
 
 
 def test_run_duration_spans_first_to_last_step(db):
@@ -242,6 +291,26 @@ def test_cli_writes_all_three_tables(db, tmp_path, capsys):
 def test_cli_rejects_a_missing_database(tmp_path):
     with pytest.raises(SystemExit):
         export.main(["--db", str(tmp_path / "nope.db"), "--out-dir", str(tmp_path)])
+
+
+@pytest.mark.parametrize("table", ["tool_calls", "trajectories"], ids=["v1", "early-v2"])
+def test_cli_refuses_old_database_before_overwriting_exports(tmp_path, capsys, table):
+    db = tmp_path / "old.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY)")
+    before = db.read_bytes()
+    old_csv = tmp_path / "runs.csv"
+    old_csv.write_text("previous export\n")
+    for output in (["--out-dir", str(tmp_path)], ["--stdout", "--table", "runs"]):
+        with pytest.raises(SystemExit) as exc:
+            export.main(["--db", str(db), *output])
+        assert exc.value.code == 2
+        captured = capsys.readouterr()
+        assert "sregym.traces.store ingest" in captured.err
+        assert not captured.out
+    assert old_csv.read_text() == "previous export\n"
+    assert not (tmp_path / "steps.csv").exists()
+    assert db.read_bytes() == before
 
 
 def test_cli_exports_binary_json_from_the_real_store(tmp_path):

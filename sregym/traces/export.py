@@ -3,15 +3,13 @@
 Three tables, because they answer different questions:
 
 ``runs``
-    One row per trajectory. Totals and identity -- the table you sort to ask
-    "which runs were expensive / long / unsuccessful".
+    One row per benchmark attempt (root trajectory). Shows the identity,
+    duration and totals of the attempt.
 
 ``steps``
-    One row per step. The timeline. Carries ``offset_s`` and ``step_frac``,
-    which are what make runs comparable: absolute timestamps put two runs on
-    different parts of the x-axis, so overlaying them is meaningless. Offset
-    from each run's own first step puts them on top of each other, and the
-    fraction handles runs of different lengths.
+    One row per step, including subagent steps. Carries ``offset_s`` and ``step_frac``,
+    measured from each trajectory's first step so trajectories of different
+    lengths and start times can be compared.
 
 ``tools``
     One row per action (a tool call and its output), for asking how two runs
@@ -43,6 +41,8 @@ from collections.abc import Generator, Sequence
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
+
+from sregym.traces.store import OldLayoutError, check_layout
 
 logger = logging.getLogger("all.sregym.traces.export")
 
@@ -79,6 +79,7 @@ RUN_COLUMNS = (
 STEP_COLUMNS = (
     "run_key",
     "trajectory_id",
+    "root_trajectory_id",
     "step_id",
     "ts",
     "offset_s",
@@ -102,6 +103,7 @@ STEP_COLUMNS = (
 TOOL_COLUMNS = (
     "run_key",
     "trajectory_id",
+    "root_trajectory_id",
     "step_id",
     "offset_s",
     "seq",
@@ -147,33 +149,49 @@ def _run_key(row: sqlite3.Row) -> str:
         parts.append(str(row["batch"]))
     if row["run"] is not None:
         parts.append(f"run{row['run']}")
-    # Disambiguate repeats of an otherwise identical key.
-    parts.append((row["trajectory_id"] or "")[:8])
+    if row["trajectory_id"] == row["root_trajectory_id"]:
+        # Disambiguate repeats of an otherwise identical key.
+        parts.append(row["trajectory_id"][:8])
+    else:
+        # A subagent ID may appear in more than one run.
+        parts.extend((row["root_trajectory_id"], row["trajectory_id"]))
     return "/".join(parts)
 
 
 def _connect(db_path: Path | str) -> sqlite3.Connection:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    try:
+        check_layout(conn, db_path)
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 
 def _select_trajectories(
     conn: sqlite3.Connection,
     *,
+    include_subagents: bool,
     problem: str | None = None,
     agent: str | None = None,
     model: str | None = None,
 ) -> list[sqlite3.Row]:
-    sql = "SELECT * FROM trajectories"
-    clauses, params = [], []
+    sql = (
+        "SELECT t.* FROM trajectories AS t JOIN trajectories AS root "
+        "ON root.root_trajectory_id = t.root_trajectory_id AND root.trajectory_id = t.root_trajectory_id"
+    )
+    clauses = [] if include_subagents else ["t.trajectory_id = t.root_trajectory_id"]
+    params = []
     for column, value in (("problem_id", problem), ("agent_name", agent), ("model_name", model)):
         if value:
-            clauses.append(f"{column} = ?")
+            clauses.append(f"root.{column} = ?")
             params.append(value)
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
-    sql += " ORDER BY problem_id, agent_name, model_name, batch, run"
+    sql += (
+        " ORDER BY root.problem_id, root.agent_name, root.model_name, root.batch, root.run, t.root_trajectory_id, t.seq"
+    )
     return list(conn.execute(sql, params))
 
 
@@ -224,7 +242,7 @@ def iter_rows(
         raise ValueError(f"Unknown table {table!r}; expected one of {TABLES}")
 
     with closing(_connect(db_path)) as conn:
-        for traj in _select_trajectories(conn, **filters):
+        for traj in _select_trajectories(conn, include_subagents=table != "runs", **filters):
             key = _run_key(traj)
             steps = _steps_for(conn, traj["root_trajectory_id"], traj["trajectory_id"])
             times = [_parse_ts(s["start_time"]) for s in steps]
@@ -280,6 +298,7 @@ def iter_rows(
                     yield {
                         "run_key": key,
                         "trajectory_id": traj["trajectory_id"],
+                        "root_trajectory_id": traj["root_trajectory_id"],
                         "step_id": step["step_id"],
                         "ts": step["start_time"],
                         "offset_s": round(offset, 3) if offset is not None else None,
@@ -306,6 +325,7 @@ def iter_rows(
                         yield {
                             "run_key": key,
                             "trajectory_id": traj["trajectory_id"],
+                            "root_trajectory_id": traj["root_trajectory_id"],
                             "step_id": step["step_id"],
                             "offset_s": round(offset, 3) if offset is not None else None,
                             "seq": tool["seq"],
@@ -356,6 +376,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--stdout needs --table (one table per stream)")
     if not args.stdout and args.out_dir is None:
         parser.error("Pass --out-dir, or --stdout with --table")
+    try:
+        # Check before creating files or writing a CSV header to stdout.
+        with closing(_connect(args.db)):
+            pass
+    except OldLayoutError as exc:
+        parser.error(str(exc))
 
     delimiter = "\t" if args.format == "tsv" else ","
     filters = {"problem": args.problem, "agent": args.agent, "model": args.model}
