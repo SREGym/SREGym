@@ -11,9 +11,12 @@ import json
 import atif
 import pytest
 from atif.v2 import AgentMetadata, Step, StepMetrics
+from fastapi.testclient import TestClient
 
 from atif_converter import convert
 from atif_converter.adapters._v2 import TOKENS_EXTENSION, UNNAMED_TOOL, build_document
+from sregym.traces import atif_v2, export, postprocess, store
+from sregym.viewer.app import create_app
 
 
 def _errors(doc):
@@ -87,6 +90,72 @@ def test_stratus_usage_with_cache_but_no_input(tmp_path):
     event = {"type": "event", "stage": "diagnosis", "event_index": 0, "messages": [message]}
     path = _write(tmp_path, "p_stratus_agent_trajectory.jsonl", [event])
     assert _errors(convert(path, agent="stratus")) == []
+
+
+def test_withheld_step_counts_are_visible_and_do_not_inflate_totals(tmp_path):
+    run_dir = tmp_path / "batch" / "stratus" / "problem" / "run_1"
+    run_dir.mkdir(parents=True)
+    usage = [
+        {"output_tokens": 3, "input_token_details": {"cache_read": 9}},
+        {"input_tokens": 10, "output_tokens": 5, "input_token_details": {"cache_read": 5}},
+    ]
+    messages = [{"type": "AIMessage", "content": "step", "usage_metadata": counts} for counts in usage]
+    _write(run_dir, "p_stratus_agent_trajectory.jsonl", [{"type": "event", "stage": "diagnosis", "messages": messages}])
+    path = postprocess.write_trajectory(run_dir)
+    assert path is not None
+    doc = atif.load(path)
+    assert _errors(doc) == []
+    withheld = {"unpromoted_cache_read_tokens": 9}
+    assert doc.trajectories[0].steps[0].metrics.extensions[TOKENS_EXTENSION] == withheld
+
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert tid is not None
+    stored = store.get(tid, db)
+    first, second = stored.steps
+    assert first.metrics.cached_tokens is None
+    assert first.metrics.extra[TOKENS_EXTENSION] == withheld
+    assert second.metrics.cached_tokens == 5
+    (row,) = export.iter_rows(db, "runs")
+    assert row["total_cached_tokens"] == 5
+
+    app = create_app(path)
+    (run,) = app.state.catalog.runs()
+    with TestClient(app) as viewer:
+        response = viewer.get("/text", params={"run": run.key, "step": 1, "field": "metrics"})
+        assert response.status_code == 200
+        assert "unpromoted_cache_read_tokens" in response.text
+        assert viewer.get("/download", params={"run": run.key}).content == path.read_bytes()
+
+
+def test_withheld_reported_totals_are_visible_without_becoming_totals(tmp_path):
+    doc = build_document(
+        [Step(step_id=1, source="agent")],
+        agent=AgentMetadata(name="stratus"),
+        trajectory_id="trace",
+        totals={"total_input_tokens": 10, "total_cache_read_tokens": 50, "total_cost_usd": -1.25},
+    )
+    path = tmp_path / atif_v2.V2_FILENAME
+    atif_v2.write_v2(doc, path)
+    assert _errors(atif.load(path)) == []
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert tid is not None
+    final = store.get(tid, db).final_metrics
+    assert final.total_prompt_tokens == 10
+    assert final.total_cached_tokens is None
+    assert final.total_cost_usd is None
+    assert final.extra[TOKENS_EXTENSION] == {
+        "unpromoted_total_cache_read_tokens": 50,
+        "unpromoted_total_cost_usd": -1.25,
+    }
+    app = create_app(path)
+    (run,) = app.state.catalog.runs()
+    with TestClient(app) as viewer:
+        response = viewer.get("/", params={"run": run.key, "tab": "metadata"})
+        assert response.status_code == 200
+        assert "unpromoted_total_cache_read_tokens" in response.text
+        assert "unpromoted_total_cost_usd" in response.text
 
 
 @pytest.mark.parametrize(
