@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 
 import atif
+import pytest
 
 from atif_converter.adapters import claudecode
 from sregym.traces import convert, postprocess, store
@@ -46,7 +47,7 @@ def _assistant(msg_id: str, content: list[dict], *, ts: str, usage: dict | None 
     }
 
 
-def _tool_result(call_id: str, content: str, *, ts: str, is_error: bool = False) -> dict:
+def _tool_result(call_id: str, content: str | dict, *, ts: str, is_error: bool = False) -> dict:
     return {
         "type": "user",
         "uuid": f"u-{call_id}-{ts}",
@@ -67,7 +68,16 @@ def _tool_result(call_id: str, content: str, *, ts: str, is_error: bool = False)
     }
 
 
-def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path):
+@pytest.mark.parametrize(
+    "content",
+    [
+        "old log line: Submission received earlier",
+        {"message": "old log line: Submission received earlier"},
+        {"stdout": "Submission received"},
+    ],
+    ids=["text", "data-unrelated-message", "data-unrelated-field"],
+)
+def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path, content):
     # An agent greps a prior log that merely *contains* the phrase. This must
     # NOT be treated as a submission boundary (no structured envelope).
     run_dir = tmp_path / "results" / "b" / "claudecode" / "p_hotel_reservation" / "run_1"
@@ -80,7 +90,7 @@ def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path):
                 [{"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "grep x log"}}],
                 ts="2026-06-29T05:00:00.000Z",
             ),
-            _tool_result("c1", "old log line: Submission received earlier", ts="2026-06-29T05:00:01.000Z"),
+            _tool_result("c1", content, ts="2026-06-29T05:00:01.000Z"),
         ],
     )
     traj = convert.convert_run(run_dir)
@@ -88,7 +98,15 @@ def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path):
     assert "diagnosis_submitted_step" not in sregym_meta(traj)
 
 
-def test_real_submission_envelope_is_detected(tmp_path):
+@pytest.mark.parametrize(
+    ("content", "part_type"),
+    [
+        ('{"status":"200","message":"Submission received"}', "text"),
+        ({"status": "accepted", "message": "Submission received", "stage": "diagnosis"}, "data"),
+    ],
+    ids=["text", "data"],
+)
+def test_real_submission_envelope_is_detected(tmp_path, content, part_type):
     run_dir = tmp_path / "results" / "b" / "claudecode" / "p_hotel_reservation" / "run_1"
     run_dir.mkdir(parents=True)
     _write_session(
@@ -101,13 +119,19 @@ def test_real_submission_envelope_is_detected(tmp_path):
             ),
             _tool_result(
                 "c1",
-                '{"status":"200","message":"Submission received"}',
+                content,
                 ts="2026-06-29T05:00:01.000Z",
             ),
         ],
     )
-    traj = convert.convert_run(run_dir)
-    assert sregym_meta(traj)["diagnosis_submitted_step"] == 1
+    path = postprocess.write_trajectory(run_dir)
+    assert path is not None
+    doc = atif.load(path)
+    assert root_entry(doc).steps[0].actions[0].output[0].type == part_type
+    assert sregym_meta(doc)["diagnosis_submitted_step"] == 1
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    assert store.get(tid, db).extra["sregym"]["diagnosis_submitted_step"] == 1
 
 
 def test_no_submission_still_has_complete_sregym_meta(tmp_path):

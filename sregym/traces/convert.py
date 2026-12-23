@@ -263,6 +263,10 @@ def _read_result_json(run_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+def _is_submission_object(value: Any) -> bool:
+    return isinstance(value, dict) and any(value.get(key) == _SUBMISSION_MARKER for key in _SUBMISSION_RESPONSE_KEYS)
+
+
 def _is_submission_response(text: str) -> bool:
     """True if ``text`` contains a conductor submit-success response object.
 
@@ -279,9 +283,7 @@ def _is_submission_response(text: str) -> bool:
             obj = json.loads(match.group(0))
         except json.JSONDecodeError:
             continue
-        if not isinstance(obj, dict):
-            continue
-        if any(obj.get(key) == _SUBMISSION_MARKER for key in _SUBMISSION_RESPONSE_KEYS):
+        if _is_submission_object(obj):
             return True
     return False
 
@@ -298,7 +300,7 @@ def _find_diagnosis_submitted_step(doc: AtifTrajectoriesDocument) -> int | None:
     for step in root_entry(doc).steps:
         for action in step.actions or []:
             for part in action.output or []:
-                if part.text and _is_submission_response(part.text):
+                if _is_submission_object(part.data) or (part.text and _is_submission_response(part.text)):
                     return step.step_id
     return None
 
