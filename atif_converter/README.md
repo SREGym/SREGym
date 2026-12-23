@@ -1,9 +1,15 @@
 # Standalone ATIF converter
 
-This folder converts native coding-agent session files into validated Agent
-Trajectory Interchange Format (ATIF) v1.7 `Trajectory` objects. It is
-self-contained apart from its Pydantic v2 dependency and can be copied into
-another Python project without the rest of SREGym.
+This folder converts native coding-agent session files to validated Agent
+Trajectory Interchange Format (ATIF) v1.7 `Trajectory` objects. You can copy
+this folder into another project without the rest of SREGym.
+The converter requires Python 3.12 or later.
+
+In the Python environment for your project, install the ATIF SDK:
+
+```sh
+python -m pip install "atif[pydantic]==2.0.0"
+```
 
 ```python
 from atif_converter import convert
