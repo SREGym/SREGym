@@ -188,6 +188,7 @@ def build(theme):
             HEIGHT,
             centered_logo("coreweave.svg", 210, 49, replacements=(("currentColor", ink),)),
         ),
+        "meldhq": (HEIGHT, centered_logo(f"meldhq-{theme}.svg", 160, 55)),
         "washington": (HEIGHT, washington_logo(dark, ink, muted)),
         "illinois": (
             HEIGHT,
@@ -219,6 +220,7 @@ def build(theme):
         ),
         "brac": (HEIGHT, brac_logo(dark)),
         "lums": (HEIGHT, centered_logo(f"lums-{'white' if dark else 'color'}.png", 180, 67)),
+        "soongsil": (HEIGHT, centered_logo(f"soongsil-{theme}.png", 210, 44)),
     }
     output = ROOT / theme
     output.mkdir(exist_ok=True)
