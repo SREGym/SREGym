@@ -1,7 +1,7 @@
 """
 v2 rules the native adapters must keep even on odd input.
 
-v2 counts cache reads/writes inside ``input_tokens`` and reasoning inside
+v2 counts and costs can't be negative, and it counts cache reads/writes inside ``input_tokens`` and reasoning inside
 ``output_tokens``, and action names must be non-empty. The atif SDK's v1 upgrade
 used to guard these; the adapters now build v2 themselves.
 """
@@ -36,6 +36,8 @@ def _doc(**metrics):
         ),
         ({"output_tokens": 10, "reasoning_tokens": 15}, ["reasoning_tokens"]),
         ({"input_tokens": 100, "reasoning_tokens": 0}, ["reasoning_tokens"]),
+        ({"input_tokens": 10, "cost_usd": -1.0}, ["cost_usd"]),
+        ({"input_tokens": -5, "output_tokens": 3}, ["input_tokens"]),
     ],
 )
 def test_token_parts_that_do_not_fit_are_kept_aside(metrics, moved):

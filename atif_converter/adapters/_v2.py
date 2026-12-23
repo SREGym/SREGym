@@ -66,7 +66,7 @@ def _move_aside(metrics: Any, names: list[str]) -> None:
 
 def _keep_inclusive(metrics: Any, prefix: str = "") -> None:
     """
-    Move counts that don't fit inside their parent count to an extension.
+    Move counts that are negative or don't fit inside their parent count to an extension.
 
     v2 counts cache reads and writes as part of ``input_tokens`` and reasoning
     as part of ``output_tokens``, and needs the parent count whenever a part is
@@ -76,6 +76,14 @@ def _keep_inclusive(metrics: Any, prefix: str = "") -> None:
     """
     if metrics is None:
         return
+    # v2 counts and costs can't be negative. Keep a negative one aside too.
+    negative = [
+        name
+        for name in type(metrics).model_fields
+        if isinstance(value := getattr(metrics, name), int | float) and not isinstance(value, bool) and value < 0
+    ]
+    if negative:
+        _move_aside(metrics, negative)
     for parent, parts in (
         ("input_tokens", ["cache_read_tokens", "cache_write_tokens"]),
         ("output_tokens", ["reasoning_tokens"]),
@@ -91,7 +99,7 @@ def _keep_inclusive(metrics: Any, prefix: str = "") -> None:
 
 
 def keep_tokens_inclusive(doc: AtifTrajectoriesDocument) -> AtifTrajectoriesDocument:
-    """Apply v2's token rules (parts fit inside input and output) to every metrics copy in ``doc``"""
+    """Apply v2's token rules (no negatives, parts fit inside input and output) to every metrics copy in ``doc``"""
     for entry in doc.trajectories:
         for step in entry.steps:
             _keep_inclusive(step.metrics)
