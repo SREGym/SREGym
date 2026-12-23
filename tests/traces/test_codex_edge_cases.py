@@ -10,10 +10,11 @@ import json
 from pathlib import Path
 
 import atif
+import pytest
 from atif.v2.documents import AtifTrajectoriesDocument
 
 from atif_converter.adapters import codex
-from sregym.traces import convert
+from sregym.traces import convert, postprocess, store
 from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 
@@ -147,6 +148,59 @@ def _token_count(
 
 def _canonical_run_dir(tmp_path: Path) -> Path:
     return tmp_path / "results" / "b" / "codex" / "p_hotel_reservation" / "run_1"
+
+
+@pytest.mark.parametrize(
+    ("earlier_count", "reported", "expected"),
+    [
+        (False, {"input_tokens": 2100, "output_tokens": 320, "cached_input_tokens": 1040}, (2100, 320, 1040, None)),
+        (True, {"input_tokens": 160, "output_tokens": 27, "reasoning_output_tokens": 4}, (160, 27, None, 4)),
+        (False, {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}, (0, 0, 0, None)),
+        (False, {"input_tokens": True, "output_tokens": -1}, (60, 7, 0, 0)),
+        (False, {"input_tokens": 5, "cached_input_tokens": 6}, (60, 7, 0, 0)),
+        (False, None, (60, 7, 0, 0)),
+    ],
+    ids=["resumed", "two-counts-one-step", "zero", "malformed", "inconsistent", "no-cumulative-count"],
+)
+def test_final_metrics_use_reported_cumulative_usage(tmp_path, earlier_count, reported, expected):
+    run_dir = _canonical_run_dir(tmp_path)
+    events = [_session_meta(), _turn_context(), _turn_started(), _assistant_message("Inspecting.")]
+    if earlier_count:
+        events.append(_token_count(prompt=100, completion=20, total=120))
+    count = _token_count(prompt=60, completion=7, total=67)
+    count["payload"]["info"]["total_token_usage"] = reported
+    events.extend([count, {"type": "event_msg", "payload": {"type": "token_count", "info": None}}])
+    _write_session(run_dir, events)
+
+    path = postprocess.write_trajectory(run_dir)
+
+    assert path is not None
+    doc = atif.load(path)
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    root = root_entry(doc)
+    (session,) = doc.sessions
+    (preview,) = doc.meta.manifest.sessions
+    for final in (root.trajectory.final_metrics, session.session.final_metrics, preview.session.final_metrics):
+        assert (
+            final.total_input_tokens,
+            final.total_output_tokens,
+            final.total_cache_read_tokens,
+            final.total_reasoning_tokens,
+        ) == expected
+        assert final.total_steps == len(root.steps)
+    # Run totals must not overwrite the SDK's per-step counts.
+    assert root.steps[-1].metrics.input_tokens == 60
+
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    stored = store.get(tid, db)
+    final = stored.final_metrics
+    assert (
+        final.total_prompt_tokens,
+        final.total_completion_tokens,
+        final.total_cached_tokens,
+        (final.extra or {}).get("reasoning_tokens"),
+    ) == expected
 
 
 def test_no_sessions_returns_none(tmp_path):

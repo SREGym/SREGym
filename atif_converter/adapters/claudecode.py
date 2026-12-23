@@ -16,7 +16,8 @@ from typing import Any
 from atif.v2.documents import AtifTrajectoriesDocument
 
 from ._common import _load_jsonl
-from ._sdk import load_events, set_total_cost
+from ._sdk import load_events
+from ._v2 import set_reported_totals
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ def convert_files(
         events, SDK_FORMAT, agent_name="claudecode", trajectory_id=trajectory_id, filename=session_files[0].name
     )
     if total_cost_usd is not None:
-        set_total_cost(doc, total_cost_usd)
+        set_reported_totals(doc, {"total_cost_usd": total_cost_usd})
     return doc
 
 

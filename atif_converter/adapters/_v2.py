@@ -54,6 +54,29 @@ def unique_id(candidate: str, used: set[str]) -> str:
     return result
 
 
+def set_reported_totals(doc: AtifTrajectoriesDocument, totals: dict[str, Any]) -> None:
+    """Update run totals without changing steps or leaving manifest copies stale."""
+    root = root_entry(doc)
+    root_steps = len(root.steps)
+    session_steps = sum(len(entry.steps) for entry in doc.trajectories if entry.session_id == root.session_id)
+
+    def updated(metrics: FinalMetrics | None, total_steps: int) -> FinalMetrics:
+        return (metrics or FinalMetrics(total_steps=total_steps)).model_copy(update=totals)
+
+    root.trajectory.final_metrics = updated(root.trajectory.final_metrics, root_steps)
+    for record in doc.sessions:
+        if record.session_id == root.session_id:
+            record.session.final_metrics = updated(record.session.final_metrics, session_steps)
+    if (manifest := doc.meta.manifest) is not None:
+        for record in manifest.sessions:
+            if record.session_id == root.session_id:
+                record.session.final_metrics = updated(record.session.final_metrics, session_steps)
+        for record in manifest.trajectories:
+            # The lightweight trajectory preview can omit final metrics.
+            if record.trajectory_id == root.trajectory_id and record.trajectory.final_metrics is not None:
+                record.trajectory.final_metrics = updated(record.trajectory.final_metrics, root_steps)
+
+
 def build_document(
     steps: list[Step],
     *,
@@ -90,12 +113,5 @@ def build_document(
     if root.final_metrics is None:
         root.final_metrics = FinalMetrics(total_steps=len(steps))
     if totals:
-        holders = [root] + [record.session for record in doc.sessions]
-        if doc.meta.manifest is not None:
-            holders += [preview.session for preview in doc.meta.manifest.sessions]
-        for holder in holders:
-            if holder.final_metrics is None:
-                holder.final_metrics = FinalMetrics(total_steps=len(steps))
-            for name, value in totals.items():
-                setattr(holder.final_metrics, name, value)
+        set_reported_totals(doc, totals)
     return doc

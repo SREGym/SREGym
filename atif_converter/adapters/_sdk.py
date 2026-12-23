@@ -8,7 +8,7 @@ from typing import Any
 
 import atif.adapters
 from atif.adapters.protocol import ConvertOptions
-from atif.v2 import AtifTrajectoriesDocument, FinalMetrics
+from atif.v2 import AtifTrajectoriesDocument
 
 from ._v2 import root_entry
 
@@ -37,25 +37,3 @@ def load_events(
         if agent is not None:
             agent.name = agent_name
     return doc
-
-
-def set_total_cost(doc: AtifTrajectoriesDocument, total_cost_usd: float) -> None:
-    """Record a run's total cost on the root trajectory, its session and the manifest copies."""
-    root = root_entry(doc)
-    if root.trajectory.final_metrics is None:
-        root.trajectory.final_metrics = FinalMetrics(total_steps=len(root.steps))
-    root.trajectory.final_metrics.total_cost_usd = total_cost_usd
-
-    sessions = [record.session for record in doc.sessions if record.session_id == root.session_id]
-    manifest = doc.meta.manifest
-    if manifest is not None:
-        sessions += [p.session for p in manifest.sessions if p.session_id == root.session_id]
-        # The lightweight trajectory preview can omit final metrics.
-        for preview in manifest.trajectories:
-            if preview.trajectory_id == root.trajectory_id and preview.trajectory.final_metrics is not None:
-                preview.trajectory.final_metrics.total_cost_usd = total_cost_usd
-    session_steps = sum(len(entry.steps) for entry in doc.trajectories if entry.session_id == root.session_id)
-    for session in sessions:
-        if session.final_metrics is None:
-            session.final_metrics = FinalMetrics(total_steps=session_steps)
-        session.final_metrics.total_cost_usd = total_cost_usd
