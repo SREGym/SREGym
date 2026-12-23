@@ -248,7 +248,7 @@ def test_export_that_exceeds_read_limits_keeps_previous_file(tmp_path, monkeypat
     size = max(map(len, original.split(b"\n"))) if limit == "max_line_bytes" else len(original)
 
     with monkeypatch.context() as patch:
-        patch.setattr(atif_v2, "_READ_LIMITS", atif.ReadLimits(**{limit: size - 1}))
+        patch.setattr(atif_v2, "READ_LIMITS", atif.ReadLimits(**{limit: size - 1}))
         assert postprocess.write_trajectory(run_dir) is None
 
     assert f"{size - 1}-byte limit" in caplog.text

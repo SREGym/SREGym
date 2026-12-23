@@ -21,7 +21,7 @@ V2_FILENAME = "trajectory.atif.jsonl"
 SREGYM_EXTENSION = "org.sregym"
 RunOutcome = Literal["completed", "failed"]
 # A single result can take up most of the viewer's existing 64 MiB file budget.
-_READ_LIMITS = atif.ReadLimits(max_line_bytes=64 * 1024 * 1024)
+READ_LIMITS = atif.ReadLimits(max_line_bytes=64 * 1024 * 1024)
 
 
 def sregym_meta(doc: AtifTrajectoriesDocument) -> dict[str, Any]:
@@ -44,14 +44,14 @@ def set_outcome(doc: AtifTrajectoriesDocument, outcome: RunOutcome | None) -> No
 
 def write_v2(doc: AtifTrajectoriesDocument, path: Path) -> None:
     """Write atomically, within the size limits used by the readers."""
-    document_limit = min(_READ_LIMITS.max_document_bytes, _READ_LIMITS.max_total_bytes)
+    document_limit = min(READ_LIMITS.max_document_bytes, READ_LIMITS.max_total_bytes)
 
     def checked_records() -> Iterator[AtifRecord]:
         total = 0
         for line, record in enumerate(doc.to_records(), 1):
             size = len(atif.dump_record(record))
-            if size > _READ_LIMITS.max_line_bytes:
-                raise ValueError(f"ATIF record on line {line} exceeds the {_READ_LIMITS.max_line_bytes}-byte limit")
+            if size > READ_LIMITS.max_line_bytes:
+                raise ValueError(f"ATIF record on line {line} exceeds the {READ_LIMITS.max_line_bytes}-byte limit")
             total += size + 1  # The SDK adds a newline after each record.
             if total > document_limit:
                 raise ValueError(f"ATIF document exceeds the {document_limit}-byte limit")
@@ -67,7 +67,7 @@ def load_v2(path: Path) -> AtifTrajectoriesDocument:
     Raises ``ValueError`` or ``atif.AtifError`` when the file is invalid, is not
     a v2 trajectory document, or does not hold exactly one root trajectory.
     """
-    doc = atif.load(path, limits=_READ_LIMITS)
+    doc = atif.load(path, unknown="preserve", limits=READ_LIMITS)
     if not isinstance(doc, AtifTrajectoriesDocument):
         raise ValueError("Only ATIF v2 trajectory documents are supported.")
     for finding in atif.validate_document(doc):

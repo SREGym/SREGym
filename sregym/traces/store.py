@@ -13,9 +13,9 @@ Design:
   many actions (a tool call together with its output). The fields people query
   are typed columns; content, arguments, outputs and extensions are ``JSONB``
   columns (SQLite 3.45+ binary JSON).
-* Every other v2 field goes into a per-row ``rest`` JSONB column, so the store
-  is lossless without a column for each of v2's many optional fields. ``get()``
-  rebuilds the whole v2 document from the columns plus ``rest``.
+* Other v2 payload fields go into per-row ``rest`` columns. The document row
+  retains the original record envelopes and order. ``get()`` reconstructs ATIF
+  records from those envelopes and the indexed payloads.
 * Each file is a document. Its trajectory IDs are scoped to that document;
   a subagent ID from one file can also appear in another file.
 * Idempotent: re-ingesting replaces only the document identified by its root ID
@@ -44,6 +44,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 from typing import Any
 
 import atif
@@ -61,13 +62,14 @@ DEFAULT_DB_PATH = Path("traces.db")
 # ``--db`` flag.
 CLI_DEFAULT_DB_PATH = Path("results") / DEFAULT_DB_PATH
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     root_trajectory_id       TEXT NOT NULL PRIMARY KEY,
     schema_version           TEXT NOT NULL,
-    document                 JSONB NOT NULL   -- meta and sessions, without trajectories
+    source_path              TEXT,
+    document                 JSONB NOT NULL   -- ordered record envelopes, without step and trajectory payloads
 );
 
 CREATE TABLE IF NOT EXISTS trajectories (
@@ -226,6 +228,10 @@ class OldLayoutError(RuntimeError):
     """The database was built with an older layout and has to be rebuilt."""
 
 
+class SourceConflictError(ValueError):
+    """Two different input files assert the same root trajectory ID."""
+
+
 @dataclass(frozen=True)
 class TrajectorySummary:
     """Lightweight row view for listings (no full payload)."""
@@ -241,19 +247,22 @@ class TrajectorySummary:
     total_cost_usd: float | None
 
 
-def check_layout(conn: sqlite3.Connection, db_path: Path | str) -> None:
-    """Refuse a known older layout without modifying the database."""
+def check_layout(conn: sqlite3.Connection, db_path: Path | str) -> bool:
+    """Check the layout without modifying the database; return whether it exists."""
     tables = {
         row[0]
         for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('tool_calls', 'trajectories', 'documents')"
         )
     }
-    if "tool_calls" in tables or ("trajectories" in tables and "documents" not in tables):
+    initialized = "trajectories" in tables or "documents" in tables
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if "tool_calls" in tables or (initialized and (len(tables) != 2 or version != SCHEMA_VERSION)):
         raise OldLayoutError(
             f"{db_path} uses an old trace database layout. Delete it and run "
             "`python -m sregym.traces.store ingest results/` again to rebuild it from the trajectory files."
         )
+    return initialized
 
 
 @contextmanager
@@ -263,9 +272,8 @@ def connect(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connectio
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
-        check_layout(conn, db_path)
-        conn.executescript(_SCHEMA)
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        if not check_layout(conn, db_path):
+            conn.executescript(f"BEGIN IMMEDIATE;\n{_SCHEMA}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;")
         yield conn
         conn.commit()
     finally:
@@ -478,12 +486,40 @@ def _insert_action(conn: sqlite3.Connection, step_pk: int, seq: int, action: Act
     )
 
 
-def upsert(doc: AtifTrajectoriesDocument, db_path: Path | str = DEFAULT_DB_PATH) -> str:
-    """Insert or replace one v2 document (root and subagents); return the root id."""
+def _record_envelopes(doc: AtifTrajectoriesDocument) -> list[dict[str, Any]]:
+    """Preserve wire order and extras without duplicating indexed step or trajectory bodies."""
+    envelopes = []
+    for record in doc.to_records():
+        if record.type == "trajectory":
+            wire = record.model_dump(mode="json", exclude_none=True, exclude={"trajectory"})
+        elif record.type == "step":
+            wire = record.model_dump(mode="json", exclude_none=True, exclude={"step"})
+            wire["step"] = record.step.step_id
+        else:
+            wire = _model_json(record)
+        envelopes.append(wire)
+    return envelopes
+
+
+def upsert(
+    doc: AtifTrajectoriesDocument, db_path: Path | str = DEFAULT_DB_PATH, *, source_path: Path | None = None
+) -> str:
+    """Replace a document by root ID. File imports may only replace the same source path."""
     root = atif_v2.root_entry(doc)
-    document = _model_json(doc)
-    document.pop("trajectories", None)
+    source = str(source_path.resolve()) if source_path is not None else None
+    envelopes = _record_envelopes(doc)
     with connect(db_path) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if source is not None:
+            prior = conn.execute(
+                "SELECT source_path FROM documents WHERE root_trajectory_id = ?", (root.trajectory_id,)
+            ).fetchone()
+            if prior is not None and prior["source_path"] != source:
+                existing = prior["source_path"] or "a document without a file source"
+                raise SourceConflictError(
+                    f"Root trajectory ID {root.trajectory_id!r} already belongs to {existing}; "
+                    "give the new input a distinct root ID or use a different trace database."
+                )
         conn.execute("DELETE FROM documents WHERE root_trajectory_id = ?", (root.trajectory_id,))
         _insert(
             conn,
@@ -491,7 +527,8 @@ def upsert(doc: AtifTrajectoriesDocument, db_path: Path | str = DEFAULT_DB_PATH)
             {
                 "root_trajectory_id": root.trajectory_id,
                 "schema_version": doc.meta.schema_version,
-                "document": document,
+                "source_path": source,
+                "document": envelopes,
             },
         )
         for seq, entry in enumerate(doc.trajectories):
@@ -507,7 +544,11 @@ def ingest_trajectory_file(path: Path | str, db_path: Path | str = DEFAULT_DB_PA
     except (OSError, ValueError, atif.AtifError) as exc:
         logger.warning("Skipping %s: %s", path, exc)
         return None
-    return upsert(doc, db_path)
+    try:
+        return upsert(doc, db_path, source_path=path)
+    except SourceConflictError as exc:
+        logger.warning("Skipping %s: %s", path, exc)
+        return None
 
 
 def ingest_tree(root: Path | str, db_path: Path | str = DEFAULT_DB_PATH) -> list[str]:
@@ -560,6 +601,26 @@ def _build_entry(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     return entry
 
 
+def _restore_records(envelopes: list[dict[str, Any]], entries: dict[str, dict[str, Any]]) -> AtifTrajectoriesDocument:
+    steps = {
+        (trajectory_id, step["step_id"]): step for trajectory_id, entry in entries.items() for step in entry["steps"]
+    }
+    # Use the SDK reader to restore record metadata and order, without depending
+    # on its private attributes or buffering a second large copy in memory.
+    with SpooledTemporaryFile(max_size=8 * 1024 * 1024) as wire:
+        for envelope in envelopes:
+            if envelope["type"] == "trajectory":
+                envelope["trajectory"] = entries[envelope["trajectory_id"]]["trajectory"]
+            elif envelope["type"] == "step":
+                envelope["step"] = steps[(envelope["trajectory_id"], envelope["step"])]
+            wire.write(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n")
+        wire.seek(0)
+        doc = atif.load(wire, unknown="preserve", limits=atif_v2.READ_LIMITS)
+    if not isinstance(doc, AtifTrajectoriesDocument):
+        raise ValueError("Expected an ATIF trajectories document.")
+    return doc
+
+
 def get(
     trajectory_id: str, db_path: Path | str = DEFAULT_DB_PATH, *, root_trajectory_id: str | None = None
 ) -> AtifTrajectoriesDocument | None:
@@ -584,7 +645,7 @@ def get(
             raise ValueError(
                 f"Trajectory ID {trajectory_id!r} appears in multiple documents; specify root_trajectory_id."
             )
-        document = _load(
+        envelopes = _load(
             conn.execute(
                 "SELECT json(document) AS document FROM documents WHERE root_trajectory_id = ?", (root_id,)
             ).fetchone()["document"]
@@ -593,9 +654,8 @@ def get(
             _select("trajectories", _TRAJECTORY_COLUMNS) + " WHERE root_trajectory_id = ? ORDER BY seq",
             (root_id,),
         ).fetchall()
-        document = dict(document or {})
-        document["trajectories"] = [_build_entry(conn, row) for row in rows]
-    return AtifTrajectoriesDocument.model_validate(document)
+        entries = {row["trajectory_id"]: _build_entry(conn, row) for row in rows}
+    return _restore_records(envelopes, entries)
 
 
 # --- Query / stats ----------------------------------------------------------

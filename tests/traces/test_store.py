@@ -1,9 +1,11 @@
 """Tests for the SQLite ATIF v2 trajectory store."""
 
+import json
 import shutil
 import sqlite3
 from pathlib import Path
 
+import atif
 import pytest
 from atif.v2 import (
     Action,
@@ -118,6 +120,29 @@ def test_sample_round_trips(tmp_path):
     doc = _sample()
     assert store.upsert(doc, db) == "t1"
     assert _json(store.get("t1", db)) == _json(doc)
+
+
+def test_round_trip_preserves_native_wire_envelopes(tmp_path):
+    doc = build_document(
+        [Step(step_id=1, source="agent")],
+        agent=AgentMetadata(name="test"),
+        trajectory_id="root",
+        session_id="session",
+    )
+    rows = [json.loads(line) for line in atif.dumps(doc).splitlines()]
+    rows[0]["meta"]["schema_version"] = "ATIF-v2.1"
+    for record in rows:
+        if record["type"] in {"meta", "trajectory", "step"}:
+            record["future_field"] = record["type"]
+        if record["type"] == "step":
+            del record["session_id"]
+    rows.insert(-1, {"type": "future-marker", "note": "before the step"})
+    source = tmp_path / atif_v2.V2_FILENAME
+    source.write_text("".join(json.dumps(record) + "\n" for record in rows))
+    expected = atif_v2.load_v2(source)
+    db = tmp_path / "traces.db"
+    key = store.ingest_trajectory_file(source, db)
+    assert atif.dumps(store.get(key, db)) == atif.dumps(expected)
 
 
 def test_columns_hold_v2_values(tmp_path):
@@ -266,6 +291,23 @@ def test_ingest_tree_walks_and_skips_bad(tmp_path):
 
     assert store.ingest_tree(results, db) == ["g1"]
     assert store.stats(db)["total"] == 1
+
+
+def test_file_import_rejects_same_root_from_another_source(tmp_path, caplog):
+    results = tmp_path / "results"
+    first = results / "run_1" / atif_v2.V2_FILENAME
+    second = results / "run_2" / atif_v2.V2_FILENAME
+    for path, problem in ((first, "before"), (second, "collision")):
+        path.parent.mkdir(parents=True)
+        atif_v2.write_v2(_sample("copilot-cli", problem_id=problem), path)
+    db = tmp_path / "traces.db"
+    assert store.ingest_tree(results, db) == ["copilot-cli"]
+    assert "already belongs to" in caplog.text
+    assert store.query(db_path=db)[0].problem_id == "before"
+
+    atif_v2.write_v2(_sample("copilot-cli", problem_id="rerun"), first)
+    assert store.ingest_trajectory_file(first, db) == "copilot-cli"
+    assert store.query(db_path=db)[0].problem_id == "rerun"
 
 
 def test_old_v1_database_is_refused_not_wiped(tmp_path):
