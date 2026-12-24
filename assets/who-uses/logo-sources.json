@@ -50,5 +50,11 @@
   "soongsil-dark.png": "https://ssu.ac.kr/wp-content/themes/SSUMainSiteV2/assets/images/renewal/logo_renewal_white.png (official dark-background signature)",
   "meldhq-mark.svg": "https://meldhq.net/meldhq-mark.svg (official symbol)",
   "meldhq-light.svg": "Official header lockup from https://meldhq.net/: symbol plus DM Sans from https://meldhq.net/assets/fonts/dm-sans-latin.woff2; lettering outlined with weight 600 for Meld, 400 for HQ, and -1.3px tracking per https://meldhq.net/website.css; dark colors for light backgrounds",
-  "meldhq-dark.svg": "Same outlined official header lockup as meldhq-light.svg, preserving header colors #f0ece3, #eef1e9 and #d1d9ce"
+  "meldhq-dark.svg": "Same outlined official header lockup as meldhq-light.svg, preserving header colors #f0ece3, #eef1e9 and #d1d9ce",
+  "palo-alto-networks.svg": "https://www.paloaltonetworks.com/etc/clientlibs/clean/imgs/pan-logo-dark.svg (official blog logo; orange symbol preserved, dark wordmark changed to light for dark backgrounds)",
+  "stackgen.svg": "https://cdn.prod.website-files.com/6a9e4284785d2056b50485c0/6a9f261a80b83993dfae64a2_Group.svg (official header and footer wordmark at https://stackgen.com/; original cream and white fills preserved on dark backgrounds, dark fills used on light backgrounds)",
+  "redhat-light.svg": "https://www.redhat.com/cms/managed-files/Brand_Standars-Red_Hat-_color_on-white.svg (official horizontal logo; example background rectangle removed and outer canvas trimmed; logo paths and colors unchanged)",
+  "redhat-dark.svg": "https://www.redhat.com/rhdc/managed-files/Brand_Standars-Red_Hat-_color_on-black.svg (official horizontal logo; example background rectangle removed and outer canvas trimmed; logo paths and colors unchanged)",
+  "talkops-original.svg": "https://talkops.ai/img/talkops-logo-dark.svg (official header logo, unchanged)",
+  "talkops.svg": "Official TalkOps header logo with Inter weight 700 and 500 text outlined. Fonts linked by https://talkops.ai/assets/css/styles.cd5c184b.css from https://fonts.googleapis.com/; logo geometry and colors preserved. Dark text used only in the prepared light-theme PNG."
 }
