@@ -14,33 +14,93 @@ class ProviderEndpoint:
     default_url: str | None = None
     environment_variables: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
+    variable_prefixes: tuple[str, ...] = ()  # host variables forwarded to an agent that uses this provider
 
+
+# Gemini models run through either Google API, and both read the GOOGLE_ variables.
+GOOGLE_VARIABLE_PREFIXES = ("GEMINI_", "GOOGLE_", "VERTEX")
 
 # Keep a provider's default, configuration keys, and model aliases together.
 # Providers without a default use the explicit authentication flows below.
 PROVIDERS = {
-    "anthropic": ProviderEndpoint("https://api.anthropic.com", ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE")),
-    "deepseek": ProviderEndpoint("https://api.deepseek.com", ("DEEPSEEK_API_BASE",)),
-    "gemini": ProviderEndpoint(
-        "https://generativelanguage.googleapis.com", ("GEMINI_API_BASE",), ("google", "google_ai_studio")
+    "anthropic": ProviderEndpoint(
+        "https://api.anthropic.com",
+        ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_BASE"),
+        ("anthropic_text",),
+        ("ANTHROPIC_",),
     ),
-    "groq": ProviderEndpoint("https://api.groq.com", ("GROQ_API_BASE",)),
-    "huggingface": ProviderEndpoint("https://router.huggingface.co", ("HF_ENDPOINT",)),
-    "mistral": ProviderEndpoint("https://api.mistral.ai", ("MISTRAL_API_BASE",)),
-    "moonshot": ProviderEndpoint("https://api.moonshot.ai", ("MOONSHOT_API_BASE",)),
-    "openai": ProviderEndpoint("https://api.openai.com", ("OPENAI_API_BASE", "OPENAI_BASE_URL")),
-    "openrouter": ProviderEndpoint("https://openrouter.ai", ("OPENROUTER_API_BASE",)),
-    "xai": ProviderEndpoint("https://api.x.ai", ("XAI_API_BASE",)),
-    "zai-coding-plan": ProviderEndpoint("https://api.z.ai", ("ZAI_API_BASE",), ("zai", "zhipu")),
-    "bedrock": ProviderEndpoint(aliases=("amazon-bedrock",)),
-    "vertex": ProviderEndpoint(aliases=("vertex_ai",)),
-    "azure": ProviderEndpoint(),
-    "watsonx": ProviderEndpoint(),
+    "claude-code": ProviderEndpoint(variable_prefixes=("ANTHROPIC_", "CLAUDE_CODE_")),
+    "deepseek": ProviderEndpoint("https://api.deepseek.com", ("DEEPSEEK_API_BASE",), variable_prefixes=("DEEPSEEK_",)),
+    "gemini": ProviderEndpoint(
+        "https://generativelanguage.googleapis.com",
+        ("GEMINI_API_BASE",),
+        ("google", "google_ai_studio"),
+        GOOGLE_VARIABLE_PREFIXES,
+    ),
+    "groq": ProviderEndpoint("https://api.groq.com", ("GROQ_API_BASE",), variable_prefixes=("GROQ_",)),
+    "huggingface": ProviderEndpoint("https://router.huggingface.co", ("HF_ENDPOINT",), variable_prefixes=("HF_",)),
+    "mistral": ProviderEndpoint("https://api.mistral.ai", ("MISTRAL_API_BASE",), variable_prefixes=("MISTRAL_",)),
+    "moonshot": ProviderEndpoint("https://api.moonshot.ai", ("MOONSHOT_API_BASE",), variable_prefixes=("MOONSHOT_",)),
+    "openai": ProviderEndpoint(
+        "https://api.openai.com",
+        ("OPENAI_API_BASE", "OPENAI_BASE_URL"),
+        ("text-completion-openai",),
+        ("OPENAI_",),
+    ),
+    "openrouter": ProviderEndpoint(
+        "https://openrouter.ai", ("OPENROUTER_API_BASE",), variable_prefixes=("OPENROUTER_",)
+    ),
+    "xai": ProviderEndpoint("https://api.x.ai", ("XAI_API_BASE",), variable_prefixes=("XAI_",)),
+    "zai-coding-plan": ProviderEndpoint(
+        "https://api.z.ai", ("ZAI_API_BASE",), ("zai", "zhipu"), ("ZAI_", "GLM_", "ZHIPU_")
+    ),
+    "bedrock": ProviderEndpoint(aliases=("amazon-bedrock",), variable_prefixes=("AWS_",)),
+    "vertex": ProviderEndpoint(aliases=("vertex_ai", "vertex_ai_beta"), variable_prefixes=GOOGLE_VARIABLE_PREFIXES),
+    "azure": ProviderEndpoint(aliases=("azure_text",), variable_prefixes=("AZURE_",)),
+    "watsonx": ProviderEndpoint(aliases=("watsonx_text",), variable_prefixes=("WATSONX_", "WX_", "WML_")),
     "custom": ProviderEndpoint(aliases=("custom_openai", "ollama", "ollama_chat")),
-    "github-copilot": ProviderEndpoint("https://api.githubcopilot.com"),
-    "llama": ProviderEndpoint("https://api.llama.com"),
+    "github-copilot": ProviderEndpoint("https://api.githubcopilot.com", variable_prefixes=("COPILOT_", "GITHUB_")),
+    "llama": ProviderEndpoint("https://api.llama.com", aliases=("meta_llama",), variable_prefixes=("LLAMA_",)),
     "opencode": ProviderEndpoint("https://opencode.ai"),
+    "cursor": ProviderEndpoint(variable_prefixes=("CURSOR_",)),
 }
+
+# Agent CLIs that talk to one provider whatever the model is called.
+AGENT_PROVIDERS = {
+    "claudecode": "claude-code",
+    "claudecode_radar": "claude-code",
+    "codex": "openai",
+    "copilot": "github-copilot",
+    "cursor": "cursor",
+    "gemini": "gemini",
+}
+
+
+def agent_provider(agent: str, model: str, environment: Mapping[str, str]) -> str:
+    """Return the PROVIDERS entry whose credentials this agent needs, or raise ValueError if unknown."""
+    agent = agent.casefold()
+    if agent in {"codex", "claudecode"} and is_bedrock_model(model):
+        return "bedrock"
+    if agent in {"autosubmit", "debug"} or (agent == "opencode" and model.casefold().startswith("local/")):
+        return "custom"
+    provider = AGENT_PROVIDERS.get(agent) or _provider_from_model(model)
+    if provider == "custom" and model.casefold().startswith("custom_openai/"):
+        provider = "openai"  # LiteLLM falls back to OPENAI_API_KEY for these
+    # These agents send AGENT_API_KEY to AGENT_API_BASE, so the vendor's own key on the host is not theirs.
+    if (
+        provider in {"openai", "anthropic"}
+        and agent in {"codex", "stratus", "mini-sre"}
+        and _first_value(environment, "AGENT_API_BASE")
+        and _first_value(environment, "AGENT_API_KEY")
+    ):
+        return "custom"
+    return provider
+
+
+def is_provider_variable(name: str, provider: str | None = None) -> bool:
+    """Whether an environment variable belongs to the given provider, or to any provider."""
+    providers = PROVIDERS.values() if provider is None else (PROVIDERS[provider],)
+    return any(name.startswith(item.variable_prefixes) for item in providers)
 
 
 def provider_endpoint_rules(
@@ -114,7 +174,7 @@ def _provider_from_model(model: str) -> str:
         return "gemini"
     if normalized.startswith("deepseek"):
         return "deepseek"
-    if normalized.startswith(("gpt-", "o1", "o3", "o4", "ft:")):
+    if normalized.startswith(("gpt-", "chatgpt-", "codex-", "o1", "o3", "o4", "ft:")):
         return "openai"
     raise ValueError(
         f"Filtered internet access cannot determine the provider for model '{model}'. "

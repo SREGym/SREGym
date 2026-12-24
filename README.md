@@ -328,6 +328,8 @@ Set the required environment variable for your provider before running:
 | AWS Bedrock | `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `AWS_PROFILE`, `AWS_DEFAULT_REGION` |
 | Azure | `azure/gpt-4o` | `AZURE_API_KEY`, `AZURE_API_BASE`, `AZURE_API_VERSION` |
 
+SREGym forwards only the environment variables of the provider that the agent uses into the agent container. To pass another one, set it in the agent's `kickoff_env` in `agents.yaml`. A Codex login in `~/.codex/auth.json` is still mounted for every agent.
+
 #### Local LLMs
 
 SREGym supports local models through Ollama and OpenAI-compatible servers such as vLLM and LM Studio. The examples below use Ollama.
