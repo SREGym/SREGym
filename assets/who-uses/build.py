@@ -189,6 +189,38 @@ def build(theme):
             centered_logo("coreweave.svg", 210, 49, replacements=(("currentColor", ink),)),
         ),
         "meldhq": (HEIGHT, centered_logo(f"meldhq-{theme}.svg", 160, 55)),
+        "palo-alto-networks": (
+            HEIGHT,
+            centered_logo(
+                "palo-alto-networks.svg",
+                210,
+                40,
+                replacements=(("#141414", "#f0f6fc"),) if dark else (),
+            ),
+        ),
+        "stackgen": (
+            HEIGHT,
+            centered_logo(
+                "stackgen.svg",
+                205,
+                42,
+                replacements=()
+                if dark
+                else (("#F1EAE0", ink), ('fill="white"', f'fill="{ink}"')),
+            ),
+        ),
+        "redhat": (HEIGHT, centered_logo(f"redhat-{theme}.svg", 190, 50)),
+        "talkops": (
+            HEIGHT,
+            centered_logo(
+                "talkops.svg",
+                210,
+                55,
+                replacements=()
+                if dark
+                else (("#FFFFFF", ink), ("#F3F4F6", muted)),
+            ),
+        ),
         "washington": (HEIGHT, washington_logo(dark, ink, muted)),
         "illinois": (
             HEIGHT,
