@@ -133,3 +133,53 @@ def test_missing_aws_dir_mounts_nothing(tmp_path, monkeypatch):
     runner = make_runner()
 
     assert aws_mounts(runner._build_base_docker_args()) == []
+
+
+def _write_codex_subscription_auth(codex_dir):
+    codex_dir.mkdir(parents=True, exist_ok=True)
+    (codex_dir / "auth.json").write_text('{"tokens": {"access_token": "tok"}}')
+
+
+def _codex_filtered_runner():
+    return ContainerRunner(
+        ContainerConfig(
+            internet_policy=InternetPolicy.from_mode("filtered", agent_name="codex"),
+        )
+    )
+
+
+def test_codex_network_rules_ignore_home_codex_when_codex_home_is_empty(tmp_path, monkeypatch):
+    home_codex = tmp_path / ".codex"
+    empty_codex = tmp_path / "empty-codex"
+    empty_codex.mkdir()
+    _write_codex_subscription_auth(home_codex)
+    monkeypatch.setattr("sregym.service.container_runner.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(empty_codex))
+
+    hosts = {rule.host for rule in _codex_filtered_runner()._configured_egress_rules({})}
+    assert "api.openai.com" in hosts
+    assert "chatgpt.com" not in hosts
+    assert "auth.openai.com" not in hosts
+
+
+def test_codex_network_rules_use_codex_home_when_set(tmp_path, monkeypatch):
+    custom_codex = tmp_path / "custom-codex"
+    _write_codex_subscription_auth(custom_codex)
+    monkeypatch.setattr("sregym.service.container_runner.Path.home", lambda: tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(custom_codex))
+
+    hosts = {rule.host for rule in _codex_filtered_runner()._configured_egress_rules({})}
+    assert "chatgpt.com" in hosts
+    assert "auth.openai.com" in hosts
+    assert "api.openai.com" not in hosts
+
+
+def test_codex_network_rules_fall_back_to_home_codex_when_unset(tmp_path, monkeypatch):
+    _write_codex_subscription_auth(tmp_path / ".codex")
+    monkeypatch.setattr("sregym.service.container_runner.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    hosts = {rule.host for rule in _codex_filtered_runner()._configured_egress_rules({})}
+    assert "chatgpt.com" in hosts
+    assert "auth.openai.com" in hosts
+    assert "api.openai.com" not in hosts
