@@ -1,4 +1,4 @@
-"""Stratus -> ATIF v1.7 adapter.
+"""Stratus -> ATIF v2 adapter.
 
 Stratus is SREGym's own LangGraph agent, so \u2014 unlike claudecode/codex/opencode/
 copilot \u2014 there is **no Harbor converter to port**. This adapter is bespoke,
@@ -22,7 +22,7 @@ Key facts (confirmed against a real run):
   convert only that, per stage (iterating every snapshot would duplicate).
 - **Stages are sequential phases** (``diagnosis``, ``mitigation_attempt_0``, ...).
   We concatenate them into one ATIF trajectory and record per-stage boundaries
-  under ``extra.stratus.stages``.
+  in the ``org.sregym.stratus`` extension (``stages``).
 - **Messages** are LangChain-serialized: ``type`` is the class name
   (``SystemMessage`` / ``HumanMessage`` / ``AIMessage`` / ``ToolMessage``),
   ``content`` is the text, ``AIMessage.tool_calls`` = ``[{name, args, id}]``.
@@ -31,8 +31,8 @@ Key facts (confirmed against a real run):
   **positional** matching (the N ToolMessages after an AIMessage map to its N
   tool_calls in order).
 - **Token usage**: ``AIMessage.usage_metadata`` (input/output/total tokens) is
-  serialized post-fix and mapped to ATIF ``Metrics``; absent on older runs
-  (metrics simply omitted).
+  serialized post-fix and mapped to ATIF ``StepMetrics`` (cache-write and
+  reasoning tokens included); absent on older runs (metrics simply omitted).
 """
 
 from __future__ import annotations
@@ -41,56 +41,48 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from atif.v1 import (
-    Agent,
-    FinalMetrics,
-    Metrics,
-    Observation,
-    ObservationResult,
-    Step,
-    ToolCall,
-    Trajectory,
-)
+from atif.v2 import Action, AgentMetadata, AtifTrajectoriesDocument, ContentPart, ModelMetadata, Step, StepMetrics
 
-from ._common import TOKEN_METRICS_VERSION, _load_jsonl, _stringify, _sum_tokens
+from ._common import _load_jsonl, _stringify
+from ._v2 import build_document, tool_name, unique_id
 
 logger = logging.getLogger(__name__)
 
 AGENT_NAME = "stratus"
+# Stage boundaries and submission flags. Tool-result names live here too.
+STRATUS_EXTENSION = "org.sregym.stratus"
 
 
 # --------------------------------------------------------------------------- #
 # metrics
 # --------------------------------------------------------------------------- #
-def _metrics_from_usage(usage: dict[str, Any] | None, resp_meta: dict[str, Any] | None) -> Metrics | None:
-    """Map a LangChain ``usage_metadata`` dict to ATIF ``Metrics`` (or None)."""
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _metrics_from_usage(usage: dict[str, Any] | None) -> StepMetrics | None:
+    """Map a LangChain ``usage_metadata`` dict to ATIF ``StepMetrics`` (or None)."""
     if not isinstance(usage, dict) or not usage:
         return None
-    input_tokens = usage.get("input_tokens")
-    output_tokens = usage.get("output_tokens")
-    cached = None
     details = usage.get("input_token_details")
-    if isinstance(details, dict):
-        cached = details.get("cache_read")
-    extra: dict[str, Any] = {}
-    if isinstance(details, dict) and details.get("cache_creation") is not None:
-        extra["cache_write_tokens"] = details["cache_creation"]
+    details = details if isinstance(details, dict) else {}
     output_details = usage.get("output_token_details")
-    if isinstance(output_details, dict) and output_details.get("reasoning") is not None:
-        extra["reasoning_tokens"] = output_details["reasoning"]
-    if resp_meta:
-        # Keep model/cost breadcrumbs if the provider reported them.
-        for key in ("model_name", "model", "finish_reason"):
-            if resp_meta.get(key) is not None:
-                extra[key] = resp_meta[key]
-    if input_tokens is None and output_tokens is None and cached is None:
+    output_details = output_details if isinstance(output_details, dict) else {}
+    counts = {
+        "input_tokens": _int_or_none(usage.get("input_tokens")),
+        "output_tokens": _int_or_none(usage.get("output_tokens")),
+        "cache_read_tokens": _int_or_none(details.get("cache_read")),
+        "cache_write_tokens": _int_or_none(details.get("cache_creation")),
+        "reasoning_tokens": _int_or_none(output_details.get("reasoning")),
+    }
+    return StepMetrics(**counts) if any(value is not None for value in counts.values()) else None
+
+
+def _model_from_response(resp_meta: dict[str, Any] | None) -> ModelMetadata | None:
+    if not isinstance(resp_meta, dict):
         return None
-    return Metrics(
-        prompt_tokens=input_tokens,
-        completion_tokens=output_tokens,
-        cached_tokens=cached,
-        extra=extra or None,
-    )
+    name = resp_meta.get("model_name") or resp_meta.get("model")
+    return ModelMetadata(name=name) if isinstance(name, str) and name else None
 
 
 # --------------------------------------------------------------------------- #
@@ -112,39 +104,47 @@ def _msg_text(msg: dict[str, Any]) -> str:
     return _stringify(content)
 
 
-def _tool_calls_from_ai(msg: dict[str, Any]) -> list[ToolCall]:
-    """Extract ATIF ToolCalls from a serialized AIMessage."""
-    calls: list[ToolCall] = []
+def _text_content(text: str) -> list[ContentPart]:
+    return [ContentPart(type="text", text=text)] if text else []
+
+
+def _tool_match_key(value: Any) -> str | int | None:
+    """Match string and integer IDs without conflating 1, "1", and true."""
+    if type(value) is int or (isinstance(value, str) and value):
+        return value
+    return None
+
+
+def _actions_from_ai(msg: dict[str, Any], used_ids: set[str]) -> list[Action]:
+    """Extract ATIF actions from a serialized AIMessage's ``tool_calls``."""
+    actions: list[Action] = []
     for i, tc in enumerate(msg.get("tool_calls") or []):
         if not isinstance(tc, dict):
             continue
-        call_id = tc.get("id") or f"stratus_call_{i}"
+        raw_id = tc.get("id")
+        call_id = raw_id if isinstance(raw_id, str) and raw_id else f"stratus_call_{i}"
+        # Generated ids repeat per message, so make each one unique.
         args = tc.get("args")
         if not isinstance(args, dict):
             args = {} if args is None else {"value": args}
-        calls.append(
-            ToolCall(
-                tool_call_id=call_id,
-                function_name=tc.get("name") or "",
-                arguments=args,
-            )
-        )
-    return calls
+        actions.append(Action(action_id=unique_id(call_id, used_ids), name=tool_name(tc.get("name")), arguments=args))
+    return actions
 
 
-def _convert_messages(messages: list[dict[str, Any]], start_step_id: int) -> tuple[list[Step], int]:
-    """Convert a stage's serialized messages into ATIF steps.
+def _convert_messages(messages: list[dict[str, Any]], start_step_id: int, used_ids: set[str]) -> tuple[list[Step], int]:
+    """
+    Convert a stage's serialized messages into ATIF steps.
 
-    Tool results are attached to the issuing agent step by ``tool_call_id`` when
-    present, else positionally (fills the most recent agent step's unmatched
-    tool-call slots in order). Returns (steps, next_step_id).
+    Tool results become the output of the issuing action, matched by
+    ``tool_call_id`` when present. Only results without an ID match positionally
+    (the earliest action still waiting for a result). Returns (steps, next_step_id).
     """
     steps: list[Step] = []
     step_id = start_step_id
-    # id -> (step, set of already-filled call ids) for id-based matching.
-    call_owner: dict[str, Step] = {}
-    # For positional fallback: queue of (step, [unmatched call ids]) in emission order.
-    pending_positional: list[tuple[Step, list[str]]] = []
+    # Raw tool_call_id -> action, for id-based matching (post-fix runs).
+    by_call_id: dict[str | int, Action] = {}
+    # Actions still waiting for a result, in emission order (positional fallback).
+    waiting: list[Action] = []
 
     def _new_step(**kw: Any) -> Step:
         nonlocal step_id
@@ -157,56 +157,49 @@ def _convert_messages(messages: list[dict[str, Any]], start_step_id: int) -> tup
         mtype = msg.get("type")
 
         if mtype == "SystemMessage":
-            _new_step(source="system", message=_msg_text(msg))
+            _new_step(source="system", content=_text_content(_msg_text(msg)))
 
         elif mtype == "HumanMessage":
-            _new_step(source="user", message=_msg_text(msg))
+            _new_step(source="user", content=_text_content(_msg_text(msg)))
 
         elif mtype == "AIMessage":
-            tool_calls = _tool_calls_from_ai(msg)
-            step = _new_step(
+            actions = _actions_from_ai(msg, used_ids)
+            content = _text_content(_msg_text(msg))
+            content += [ContentPart(type="action", action_id=a.action_id) for a in actions]
+            _new_step(
                 source="agent",
-                message=_msg_text(msg),
-                tool_calls=tool_calls or None,
-                metrics=_metrics_from_usage(msg.get("usage_metadata"), msg.get("response_metadata")),
-                llm_call_count=1,
+                content=content,
+                actions=actions,
+                model=_model_from_response(msg.get("response_metadata")),
+                metrics=_metrics_from_usage(msg.get("usage_metadata")),
             )
-            if tool_calls:
-                ids = [tc.tool_call_id for tc in tool_calls]
-                for cid in ids:
-                    call_owner[cid] = step
-                pending_positional.append((step, list(ids)))
+            raw_ids = [tc.get("id") for tc in msg.get("tool_calls") or [] if isinstance(tc, dict)]
+            for raw_id, action in zip(raw_ids, actions, strict=False):
+                if (key := _tool_match_key(raw_id)) is not None:
+                    by_call_id[key] = action
+            waiting.extend(actions)
 
         elif mtype == "ToolMessage":
-            result = ObservationResult(content=_msg_text(msg) or None)
+            text = _msg_text(msg)
             call_id = msg.get("tool_call_id")
-            owner: Step | None = None
-            if call_id and call_id in call_owner:
-                # id-based match (post-fix runs)
-                owner = call_owner[call_id]
-                result.source_call_id = call_id
-                # remove from positional queue too
-                for _step, ids in pending_positional:
-                    if _step is owner and call_id in ids:
-                        ids.remove(call_id)
-                        break
-            else:
-                # positional fallback: earliest agent step with an unfilled slot
-                for _step, ids in pending_positional:
-                    if ids:
-                        owner = _step
-                        result.source_call_id = ids.pop(0)
-                        break
-            if msg.get("name"):
-                result.extra = {"tool_name": msg["name"]}
+            key = _tool_match_key(call_id)
+            owner = by_call_id.get(key) if key is not None else None
+            if owner is None and (call_id is None or call_id == ""):
+                owner = waiting[0] if waiting else None
             if owner is not None:
-                if owner.observation is None:
-                    owner.observation = Observation(results=[result])
-                else:
-                    owner.observation.results.append(result)
+                if owner in waiting:
+                    waiting.remove(owner)
+                if text:
+                    owner.output.append(ContentPart(type="text", text=text))
+                if msg.get("name"):
+                    owner.extensions = {STRATUS_EXTENSION: {"tool_name": msg["name"]}}
             else:
-                # No issuing call found: keep as its own step rather than drop.
-                _new_step(source="user", message=_msg_text(msg) or "Tool result")
+                # Keep unmatched results without assigning them to another call.
+                _new_step(
+                    source="user",
+                    content=_text_content(text or "Tool result"),
+                    extensions={STRATUS_EXTENSION: {"unmatched_tool_result": True, "tool_call_id": call_id}},
+                )
 
     return steps, step_id
 
@@ -236,6 +229,7 @@ def _convert(records: list[dict[str, Any]]) -> tuple[list[Step], list[dict[str, 
 
     steps: list[Step] = []
     stage_summaries: list[dict[str, Any]] = []
+    used_ids: set[str] = set()
     next_id = 1
 
     for stage in stage_order:
@@ -244,7 +238,7 @@ def _convert(records: list[dict[str, Any]]) -> tuple[list[Step], list[dict[str, 
         last = max(events, key=lambda e: e.get("event_index", 0))
         messages = last.get("messages") or []
         first_step = next_id
-        stage_steps, next_id = _convert_messages(messages, next_id)
+        stage_steps, next_id = _convert_messages(messages, next_id, used_ids)
         steps.extend(stage_steps)
         stage_summaries.append(
             {
@@ -261,28 +255,8 @@ def _convert(records: list[dict[str, Any]]) -> tuple[list[Step], list[dict[str, 
     return steps, stage_summaries
 
 
-def _aggregate_final_metrics(steps: list[Step]) -> FinalMetrics | None:
-    prompt = [s.metrics.prompt_tokens for s in steps if s.metrics and s.metrics.prompt_tokens is not None]
-    completion = [s.metrics.completion_tokens for s in steps if s.metrics and s.metrics.completion_tokens is not None]
-    cached = [s.metrics.cached_tokens for s in steps if s.metrics and s.metrics.cached_tokens is not None]
-    return FinalMetrics(
-        total_prompt_tokens=sum(prompt) if prompt else None,
-        total_completion_tokens=sum(completion) if completion else None,
-        total_cached_tokens=sum(cached) if cached else None,
-        total_cost_usd=None,
-        total_steps=len(steps),
-        extra={
-            "token_metrics_version": TOKEN_METRICS_VERSION,
-            **{
-                key: _sum_tokens(*(s.metrics.extra.get(key) for s in steps if s.metrics and s.metrics.extra))
-                for key in ("reasoning_tokens", "cache_write_tokens")
-            },
-        },
-    )
-
-
-def convert_file(session_file: Path | str) -> Trajectory | None:
-    """Convert one Stratus combined-trajectory JSONL file to ATIF."""
+def convert_file(session_file: Path | str, *, trajectory_id: str | None = None) -> AtifTrajectoriesDocument | None:
+    """Convert one Stratus combined-trajectory JSONL file to an ATIF v2 document."""
     traj_file = Path(session_file)
     records = _load_jsonl(traj_file)
     if not records:
@@ -307,11 +281,11 @@ def convert_file(session_file: Path | str) -> Trajectory | None:
     if diagnosis is not None:
         stratus_meta["diagnosis_submitted_step"] = diagnosis["last_step"]
 
-    return Trajectory(
-        schema_version="ATIF-v1.7",
-        session_id=metadata.get("problem_id"),
-        agent=Agent(name=AGENT_NAME, version="unknown"),
-        steps=steps,
-        final_metrics=_aggregate_final_metrics(steps),
-        extra={"stratus": stratus_meta},
+    session_id = metadata.get("problem_id") if isinstance(metadata.get("problem_id"), str) else None
+    return build_document(
+        steps,
+        agent=AgentMetadata(name=AGENT_NAME, version="unknown"),
+        trajectory_id=trajectory_id or session_id or traj_file.stem,
+        session_id=session_id or None,
+        extensions={STRATUS_EXTENSION: stratus_meta},
     )

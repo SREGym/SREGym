@@ -9,9 +9,13 @@ event types, and empty sessions dir.
 import json
 from pathlib import Path
 
-from atif_converter import Trajectory
+import atif
+import pytest
+from atif.v2.documents import AtifTrajectoriesDocument
+
 from atif_converter.adapters import codex
-from sregym.traces import convert
+from sregym.traces import convert, postprocess, store
+from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 
 def _write_session(run_dir: Path, records: list[dict]) -> None:
@@ -146,6 +150,58 @@ def _canonical_run_dir(tmp_path: Path) -> Path:
     return tmp_path / "results" / "b" / "codex" / "p_hotel_reservation" / "run_1"
 
 
+@pytest.mark.parametrize(
+    ("earlier_count", "reported", "expected"),
+    [
+        (False, {"input_tokens": 2100, "output_tokens": 320, "cached_input_tokens": 1040}, (2100, 320, 1040, None)),
+        (True, {"input_tokens": 160, "output_tokens": 27, "reasoning_output_tokens": 4}, (160, 27, None, 4)),
+        (False, {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}, (0, 0, 0, None)),
+        (False, {"input_tokens": True, "output_tokens": -1}, (60, 7, 0, 0)),
+        (False, {"input_tokens": 5, "cached_input_tokens": 6}, (60, 7, 0, 0)),
+        (False, None, (60, 7, 0, 0)),
+    ],
+    ids=["resumed", "two-counts-one-step", "zero", "malformed", "inconsistent", "no-cumulative-count"],
+)
+def test_final_metrics_use_reported_cumulative_usage(tmp_path, earlier_count, reported, expected):
+    run_dir = _canonical_run_dir(tmp_path)
+    events = [_session_meta(), _turn_context(), _turn_started(), _assistant_message("Inspecting.")]
+    if earlier_count:
+        events.append(_token_count(prompt=100, completion=20, total=120))
+    count = _token_count(prompt=60, completion=7, total=67)
+    count["payload"]["info"]["total_token_usage"] = reported
+    events.extend([count, {"type": "event_msg", "payload": {"type": "token_count", "info": None}}])
+    _write_session(run_dir, events)
+
+    path = postprocess.write_trajectory(run_dir)
+
+    assert path is not None
+    doc = atif.load(path)
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    root = root_entry(doc)
+    (session,) = doc.sessions
+    (preview,) = doc.meta.manifest.sessions
+    for final in (root.trajectory.final_metrics, session.session.final_metrics, preview.session.final_metrics):
+        assert (
+            final.total_input_tokens,
+            final.total_output_tokens,
+            final.total_cache_read_tokens,
+            final.total_reasoning_tokens,
+        ) == expected
+        assert final.total_steps == len(root.steps)
+    # Run totals must not overwrite the SDK's per-step counts.
+    assert root.steps[-1].metrics.input_tokens == 60
+
+    db = tmp_path / "traces.db"
+    tid = store.ingest_trajectory_file(path, db)
+    final = root_entry(store.get(tid, db)).trajectory.final_metrics
+    assert (
+        final.total_input_tokens,
+        final.total_output_tokens,
+        final.total_cache_read_tokens,
+        final.total_reasoning_tokens,
+    ) == expected
+
+
 def test_no_sessions_returns_none(tmp_path):
     """Without a sessions/ dir, the adapter returns None gracefully."""
     run_dir = _canonical_run_dir(tmp_path)
@@ -182,9 +238,9 @@ def test_unknown_event_types_are_skipped_gracefully(tmp_path):
         ],
     )
     traj = codex.convert_file(_session_file(run_dir))
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "codex"
-    agent_steps = [s for s in traj.steps if s.source == "agent"]
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.name == "codex"
+    agent_steps = [s for s in root_entry(traj).steps if s.source == "agent"]
     assert len(agent_steps) == 2
 
 
@@ -204,11 +260,10 @@ def test_orphan_function_call_output_becomes_tool_step(tmp_path):
         ],
     )
     traj = codex.convert_file(_session_file(run_dir))
-    assert isinstance(traj, Trajectory)
+    assert isinstance(traj, AtifTrajectoriesDocument)
     # The orphan output creates its own tool_call step within the same API call group.
-    tool_steps = [s for s in traj.steps if s.tool_calls]
-    assert len(tool_steps) >= 1
-    assert tool_steps[0].tool_calls[0].tool_call_id == "orphan_1"
+    actions = [a for s in root_entry(traj).steps for a in s.actions or []]
+    assert [a.action_id for a in actions] == ["orphan_1"]
 
 
 def test_real_submission_envelope_is_detected_as_boundary(tmp_path):
@@ -236,14 +291,13 @@ def test_real_submission_envelope_is_detected_as_boundary(tmp_path):
         ],
     )
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    sregym = traj.extra["sregym"]
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    sregym = sregym_meta(traj)
     # The diagnosis_submitted_step should be set (step containing the submit output).
     assert "diagnosis_submitted_step" in sregym
     boundary = sregym["diagnosis_submitted_step"]
-    step = next(s for s in traj.steps if s.step_id == boundary)
-    assert step.observation is not None
-    blob = json.dumps([r.content for r in step.observation.results], default=str)
+    step = next(s for s in root_entry(traj).steps if s.step_id == boundary)
+    blob = " ".join(part.text or "" for action in step.actions or [] for part in action.output or [])
     assert "Submission received" in blob
 
 
@@ -264,8 +318,8 @@ def test_submission_substring_in_tool_output_is_not_a_boundary(tmp_path):
         ],
     )
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    sregym = traj.extra["sregym"]
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    sregym = sregym_meta(traj)
     # No structured envelope -> no boundary detected.
     assert "diagnosis_submitted_step" not in sregym
 
@@ -288,11 +342,11 @@ def test_round_trip_through_model_validate(tmp_path):
         ],
     )
     traj = codex.convert_file(_session_file(run_dir))
-    assert isinstance(traj, Trajectory)
-    # Round-trip: serialize -> validate.
-    data = traj.to_json_dict()
-    assert json.dumps(data)  # must be JSON-serializable
-    Trajectory.model_validate(data)
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    # Round-trip: serialize -> parse -> serialize.
+    path = tmp_path / "trajectory.atif.jsonl"
+    atif.dump(traj, path)
+    assert atif.dumps(atif.load(path)) == atif.dumps(traj)
 
 
 def test_missing_model_name_does_not_crash(tmp_path):
@@ -309,5 +363,5 @@ def test_missing_model_name_does_not_crash(tmp_path):
         ],
     )
     traj = codex.convert_file(_session_file(run_dir))
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.model_name is None
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.model is None

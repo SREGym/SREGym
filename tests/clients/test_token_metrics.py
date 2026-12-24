@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from atif.v2.documents import AtifTrajectoriesDocument
 
 from atif_converter import convert
 from atif_converter.adapters import claudecode, codex, copilot, gemini, opencode, stratus
@@ -19,11 +20,19 @@ from clients.opencode.opencode_agent import OpenCodeAgent
 FIXTURES = Path(__file__).parents[1] / "traces" / "fixtures"
 
 
+def _v2_final(doc):
+    return next(e for e in doc.trajectories if e.trajectory.parent_trajectory_id is None).trajectory.final_metrics
+
+
 def assert_totals_match(usage, trajectory):
-    final = trajectory.final_metrics
-    assert usage["input_tokens"] == final.total_prompt_tokens
-    assert usage["output_tokens"] == final.total_completion_tokens
-    assert usage["cached_input_tokens"] == final.total_cached_tokens
+    """Compare agent-reported usage to a v1 trajectory or a v2 document's totals."""
+    if isinstance(trajectory, AtifTrajectoriesDocument):
+        final = _v2_final(trajectory)
+        totals = (final.total_input_tokens, final.total_output_tokens, final.total_cache_read_tokens)
+    else:
+        final = trajectory.final_metrics
+        totals = (final.total_prompt_tokens, final.total_completion_tokens, final.total_cached_tokens)
+    assert (usage["input_tokens"], usage["output_tokens"], usage["cached_input_tokens"]) == totals
     expected_total = (
         usage["input_tokens"] + usage["output_tokens"]
         if usage["input_tokens"] is not None and usage["output_tokens"] is not None
@@ -87,9 +96,11 @@ def test_opencode_split_tokens(tokens, tmp_path):
     assert usage["output_tokens"] == tokens["output"] + tokens["reasoning"]
     assert usage["reasoning_output_tokens"] == tokens["reasoning"]
     assert usage["cache_creation_input_tokens"] == tokens["cache"]["write"]
-    assert metrics.prompt_tokens == usage["input_tokens"]
-    assert metrics.completion_tokens == usage["output_tokens"]
-    assert metrics.cached_tokens == usage["cached_input_tokens"]
+    assert metrics.input_tokens == usage["input_tokens"]
+    assert metrics.output_tokens == usage["output_tokens"]
+    assert metrics.cache_read_tokens == usage["cached_input_tokens"]
+    assert metrics.reasoning_tokens == usage["reasoning_output_tokens"]
+    assert metrics.cache_write_tokens == usage["cache_creation_input_tokens"]
 
 
 def test_claude_streaming_usage_counted_once(tmp_path):
@@ -188,8 +199,9 @@ def test_copilot_does_not_add_parent_totals_or_repeated_spans(tmp_path, reasonin
     )
     trajectory = convert(agent.jsonl_path, telemetry_files=[agent.otel_dir / "spans.jsonl"])
     assert_totals_match(usage, trajectory)
-    assert trajectory.final_metrics.extra["reasoning_tokens"] == 10
-    assert trajectory.final_metrics.extra["cache_write_tokens"] == 20
+    # Copilot builds v2, which has its own fields for these counts.
+    assert _v2_final(trajectory).total_reasoning_tokens == 10
+    assert _v2_final(trajectory).total_cache_write_tokens == 20
 
 
 @pytest.mark.parametrize("reported_input", [100, 0])
@@ -222,7 +234,7 @@ def test_copilot_telemetry_replaces_stream_totals_without_losing_unreported_fiel
     assert usage["output_tokens"] == 40
     trajectory = convert_run(run)
     assert_totals_match(usage, trajectory)
-    assert trajectory.final_metrics.total_prompt_tokens == reported_input
+    assert _v2_final(trajectory).total_input_tokens == reported_input
 
 
 def test_copilot_irrelevant_telemetry_preserves_stream_usage(tmp_path):
@@ -240,7 +252,7 @@ def test_copilot_irrelevant_telemetry_preserves_stream_usage(tmp_path):
     )
     trajectory = convert(agent.jsonl_path, telemetry_files=[telemetry])
     assert_totals_match(agent.get_usage_metrics(), trajectory)
-    assert trajectory.final_metrics.total_prompt_tokens == 100
+    assert _v2_final(trajectory).total_input_tokens == 100
 
 
 def test_copilot_native_usage_replaces_message_estimate(tmp_path):
@@ -383,10 +395,9 @@ def test_stratus_keeps_langchain_totals_and_breakdowns():
             "input_token_details": {"cache_read": 50, "cache_creation": 20},
             "output_token_details": {"reasoning": 10},
         },
-        None,
     )
-    assert metrics.prompt_tokens == 100
-    assert metrics.completion_tokens == 40
-    assert metrics.cached_tokens == 50
-    assert metrics.extra["reasoning_tokens"] == 10
-    assert metrics.extra["cache_write_tokens"] == 20
+    assert metrics.input_tokens == 100
+    assert metrics.output_tokens == 40
+    assert metrics.cache_read_tokens == 50
+    assert metrics.reasoning_tokens == 10
+    assert metrics.cache_write_tokens == 20

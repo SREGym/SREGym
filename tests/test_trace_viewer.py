@@ -11,9 +11,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import atif
 import pytest
+from atif.v1 import Trajectory
+from atif.v2 import AgentMetadata, AtifTrajectoriesDocument, ContentPart, Step, TrajectoryWithSteps
+from atif.v2 import Trajectory as NativeTrajectory
+from atif.v2.documents import DocumentMeta
 from fastapi.testclient import TestClient
 
-from sregym.traces.atif_v2 import to_v2
+from sregym.traces import export, store
+from sregym.traces.atif_v2 import SREGYM_EXTENSION, root_entry
 from sregym.viewer.app import PAGE_SIZE, create_app
 from sregym.viewer.browse import campaign_groups, fault_groups
 from sregym.viewer.catalog import Catalog, campaign_path
@@ -44,7 +49,14 @@ def write_trace(root: Path, value=None, relative="fault/run_1/trajectory.atif.js
     path.parent.mkdir(parents=True, exist_ok=True)
     value = value or trajectory()
     try:
-        atif.dump(to_v2(value), path)
+        payload = json.loads(json.dumps(value))
+        # Runs keep SREGym's metadata in the root's org.sregym extension, not in v1 extra.
+        meta = (payload.get("extra") or {}).pop("sregym", None)
+        doc = atif.upgrade_v1(Trajectory.model_validate(payload))
+        if meta is not None:
+            root = root_entry(doc).trajectory
+            root.extensions = {**(root.extensions or {}), SREGYM_EXTENSION: meta}
+        atif.dump(doc, path)
     except Exception:
         path.write_text(json.dumps(value), encoding="utf-8")
     return path
@@ -63,6 +75,45 @@ def write_results(path, attempt="1", diagnosis="True", mitigation="False", statu
         writer = csv.DictWriter(stream, fieldnames=list(row))
         writer.writeheader()
         writer.writerow(row)
+
+
+def test_sdk_migrated_trace_keeps_attempt_grades_and_stage(tmp_path):
+    from atif.cli import main
+
+    path = tmp_path / TRACE["run"]
+    path.parent.mkdir(parents=True)
+    old = path.with_name("trajectory.json")
+    old.write_text(
+        json.dumps(
+            trajectory(
+                steps=2,
+                extra={
+                    "sregym": {
+                        "problem_id": "old_fault",
+                        "run": 1,
+                        "diagnosis_submitted_step": 1,
+                        "application": "Old App",
+                    }
+                },
+            )
+        )
+    )
+    assert main(["migrate", str(old), "--to", "v2", "-o", str(path)]) == 0
+    write_results(path, problem="old_fault", mitigation="True")
+    original = path.read_bytes()
+
+    app = create_app(tmp_path)
+    with TestClient(app) as client:
+        (run,) = app.state.catalog.runs()
+        assert (run.name, run.attempt, run.diagnosis, run.mitigation) == ("old_fault", "1", "Pass", "Pass")
+        page = client.get("/", params={**TRACE, "stage": "After diagnosis submission"})
+        assert 'id="step-2"' in page.text and 'id="step-1"' not in page.text
+        assert client.get("/download", params=TRACE).content == original
+
+    db = tmp_path / "traces.db"
+    assert store.ingest_trajectory_file(path, db)
+    (row,) = export.iter_rows(db, "runs")
+    assert (row["problem_id"], row["application"], row["diagnosis_submitted_step"]) == ("old_fault", "Old App", 1)
 
 
 @pytest.fixture
@@ -167,7 +218,8 @@ def test_tool_outputs_match_call_ids_not_position(tmp_path):
     first = page.index("first_tool</h3>")
     second = page.index("second_tool</h3>")
     assert first < page.index("FIRST_RESULT") < second < page.index("SECOND_RESULT")
-    assert "Observation without a call ID" in page
+    # A v1 observation without a call ID becomes its own "observation" action in v2.
+    assert "UNLINKED_RESULT" in page
 
 
 def test_pagination_search_full_text_and_stage_boundary(tmp_path):
@@ -207,21 +259,95 @@ def test_subagents_use_trajectory_id_and_not_shared_session(tmp_path):
     client = TestClient(create_app(tmp_path))
     page = client.get("/", params=TRACE).text
     assert "Open subagent: child" in page
-    page = client.get("/", params={**TRACE, "doc": "0"}).text
+    page = client.get("/", params={**TRACE, "doc": "child"}).text
     assert "Subagent: reviewer" in page and "Back to the parent trace" in page
     page = client.get("/", params={**TRACE, "doc": "-1"}).text
     assert "The subagent trajectory does not exist" in page
 
 
-def test_valid_external_reference_and_continuation(tmp_path):
-    write_trace(tmp_path, trajectory("worker"), "fault/run_1/child.json")
-    root = trajectory(continued_trajectory_ref="child.json")
-    write_trace(tmp_path, root)
-    client = TestClient(create_app(tmp_path))
-    assert "Open continuation" in client.get("/", params=TRACE).text
-    page = client.get("/", params={"run": "fault/run_1/child.json", "campaign": "parent-campaign"}).text
-    assert "worker" in page
-    assert "parent-campaign</a>" in page
+def test_delta_child_links_and_jump_use_step_ids_not_positions(tmp_path):
+    doc = AtifTrajectoriesDocument(
+        meta=DocumentMeta(schema_version="ATIF-v2.0", document_type="trajectories"),
+        trajectories=[
+            TrajectoryWithSteps(
+                trajectory_id="root",
+                trajectory=NativeTrajectory(agent=AgentMetadata(name="main")),
+                steps=[Step(step_id=1, source="agent", content=[ContentPart(type="text", text="Inherited context")])],
+            ),
+            TrajectoryWithSteps(
+                trajectory_id="delta",
+                trajectory=NativeTrajectory(
+                    agent=AgentMetadata(name="worker"),
+                    parent_trajectory_id="root",
+                    parent_reason="fork",
+                    parent_step_id=1,
+                    parent_steps_excluded=True,
+                    first_step_id=2,
+                ),
+                steps=[
+                    Step(
+                        step_id=2,
+                        source="agent",
+                        content=[
+                            ContentPart(type="text", text="CHILD_TWO" + "x" * 8100),
+                            ContentPart.model_validate(
+                                {"type": "image", "source": {"uri": "picture.png", "media_type": "image/png"}}
+                            ),
+                        ],
+                    ),
+                    Step(step_id=3, source="agent", content=[ContentPart(type="text", text="CHILD_THREE")]),
+                ],
+            ),
+        ],
+    )
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    path = tmp_path / "trajectory.atif.jsonl"
+    image = b"\x89PNG\r\n\x1a\n" + b"delta image"
+    (tmp_path / "picture.png").write_bytes(image)
+    atif.dump(doc, path)
+    with TestClient(create_app(path)) as client:
+        query = {"run": path.name, "doc": "delta"}
+        page = client.get("/", params=query)
+        assert page.status_code == 200 and 'min="1" max="3"' in page.text
+        assert "step=2" in page.text and "Read the full text" in page.text
+        first = client.get("/text", params={**query, "step": 2})
+        last = client.get("/text", params={**query, "step": 3})
+        assert first.status_code == 200 and "CHILD_TWO" in first.text and "CHILD_THREE" not in first.text
+        assert last.status_code == 200 and "CHILD_THREE" in last.text
+        inherited = client.get("/text", params={**query, "step": 1})
+        assert inherited.status_code == 200 and "Inherited context" in inherited.text
+        assert client.get("/text", params={**query, "step": 4}).status_code == 404
+        search = client.get("/", params={**query, "search": "Inherited context"})
+        assert 'id="step-1"' in search.text and 'id="step-2"' not in search.text
+        attachment = client.get("/image", params={**query, "step": 2, "field": "message", "part": 1})
+        assert attachment.status_code == 200 and attachment.content == image
+
+    db = tmp_path / "traces.db"
+    assert store.ingest_trajectory_file(path, db) == "root"
+    rows = [row for row in export.iter_rows(db, "steps") if row["trajectory_id"] == "delta"]
+    assert [row["step_id"] for row in rows] == [2, 3]  # Do not count inherited work again.
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+def test_subagent_stage_filter_uses_the_subagents_own_metadata(tmp_path, recorded):
+    child = trajectory("reviewer", trajectory_id="child")
+    root = trajectory(subagent_trajectories=[child], extra={"sregym": {"diagnosis_submitted_step": 2}})
+    path = write_trace(tmp_path, root)
+    if recorded:
+        doc = atif.load(path)
+        child_entry = next(entry for entry in doc.trajectories if entry.trajectory_id == "child")
+        child_entry.trajectory.extensions = {
+            SREGYM_EXTENSION: {"stages": [{"first_step": 1, "last_step": 1, "stage": "Mitigation"}]}
+        }
+        atif.dump(doc, path)
+
+    with TestClient(create_app(tmp_path)) as client:
+        query = {**TRACE, "doc": "child"}
+        page = client.get("/", params={**query, "stage": "Diagnosis"})
+        assert page.status_code == 200 and 'id="step-1"' not in page.text
+        stage = "Mitigation" if recorded else "Unknown"
+        page = client.get("/", params={**query, "stage": stage})
+        assert page.status_code == 200 and 'id="step-1"' in page.text
 
 
 @pytest.mark.parametrize("version", [f"ATIF-v1.{i}" for i in range(8)])
@@ -271,7 +397,10 @@ def test_reference_cannot_expose_arbitrary_json(tmp_path):
     write_trace(tmp_path, {"tokens": {"access_token": "SECRET"}}, "fault/run_1/auth.json")
     write_trace(tmp_path, trajectory(continued_trajectory_ref="auth.json"))
     client = TestClient(create_app(tmp_path))
-    assert "Unavailable continuation" in client.get("/", params=TRACE).text
+    # v2 has no continuation field, so the old reference is never followed.
+    page = client.get("/", params=TRACE).text
+    assert "SECRET" not in page and "Open continuation" not in page
+    assert "SECRET" not in client.get("/", params={"run": "fault/run_1/auth.json"}).text
     assert client.get("/download", params={"run": "fault/run_1/auth.json"}).status_code == 404
 
 
@@ -320,7 +449,7 @@ def test_recorded_zero_and_cache_inclusion(tmp_path):
         ),
     )
     page = TestClient(create_app(tmp_path)).get("/", params=TRACE).text
-    assert "Cached input" in page and "(included)" in page
+    assert "Cache reads" in page and "(included)" in page
     assert "$0.0000" in page
     assert "<dd>0</dd>" in page
 

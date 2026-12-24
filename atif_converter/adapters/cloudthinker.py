@@ -1,4 +1,4 @@
-"""CloudThinker -> ATIF v1.7 adapter.
+"""CloudThinker -> ATIF v2 adapter.
 
 CloudThinker is a hosted multi-agent system driven through its own CLI, so --
 unlike claudecode/codex/opencode/copilot -- there is **no Harbor converter to
@@ -29,9 +29,9 @@ Key facts (confirmed against a real run):
 - **User text lives on the message row**, not in a component: a user message
   owns no component row, so ``message_content`` is the step text whenever
   ``component_type`` is null.
-- **One agent message is one step.** Its TEXT components are the message, its
-  THINKING component is the reasoning, and its TOOL components are the tool calls
-  whose outputs attach as a single observation.
+- **One agent message is one step.** Its THINKING component is the reasoning,
+  its TEXT components are the text, and its TOOL components are the step's
+  actions, each with its output attached.
 - **The tables carry no token usage**, so per-step metrics are omitted and the
   aggregate carries only the step count.
 """
@@ -43,21 +43,25 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from atif.v1 import (
-    Agent,
-    FinalMetrics,
-    Observation,
-    ObservationResult,
+from atif.v2 import (
+    Action,
+    AgentMetadata,
+    AtifTrajectoriesDocument,
+    ContentPart,
+    ModelMetadata,
+    ReasoningContent,
     Step,
-    ToolCall,
-    Trajectory,
 )
+
+from ._v2 import build_document, timestamp, tool_name, unique_id
 
 logger = logging.getLogger(__name__)
 
 AGENT_NAME = "cloudthinker"
 SESSION_SCHEMA = "cloudthinker_session/v1"
 SESSION_FILENAME = "cloudthinker_session.json"
+# Stage split, model selection and experiment arms. Per-tool details live here too.
+CLOUDTHINKER_EXTENSION = "org.sregym.cloudthinker"
 
 _USER_ROLE = "user"
 _TEXT = "TEXT"
@@ -89,31 +93,19 @@ def _arguments(value: Any) -> dict[str, Any]:
     return {}
 
 
-def _tool_extra(row: dict[str, Any]) -> dict[str, Any] | None:
-    extra: dict[str, Any] = {}
+def _tool_extensions(row: dict[str, Any]) -> dict[str, dict[str, Any]] | None:
+    """Platform details of one tool call that v2 has no field for."""
+    details: dict[str, Any] = {}
     reasoning = _clean(row.get("tool_reasoning"))
     if reasoning:
-        extra["reasoning"] = reasoning
+        details["reasoning"] = reasoning
     if row.get("tool_runtime") is not None:
-        extra["runtime_s"] = row["tool_runtime"]
+        details["runtime_s"] = row["tool_runtime"]
     if row.get("approval_status"):
-        extra["approval_status"] = row["approval_status"]
+        details["approval_status"] = row["approval_status"]
     if row.get("is_completed") is False:
-        extra["is_completed"] = False
-    return extra or None
-
-
-def _result_extra(row: dict[str, Any]) -> dict[str, Any] | None:
-    extra: dict[str, Any] = {}
-    if row.get("tool_name"):
-        extra["tool_name"] = row["tool_name"]
-    if row.get("tool_runtime") is not None:
-        extra["runtime_s"] = row["tool_runtime"]
-    if row.get("approval_status"):
-        extra["approval_status"] = row["approval_status"]
-    if row.get("is_completed") is False:
-        extra["is_completed"] = False
-    return extra or None
+        details["is_completed"] = False
+    return {CLOUDTHINKER_EXTENSION: details} if details else None
 
 
 def _group_by_message(records: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
@@ -137,7 +129,7 @@ def _group_by_message(records: list[dict[str, Any]]) -> list[list[dict[str, Any]
     return groups
 
 
-def _steps_from_records(records: list[dict[str, Any]], start_step_id: int) -> list[Step]:
+def _steps_from_records(records: list[dict[str, Any]], start_step_id: int, used_ids: set[str]) -> list[Step]:
     """One conversation's rows -> ATIF steps, ids sequential from ``start_step_id``."""
     steps: list[Step] = []
     step_id = start_step_id
@@ -145,7 +137,7 @@ def _steps_from_records(records: list[dict[str, Any]], start_step_id: int) -> li
     for rows in _group_by_message(records):
         head = rows[0]
         role = _clean(head.get("role")).lower()
-        timestamp = head.get("created_at")
+        created = timestamp(head.get("created_at"))
 
         if role == _USER_ROLE:
             text = ""
@@ -155,7 +147,15 @@ def _steps_from_records(records: list[dict[str, Any]], start_step_id: int) -> li
                     break
             if not text:
                 continue
-            steps.append(Step(step_id=step_id, source="user", message=text, timestamp=timestamp))
+            steps.append(
+                Step(
+                    step_id=step_id,
+                    source="user",
+                    content=[ContentPart(type="text", text=text)],
+                    start_time=created,
+                    end_time=created,
+                )
+            )
             step_id += 1
             continue
 
@@ -165,43 +165,42 @@ def _steps_from_records(records: list[dict[str, Any]], start_step_id: int) -> li
         ]
         tool_rows = [row for row in rows if _clean(row.get("tool_name"))]
 
-        tool_calls: list[ToolCall] = []
-        results: list[ObservationResult] = []
+        actions: list[Action] = []
         for position, row in enumerate(tool_rows):
             call_id = _clean(row.get("tool_call_id")) or f"{AGENT_NAME}_call_{step_id}_{position}"
-            tool_calls.append(
-                ToolCall(
-                    tool_call_id=call_id,
-                    function_name=_clean(row.get("tool_name")),
+            output = _clean(row.get("tool_output"))
+            actions.append(
+                Action(
+                    action_id=unique_id(call_id, used_ids),
+                    name=tool_name(_clean(row.get("tool_name"))),
                     arguments=_arguments(row.get("tool_input")),
-                    extra=_tool_extra(row),
-                )
-            )
-            results.append(
-                ObservationResult(
-                    source_call_id=call_id,
-                    content=_clean(row.get("tool_output")) or None,
-                    extra=_result_extra(row),
+                    output=[ContentPart(type="text", text=output)] if output else [],
+                    errored=True if row.get("is_completed") is False else None,
+                    extensions=_tool_extensions(row),
                 )
             )
 
         message = "\n".join(part for part in text_parts if part)
         reasoning = "\n".join(part for part in thinking if part)
-        if not message and not reasoning and not tool_calls:
+        if not message and not reasoning and not actions:
             # A component row with nothing on it (e.g. an interrupted turn) is
             # not a step; emitting an empty one would shift every later step_id.
             continue
 
+        content: list[ContentPart] = []
+        if reasoning:
+            content.append(ContentPart(type="reasoning", reasoning=ReasoningContent(text=reasoning)))
+        if message:
+            content.append(ContentPart(type="text", text=message))
+        content += [ContentPart(type="action", action_id=a.action_id) for a in actions]
         steps.append(
             Step(
                 step_id=step_id,
                 source="agent",
-                message=message,
-                reasoning_content=reasoning or None,
-                tool_calls=tool_calls or None,
-                observation=Observation(results=results) if results else None,
-                llm_call_count=1,
-                timestamp=timestamp,
+                content=content,
+                actions=actions,
+                start_time=created,
+                end_time=created,
             )
         )
         step_id += 1
@@ -228,6 +227,7 @@ def _convert(session: dict[str, Any]) -> tuple[list[Step], list[dict[str, Any]]]
     steps: list[Step] = []
     summaries: list[dict[str, Any]] = []
     consumed: dict[str, int] = {}
+    used_ids: set[str] = set()
 
     for stage in stages:
         if not isinstance(stage, dict):
@@ -242,7 +242,7 @@ def _convert(session: dict[str, Any]) -> tuple[list[Step], list[dict[str, Any]]]
 
         chunk = rows[start:end]
         first_step = len(steps) + 1
-        steps.extend(_steps_from_records(chunk, first_step))
+        steps.extend(_steps_from_records(chunk, first_step, used_ids))
         summaries.append(
             {
                 "stage": stage.get("name"),
@@ -259,13 +259,12 @@ def _convert(session: dict[str, Any]) -> tuple[list[Step], list[dict[str, Any]]]
     return steps, summaries
 
 
-def _final_metrics(steps: list[Step]) -> FinalMetrics:
-    """Step count only: these tables carry no token usage."""
-    return FinalMetrics(total_steps=len(steps))
+def convert_file(session_file: Path | str, *, trajectory_id: str | None = None) -> AtifTrajectoriesDocument | None:
+    """
+    Convert one CloudThinker session file to an ATIF v2 document.
 
-
-def convert_file(session_file: Path | str) -> Trajectory | None:
-    """Convert one CloudThinker session file to ATIF."""
+    The tables carry no token usage, so the totals hold only the step count.
+    """
     path = Path(session_file)
     try:
         session = json.loads(path.read_text(encoding="utf-8"))
@@ -293,11 +292,16 @@ def convert_file(session_file: Path | str) -> Trajectory | None:
     if len(summaries) > 1 and summaries[0].get("last_step"):
         meta["diagnosis_submitted_step"] = summaries[0]["last_step"]
 
-    return Trajectory(
-        schema_version="ATIF-v1.7",
-        session_id=session.get("problem_id") or None,
-        agent=Agent(name=AGENT_NAME, version="unknown", model_name=session.get("selection") or None),
-        steps=steps,
-        final_metrics=_final_metrics(steps),
-        extra={"cloudthinker": meta},
+    session_id = session.get("problem_id") if isinstance(session.get("problem_id"), str) else None
+    selection = session.get("selection") if isinstance(session.get("selection"), str) else None
+    return build_document(
+        steps,
+        agent=AgentMetadata(
+            name=AGENT_NAME,
+            version="unknown",
+            model=ModelMetadata(name=selection) if selection else None,
+        ),
+        trajectory_id=trajectory_id or session_id or path.stem,
+        session_id=session_id or None,
+        extensions={CLOUDTHINKER_EXTENSION: meta},
     )

@@ -4,13 +4,25 @@ import json
 import shutil
 from pathlib import Path
 
+import atif
 import pytest
+from atif.v2.documents import AtifTrajectoriesDocument
 
-from atif_converter import Trajectory
 from sregym.conductor.problem_sets import SREGYM_LITE_PORTED_PROBLEMS
 from sregym.traces import convert
+from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 FIXTURE_RUN = Path(__file__).parent / "fixtures" / "claudecode_run"
+
+
+def _assert_valid(doc):
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+
+
+def _v1_extra(doc):
+    """Extra data the SDK carried over from the adapter's v1 output."""
+    legacy = (root_entry(doc).trajectory.extensions or {}).get("com.harborframework.v1") or {}
+    return legacy.get("extra") or {}
 
 
 def _canonical_run_dir(tmp_path: Path) -> Path:
@@ -24,10 +36,10 @@ def _canonical_run_dir(tmp_path: Path) -> Path:
 def test_convert_run_dispatches_claudecode(tmp_path):
     run_dir = _canonical_run_dir(tmp_path)
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "claudecode"
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.name == "claudecode"
     # Validates (round-trips through the model).
-    Trajectory.model_validate(traj.to_json_dict())
+    _assert_valid(traj)
 
 
 def test_malformed_claudecode_session_is_non_fatal(tmp_path):
@@ -42,7 +54,7 @@ def test_malformed_claudecode_session_is_non_fatal(tmp_path):
 def test_extra_sregym_populated(tmp_path):
     run_dir = _canonical_run_dir(tmp_path)
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["problem_id"] == "service_port_conflict_hotel_reservation"
     assert sregym["application"] == "Hotel Reservation"
     assert sregym["run"] == 1
@@ -60,12 +72,11 @@ EXPECTED_DIAGNOSIS_STEP = 8
 def test_diagnosis_submitted_step(tmp_path):
     run_dir = _canonical_run_dir(tmp_path)
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["diagnosis_submitted_step"] == EXPECTED_DIAGNOSIS_STEP
     # Sanity: that step really does carry the submission envelope.
-    step = next(s for s in traj.steps if s.step_id == EXPECTED_DIAGNOSIS_STEP)
-    assert step.observation is not None
-    blob = json.dumps([r.content for r in step.observation.results], default=str)
+    step = next(s for s in root_entry(traj).steps if s.step_id == EXPECTED_DIAGNOSIS_STEP)
+    blob = " ".join(part.text or "" for action in step.actions or [] for part in action.output or [])
     assert "Submission received" in blob
 
 
@@ -225,15 +236,15 @@ def _materialize_codex_run(tmp_path: Path) -> Path:
 def test_convert_run_dispatches_codex(tmp_path):
     run_dir = _materialize_codex_run(tmp_path)
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "codex"
-    Trajectory.model_validate(traj.to_json_dict())
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.name == "codex"
+    _assert_valid(traj)
 
 
 def test_codex_extra_sregym_populated(tmp_path):
     run_dir = _materialize_codex_run(tmp_path)
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["problem_id"] == "service_port_conflict_hotel_reservation"
     assert sregym["application"] == "Hotel Reservation"
     assert sregym["run"] == 1
@@ -256,9 +267,9 @@ def test_convert_run_dispatches_opencode(tmp_path):
     run_dir.parent.mkdir(parents=True)
     shutil.copytree(OPCODEX_FIXTURE, run_dir)
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "opencode"
-    Trajectory.model_validate(traj.to_json_dict())
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.name == "opencode"
+    _assert_valid(traj)
 
 
 def test_opencode_extra_sregym_populated(tmp_path):
@@ -266,7 +277,7 @@ def test_opencode_extra_sregym_populated(tmp_path):
     run_dir.parent.mkdir(parents=True)
     shutil.copytree(OPCODEX_FIXTURE, run_dir)
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["problem_id"] == "service_port_conflict_hotel_reservation"
     assert sregym["application"] == "Hotel Reservation"
     assert sregym["run"] == 1
@@ -323,15 +334,15 @@ def _materialize_copilot_run(tmp_path: Path) -> Path:
 def test_convert_run_dispatches_copilot(tmp_path):
     run_dir = _materialize_copilot_run(tmp_path)
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "copilot"
-    Trajectory.model_validate(traj.to_json_dict())
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.name == "copilot"
+    _assert_valid(traj)
 
 
 def test_copilot_extra_sregym_populated(tmp_path):
     run_dir = _materialize_copilot_run(tmp_path)
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["problem_id"] == "service_port_conflict_hotel_reservation"
     assert sregym["application"] == "Hotel Reservation"
     assert sregym["run"] == 1
@@ -354,9 +365,9 @@ def test_convert_run_dispatches_stratus(tmp_path):
     run_dir.parent.mkdir(parents=True)
     shutil.copytree(STRATUS_FIXTURE, run_dir)
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "stratus"
-    Trajectory.model_validate(traj.to_json_dict())
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.name == "stratus"
+    _assert_valid(traj)
 
 
 def test_stratus_extra_sregym_populated(tmp_path):
@@ -364,8 +375,8 @@ def test_stratus_extra_sregym_populated(tmp_path):
     run_dir.parent.mkdir(parents=True)
     shutil.copytree(STRATUS_FIXTURE, run_dir)
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
-    assert "stratus" not in traj.extra
+    sregym = sregym_meta(traj)
+    assert "stratus" not in _v1_extra(traj)
     assert sregym["problem_id"] == "service_port_conflict_hotel_reservation"
     assert sregym["application"] == "Hotel Reservation"
     assert sregym["run"] == 1
@@ -389,9 +400,9 @@ def test_convert_run_dispatches_gemini(tmp_path):
     run_dir.parent.mkdir(parents=True)
     shutil.copytree(GEMINI_FIXTURE, run_dir)
     traj = convert.convert_run(run_dir)
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "gemini"
-    Trajectory.model_validate(traj.to_json_dict())
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    assert root_entry(traj).trajectory.agent.name == "gemini"
+    _assert_valid(traj)
 
 
 def test_gemini_extra_sregym_populated(tmp_path):
@@ -399,7 +410,7 @@ def test_gemini_extra_sregym_populated(tmp_path):
     run_dir.parent.mkdir(parents=True)
     shutil.copytree(GEMINI_FIXTURE, run_dir)
     traj = convert.convert_run(run_dir)
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["problem_id"] == "service_port_conflict_hotel_reservation"
     assert sregym["application"] == "Hotel Reservation"
     assert sregym["run"] == 1
@@ -414,5 +425,5 @@ def test_claudecode_radar_runs_convert_as_claudecode(tmp_path):
 
     traj = convert.convert_run(run_dir)
 
-    assert isinstance(traj, Trajectory)
-    Trajectory.model_validate(traj.to_json_dict())
+    assert isinstance(traj, AtifTrajectoriesDocument)
+    _assert_valid(traj)

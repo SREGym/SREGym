@@ -163,7 +163,7 @@ def write_trajectory(run_dir: Path, info: RunPathInfo | None = None) -> Path | N
     without a convertible session.
     """
     try:
-        trajectory = convert.convert_run(run_dir, info)
+        doc = convert.convert_run(run_dir, info, outcome=_published_outcome(run_dir))
     except ValueError as exc:
         logger.debug("Skipping %s: %s", run_dir, exc)
         return None
@@ -171,13 +171,12 @@ def write_trajectory(run_dir: Path, info: RunPathInfo | None = None) -> Path | N
         logger.warning("Failed to convert %s: %s", run_dir, exc)
         return None
 
-    if trajectory is None:
+    if doc is None:
         logger.warning("No convertible session in %s", run_dir)
         return None
 
     out_path = run_dir / OUTPUT_FILENAME
     try:
-        doc = atif_v2.to_v2(trajectory.to_json_dict(), outcome=_published_outcome(run_dir))
         atif_v2.write_v2(doc, out_path)
     except Exception as exc:  # defensive: an SDK or disk error must not break the run
         logger.warning("Could not write %s: %s", out_path, exc)

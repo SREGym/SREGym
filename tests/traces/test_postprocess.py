@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 
 from sregym.traces import postprocess
-from sregym.traces.atif_v2 import load_v1
+from sregym.traces.atif_v2 import load_v2, root_entry, sregym_meta
 
 FIXTURE_RUN = Path(__file__).parent / "fixtures" / "claudecode_run"
 PROBLEM = "service_port_conflict_hotel_reservation"
@@ -45,7 +45,7 @@ def test_postprocess_tree_writes_atif_v2(tmp_path):
     assert len(written) == 2
     for out in written:
         assert out.name == "trajectory.atif.jsonl"
-        assert load_v1(out).extra["sregym"]["problem_id"] == PROBLEM
+        assert sregym_meta(load_v2(out))["problem_id"] == PROBLEM
 
 
 def test_postprocess_recovers_an_attempt_that_never_published(tmp_path):
@@ -76,7 +76,9 @@ def test_postprocess_recovers_an_attempt_that_never_published(tmp_path):
     # A staging directory no results row names stays untouched.
     assert not (unrelated / "trajectory.atif.jsonl").exists()
 
-    meta = load_v1(staged / "trajectory.atif.jsonl").extra["sregym"]
+    doc = load_v2(staged / "trajectory.atif.jsonl")
+    assert root_entry(doc).trajectory.status is None
+    meta = sregym_meta(doc)
     assert meta["problem_id"] == PROBLEM
     assert meta["run"] == 2
     assert meta["results_path"] == f"0629_1125/claudecode/{PROBLEM}/run_2"
@@ -144,7 +146,7 @@ def test_write_trajectory_single_published_dir(tmp_path):
     assert out == run_dir / "trajectory.atif.jsonl"
     assert out.exists()
     assert not (run_dir / "trajectory.json").exists()
-    assert load_v1(out).steps
+    assert root_entry(load_v2(out)).steps
 
 
 def test_write_trajectory_survives_value_error(tmp_path):
@@ -164,7 +166,7 @@ def test_write_trajectory_survives_unexpected_exception(tmp_path, monkeypatch):
     run_dir = tmp_path / "results" / "b" / "claudecode" / "p_hotel_reservation" / "run_1"
     run_dir.mkdir(parents=True)
 
-    def _boom(_run_dir, _info=None):
+    def _boom(_run_dir, _info=None, *, outcome=None):
         raise TypeError("synthetic corruption")
 
     monkeypatch.setattr(convert, "convert_run", _boom)

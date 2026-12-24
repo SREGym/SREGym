@@ -60,7 +60,8 @@ SREGym is used by researchers and engineers at organizations including:
   <a href="https://bluebox.ai/#gh-light-mode-only"><img src="assets/who-uses/light/bluebox.png" alt="Bluebox" height="40"></a><a href="https://bluebox.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/bluebox.png" alt="Bluebox" height="40"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://sphinx.ai/#gh-light-mode-only"><img src="assets/who-uses/light/sphinx.png" alt="Sphinx" height="40"></a><a href="https://sphinx.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/sphinx.png" alt="Sphinx" height="40"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.harness.io/#gh-light-mode-only"><img src="assets/who-uses/light/harness.png" alt="Harness" height="34"></a><a href="https://www.harness.io/#gh-dark-mode-only"><img src="assets/who-uses/dark/harness.png" alt="Harness" height="34"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.coreweave.com/#gh-light-mode-only"><img src="assets/who-uses/light/coreweave.png" alt="CoreWeave" height="28"></a><a href="https://www.coreweave.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/coreweave.png" alt="CoreWeave" height="28"></a>
+  <a href="https://www.coreweave.com/#gh-light-mode-only"><img src="assets/who-uses/light/coreweave.png" alt="CoreWeave" height="28"></a><a href="https://www.coreweave.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/coreweave.png" alt="CoreWeave" height="28"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://meldhq.net/#gh-light-mode-only"><img src="assets/who-uses/light/meldhq.png" alt="MeldHQ" height="26"></a><a href="https://meldhq.net/#gh-dark-mode-only"><img src="assets/who-uses/dark/meldhq.png" alt="MeldHQ" height="26"></a>
 </p>
 
 <p align="center">
@@ -75,7 +76,8 @@ SREGym is used by researchers and engineers at organizations including:
   <a href="https://www.wisc.edu/#gh-light-mode-only"><img src="assets/who-uses/light/wisconsin.png" alt="University of Wisconsin–Madison" height="40"></a><a href="https://www.wisc.edu/#gh-dark-mode-only"><img src="assets/who-uses/dark/wisconsin.png" alt="University of Wisconsin–Madison" height="40"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.buet.ac.bd/#gh-light-mode-only"><img src="assets/who-uses/light/buet.png" alt="Bangladesh University of Engineering and Technology (BUET)" height="40"></a><a href="https://www.buet.ac.bd/#gh-dark-mode-only"><img src="assets/who-uses/dark/buet.png" alt="Bangladesh University of Engineering and Technology (BUET)" height="40"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.bracu.ac.bd/#gh-light-mode-only"><img src="assets/who-uses/light/brac.png" alt="BRAC University" height="50"></a><a href="https://www.bracu.ac.bd/#gh-dark-mode-only"><img src="assets/who-uses/dark/brac.png" alt="BRAC University" height="50"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://lums.edu.pk/#gh-light-mode-only"><img src="assets/who-uses/light/lums.png" alt="LUMS" height="56"></a><a href="https://lums.edu.pk/#gh-dark-mode-only"><img src="assets/who-uses/dark/lums.png" alt="LUMS" height="56"></a>
+  <a href="https://lums.edu.pk/#gh-light-mode-only"><img src="assets/who-uses/light/lums.png" alt="LUMS" height="56"></a><a href="https://lums.edu.pk/#gh-dark-mode-only"><img src="assets/who-uses/dark/lums.png" alt="LUMS" height="56"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://ssu.ac.kr/#gh-light-mode-only"><img src="assets/who-uses/light/soongsil.png" alt="Soongsil University" height="34"></a><a href="https://ssu.ac.kr/#gh-dark-mode-only"><img src="assets/who-uses/dark/soongsil.png" alt="Soongsil University" height="34"></a>
 </p>
 
 <h2 id="🚀SREGym-Lite">🚀🚀🚀 Start with SREGym-Lite</h2>

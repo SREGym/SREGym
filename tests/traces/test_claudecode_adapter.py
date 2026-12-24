@@ -1,12 +1,14 @@
-"""Tests for the Claude Code -> ATIF adapter.
+"""
+Tests for the Claude Code -> ATIF v2 adapter (the atif SDK's, plus SREGym glue).
 
 Asserts the adapter against a REAL Claude Code run fixture.
 """
 
-import json
 from pathlib import Path
 
-from atif_converter import Trajectory
+import atif
+from atif.v2.documents import AtifTrajectoriesDocument
+
 from atif_converter.adapters import claudecode
 
 FIXTURE = Path(__file__).parent / "fixtures" / "claudecode_run"
@@ -19,82 +21,84 @@ EXPECTED_MATCHED_RESULTS = 16  # tool_result blocks matched to their tool_call
 EXPECTED_TOTAL_COST_USD = 0.2282426
 
 
-def _convert() -> Trajectory:
+def _convert() -> AtifTrajectoriesDocument:
     session_files = list((FIXTURE / "sessions" / "projects" / "-logs").glob("*.jsonl"))
     return claudecode.convert_files(session_files, total_cost_usd=EXPECTED_TOTAL_COST_USD)
 
 
-def test_to_atif_returns_validated_trajectory():
-    traj = _convert()
-    assert isinstance(traj, Trajectory)
-    assert traj.schema_version == "ATIF-v1.7"
-    assert traj.agent.name == "claudecode"
-    assert traj.agent.version == "2.1.195"
-    assert traj.agent.model_name == "claude-sonnet-4-6"
-    assert traj.session_id == "74bfdd52-f1bd-477d-98c8-306bde810080"
+def _root(doc):
+    return next(e for e in doc.trajectories if e.trajectory.parent_trajectory_id is None)
+
+
+def test_to_atif_returns_validated_document():
+    doc = _convert()
+    assert isinstance(doc, AtifTrajectoriesDocument)
+    assert doc.meta.schema_version == "ATIF-v2.0"
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    root = _root(doc)
+    assert root.trajectory.agent.name == "claudecode"
+    assert root.trajectory.agent.version == "2.1.195"
+    assert root.trajectory.agent.model.name == "claude-sonnet-4-6"
+    assert root.session_id == "74bfdd52-f1bd-477d-98c8-306bde810080"
 
 
 def test_steps_are_coalesced_by_message_id():
-    traj = _convert()
-    agent_steps = [s for s in traj.steps if s.source == "agent"]
-    user_steps = [s for s in traj.steps if s.source == "user"]
+    steps = _root(_convert()).steps
+    agent_steps = [s for s in steps if s.source == "agent"]
+    user_steps = [s for s in steps if s.source == "user"]
 
     # 13 distinct assistant message.ids => 13 agent steps (NOT 31).
-    assert len(agent_steps) == EXPECTED_AGENT_STEPS, (
-        f"expected {EXPECTED_AGENT_STEPS} coalesced agent steps, got {len(agent_steps)}"
-    )
+    assert len(agent_steps) == EXPECTED_AGENT_STEPS
     # One real user prompt; the 16 tool_result user records attach to agent
     # steps and do not create separate steps.
     assert len(user_steps) == EXPECTED_USER_STEPS
-    assert len(traj.steps) == EXPECTED_TOTAL_STEPS
+    assert len(steps) == EXPECTED_TOTAL_STEPS
 
 
 def test_tool_results_attach_to_correct_tool_call():
-    traj = _convert()
-    # Every observation.source_call_id must reference a tool_call_id in the same
-    # step (the model validator already enforces this; assert we actually have
-    # matched results, not just an empty set).
-    matched = 0
-    for step in traj.steps:
-        if not step.observation:
-            continue
-        call_ids = {tc.tool_call_id for tc in (step.tool_calls or [])}
-        for result in step.observation.results:
-            assert result.source_call_id in call_ids
-            matched += 1
-    # Every tool_result in the fixture is matched to its originating tool_call;
-    # a regression that drops results would lower this count.
+    # Every tool result is the output of its own action.
+    # A regression that drops results would lower this count.
+    matched = sum(1 for s in _root(_convert()).steps for a in s.actions or [] if a.output)
     assert matched == EXPECTED_MATCHED_RESULTS
 
 
 def test_total_cost_from_stream_json():
-    traj = _convert()
-    assert traj.final_metrics is not None
-    assert traj.final_metrics.total_cost_usd == EXPECTED_TOTAL_COST_USD
+    doc = _convert()
+    root = _root(doc)
+    assert root.trajectory.final_metrics.total_cost_usd == EXPECTED_TOTAL_COST_USD
+    # The session record and the manifest copies agree.
+    assert doc.sessions[0].session.final_metrics.total_cost_usd == EXPECTED_TOTAL_COST_USD
+    assert doc.meta.manifest.sessions[0].session.final_metrics.total_cost_usd == EXPECTED_TOTAL_COST_USD
 
 
 def test_token_totals_not_double_counted():
-    traj = _convert()
-    fm = traj.final_metrics
-    # Sum of per-step completion tokens equals the FinalMetrics aggregate, and
-    # each message.id contributes its usage exactly once (no inflation from the
-    # 31 raw events).
-    per_step_completion = sum(
-        s.metrics.completion_tokens for s in traj.steps if s.metrics and s.metrics.completion_tokens is not None
+    root = _root(_convert())
+    fm = root.trajectory.final_metrics
+    # Sum of per-step output tokens equals the final aggregate, and each
+    # message.id contributes its usage exactly once (no inflation from the 31 raw events).
+    per_step_output = sum(
+        s.metrics.output_tokens for s in root.steps if s.metrics and s.metrics.output_tokens is not None
     )
-    assert fm.total_completion_tokens == per_step_completion
-    # Exactly the coalesced agent steps carry metrics (one per message.id);
-    # an inflation regression would raise this above EXPECTED_AGENT_STEPS.
-    steps_with_metrics = [s for s in traj.steps if s.metrics is not None]
-    assert len(steps_with_metrics) == EXPECTED_AGENT_STEPS
+    assert fm.total_output_tokens == per_step_output
+    # Exactly the coalesced agent steps carry metrics (one per message.id).
+    assert len([s for s in root.steps if s.metrics is not None]) == EXPECTED_AGENT_STEPS
 
 
-def test_to_json_dict_is_json_serializable():
-    traj = _convert()
-    payload = traj.to_json_dict()
-    # Must not raise: agent.extra set-valued fields (cwds/git_branches/agent_ids)
-    # are coerced to sorted lists by the adapter.
-    text = json.dumps(payload)
-    assert text
-    # Re-validate round-trip.
-    Trajectory.model_validate(payload)
+def test_dump_and_load_round_trip(tmp_path):
+    doc = _convert()
+    path = tmp_path / "trajectory.atif.jsonl"
+    atif.dump(doc, path)
+    assert atif.dumps(atif.load(path)) == atif.dumps(doc)
+
+
+def test_fragments_of_one_session_are_joined_once(tmp_path):
+    """SREGym can archive one session as several files; repeated events count once."""
+    source = next((FIXTURE / "sessions" / "projects" / "-logs").glob("*.jsonl"))
+    lines = source.read_text(encoding="utf-8").splitlines()
+    half = len(lines) // 2
+    (tmp_path / "a.jsonl").write_text("\n".join(lines[: half + 5]) + "\n", encoding="utf-8")
+    (tmp_path / "b.jsonl").write_text("\n".join(lines[half:]) + "\n", encoding="utf-8")
+    joined = claudecode.convert_files([tmp_path / "a.jsonl", tmp_path / "b.jsonl"])
+    whole = claudecode.convert_files([source])
+    assert len(_root(joined).steps) == len(_root(whole).steps) == EXPECTED_TOTAL_STEPS
+    assert _root(joined).trajectory.final_metrics == _root(whole).trajectory.final_metrics
