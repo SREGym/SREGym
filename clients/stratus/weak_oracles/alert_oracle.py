@@ -3,6 +3,7 @@ import logging
 import os
 import subprocess
 import time
+from collections.abc import Iterable
 
 import requests
 
@@ -21,6 +22,9 @@ _BUFFER_SECONDS = 30
 # applied.
 _RESOLVE_GRACE_SECONDS = 300
 _SUBMISSION_RESERVE_SECONDS = 30
+# Normal Hotel Reservation load is far above this alert's 50 req/s threshold, so
+# it keeps firing after a correct fix.
+_DEFAULT_EXCLUDE_ALERTS = ("HighRequestRate",)
 
 
 def get_validation_deadline() -> float | None:
@@ -55,7 +59,10 @@ def _get_benchmark_status() -> str:
 
 
 class AlertOracle(BaseOracle):
-    """Weak oracle that passes when no Prometheus alerts are firing in the namespace."""
+    """Weak oracle that passes when no Prometheus alerts are firing in the namespace.
+
+    Alerts named in ``exclude_alerts`` are ignored. Pass an empty list to ignore none.
+    """
 
     def __init__(
         self,
@@ -66,6 +73,7 @@ class AlertOracle(BaseOracle):
         resolve_grace_seconds: int = _RESOLVE_GRACE_SECONDS,
         *,
         deadline: float | None = None,
+        exclude_alerts: Iterable[str] = _DEFAULT_EXCLUDE_ALERTS,
     ):
         self.namespace = namespace
         self.sustained_silence_seconds = sustained_silence_seconds
@@ -73,6 +81,7 @@ class AlertOracle(BaseOracle):
         self.buffer_seconds = buffer_seconds
         self.resolve_grace_seconds = resolve_grace_seconds
         self.deadline = deadline
+        self.exclude_alerts = set(exclude_alerts)
 
     def _wait(self, seconds: float) -> bool:
         """Wait only within the validation budget; leave the submission reserve intact."""
@@ -119,8 +128,11 @@ class AlertOracle(BaseOracle):
                 labels = alert["labels"]
                 if not isinstance(labels, dict):
                     raise ValueError("Unexpected Prometheus alert labels")
-                if alert["state"] == "firing" and labels.get("namespace") == self.namespace:
-                    firing.append(alert)
+                if alert["state"] != "firing" or labels.get("namespace") != self.namespace:
+                    continue
+                if labels.get("alertname") in self.exclude_alerts:
+                    continue
+                firing.append(alert)
         except (subprocess.TimeoutExpired, json.JSONDecodeError, KeyError, TypeError, ValueError, OSError) as exc:
             logger.warning("Failed to query Prometheus alerts: %s", exc)
             return None

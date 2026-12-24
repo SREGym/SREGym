@@ -94,6 +94,43 @@ def test_alert_query_distinguishes_firing_from_silence(monkeypatch):
     assert oracle.validate().success is True
 
 
+@pytest.mark.parametrize(
+    "firing_names,kwargs,expected_success,expected_issues",
+    [
+        pytest.param(["HighRequestRate"], {}, True, [], id="default-ignores-request-rate"),
+        pytest.param(["HighRequestRate", "Broken"], {}, False, ["Firing alerts: Broken"], id="other-alert-still-fails"),
+        pytest.param(
+            ["HighRequestRate"],
+            {"exclude_alerts": []},
+            False,
+            ["Firing alerts: HighRequestRate"],
+            id="empty-list-ignores-nothing",
+        ),
+        pytest.param(["Broken"], {"exclude_alerts": ["Broken"]}, True, [], id="custom-list"),
+    ],
+)
+def test_excluded_alerts_do_not_fail_the_check(monkeypatch, firing_names, kwargs, expected_success, expected_issues):
+    from clients.stratus.weak_oracles import alert_oracle
+
+    alerts = [
+        {"state": "firing", "labels": {"namespace": "hotel-reservation", "alertname": name}} for name in firing_names
+    ]
+    response = SimpleNamespace(
+        returncode=0, stdout=json.dumps({"status": "success", "data": {"alerts": alerts}}), stderr=""
+    )
+    monkeypatch.setattr(alert_oracle.subprocess, "run", lambda *args, **run_kwargs: response)
+    monkeypatch.setattr(alert_oracle, "_get_benchmark_status", lambda: "mitigation")
+    monkeypatch.setattr(alert_oracle.time, "sleep", lambda _: None)
+    oracle = AlertOracle(
+        "hotel-reservation", buffer_seconds=0, sustained_silence_seconds=0, resolve_grace_seconds=0, **kwargs
+    )
+
+    result = oracle.validate()
+
+    assert result.success is expected_success
+    assert result.issues == expected_issues
+
+
 class _FakeClock:
     """Deterministic clock: ``sleep`` advances ``monotonic`` without waiting."""
 
