@@ -51,6 +51,7 @@ from sregym.service.kubectl import ContainerPlatformError
 from sregym.traces import postprocess as trace_postprocess
 from sregym.traces import store as trace_store
 
+DEFAULT_SUITE = "2.0"
 LAUNCHER = AgentLauncher()
 _launcher_cleanup_lock = threading.Lock()
 logger = logging.getLogger(__name__)
@@ -1250,20 +1251,19 @@ def _run_benchmark(args, *, judge_backend: str = "api", agent_image: str | None 
         return results
 
 
-if __name__ == "__main__":
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run SREGym benchmark suite")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--problem",
         type=str,
         default=None,
-        help="Run only a specific problem by its ID (e.g., 'target_port')",
+        help="Run one problem by its ID (e.g., 'network_policy_block')",
     )
     selection.add_argument(
         "--suite",
         choices=tuple(PROBLEM_SETS),
-        default=None,
-        help="Run a named problem set (e.g., 'sregym-lite')",
+        help=f"Run a named benchmark suite (default {DEFAULT_SUITE} when no --problem is given)",
     )
     # Deliberately outside the selection group: which stages run is independent
     # of which problems run, so --stages composes with both --problem and
@@ -1410,7 +1410,7 @@ if __name__ == "__main__":
         metavar="SECONDS",
         help="Override per-problem propagation duration (seconds to wait after fault injection, before the agent starts)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.n_attempts is not None and args.n_attempts < 1:
         parser.error("--n-attempts must be a positive integer")
@@ -1421,6 +1421,14 @@ if __name__ == "__main__":
     if args.use_external_harness and args.suite:
         parser.error("--use-external-harness cannot be used with --suite; use --problem instead")
 
+    # An argparse default would also select a suite for single-problem and external runs.
+    if args.suite is None and args.problem is None and not args.use_external_harness:
+        args.suite = DEFAULT_SUITE
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
     if args.check_setup:
         from sregym.setup_check import SetupCheckOptions, run_setup_check
 

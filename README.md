@@ -170,7 +170,8 @@ export AWS_PROFILE="bedrock"
 export AWS_DEFAULT_REGION="us-east-2"
 ```
 
-2. Run the full benchmark:
+2. Run all **20 problems in SREGym 2.0**. This is the default when you omit
+   both `--suite` and `--problem`.
 ```bash
 uv run main.py --agent stratus --model gpt-5
 ```
@@ -180,10 +181,11 @@ Or start with SREGym-Lite:
 uv run main.py --suite sregym-lite --agent stratus --model gpt-5
 ```
 
-SREGym 2.0 has **20 problems**. Run all 20 with `--suite 2.0` or the 16
-[Harbor-compatible problems](docs/harbor.md#generate-tasks) with
-`--suite 2.0-harbor`. Both include Airport Meal Clearing, Metering Corrections
-Handoff and Shuffle Scale-Out. The other four require native SREGym.
+Use `--suite 2.0` to select the default explicitly, or `--suite 2.0-harbor`
+to run the 16 [Harbor-compatible problems](docs/harbor.md#generate-tasks).
+Both include Airport Meal Clearing, Metering Corrections Handoff and Shuffle
+Scale-Out. The other four require native SREGym. Use `--problem <id>` to run
+one registered problem, including problems outside the default suite.
 The six postmortem recreations previously labeled 2.0 now use `--suite 3.0`.
 
 <details>
