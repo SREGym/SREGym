@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import subprocess
 import threading
 import time
@@ -83,8 +84,6 @@ class AgenticRetryWorkload:
         self._succeeded_count = 0
         self._failed_count = 0
         self._fault_active = False
-        self._fault_triggered = False
-        self._mitigation_applied = False
 
         # Live metric baseline tracking for rate and amplification deltas
         self._last_snapshot_time = time.time()
@@ -105,6 +104,7 @@ class AgenticRetryWorkload:
             self.orchestrator_forward.start()
             self.gateway_forward.start()
             self.data_api_forward.start()
+        self.reset_metric_baseline()
 
         self._worker_thread = threading.Thread(target=self._run_loop, daemon=True)
         self._worker_thread.start()
@@ -182,7 +182,6 @@ class AgenticRetryWorkload:
     def inject_latency_fault(self, latency_ms: float = 1500.0, duration_seconds: float = 10.0):
         """Sends HTTP POST to Data API /admin/fault on control port to inject transient latency perturbation."""
         self._fault_active = True
-        self._fault_triggered = True
         if not self.test_mode and not self.data_api_forward._healthy():
             self.data_api_forward.start()
         port = self.data_api_forward.local_port or 8003
@@ -221,8 +220,6 @@ class AgenticRetryWorkload:
         self,
         cap_planner_retries: int = 1,
         disable_nested_retries: bool = True,
-        enable_backoff: bool = True,
-        shed_stale_queue: bool = True,
         enable_cancellation: bool = True,
         enable_retry_budget: bool = True,
     ):
@@ -232,8 +229,6 @@ class AgenticRetryWorkload:
             self.tool_max_retries = 1
             self.transport_max_retries = 1
         self._fault_active = False
-        self._fault_triggered = False
-        self._mitigation_applied = True
 
         policy = {
             "workflow": {
@@ -242,8 +237,8 @@ class AgenticRetryWorkload:
                 "max_inflight": 25,
                 "cancel_children_on_timeout": enable_cancellation,
             },
-            "tool": {"timeout_ms": 1000, "max_attempts": 1 if disable_nested_retries else 2},
-            "transport": {"timeout_ms": 600, "max_attempts": 1 if disable_nested_retries else 2},
+            "tool": {"timeout_ms": 1500, "max_attempts": 1 if disable_nested_retries else 2},
+            "transport": {"timeout_ms": 900, "max_attempts": 1 if disable_nested_retries else 2},
             "retry_budget": {"enabled": enable_retry_budget, "max_physical_attempts_per_workflow": 4},
         }
         if self.test_mode:
@@ -343,6 +338,9 @@ class AgenticRetryWorkload:
 
     def snapshot(self, window_seconds: float = 5.0) -> WorkloadSnapshot:
         """Samples metrics over the given window. Reads live metrics from pods without synthetic fallbacks."""
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be positive")
+
         now = time.time()
         window_start = now - window_seconds
         elapsed_delta = max(0.5, now - self._last_snapshot_time)
@@ -353,8 +351,8 @@ class AgenticRetryWorkload:
             succeeded_recent = sum(1 for item in recent if item[1])
 
             durations = sorted([item[2] for item in recent])
-            p95 = durations[int(len(durations) * 0.95)] if durations else 0.25
-            rate = total_recent / max(1.0, window_seconds)
+            p95 = durations[math.ceil(len(durations) * 0.95) - 1] if durations else 0.25
+            rate = total_recent / window_seconds
             client_success_rate = (succeeded_recent / total_recent) if total_recent > 0 else 0.95
 
             submitted_count = self._submitted_count
@@ -432,7 +430,7 @@ class AgenticRetryWorkload:
             active_workers = int(data_metrics["backend_active_requests"])
             orphaned = int(data_metrics["orphaned_operations_active"])
 
-            success_rate = delta_goodput / delta_logical if delta_logical > 0 else client_success_rate
+            success_rate = client_success_rate
 
             return WorkloadSnapshot(
                 submitted=submitted_count,
@@ -461,14 +459,13 @@ class AgenticRetryWorkload:
             )
 
         # 2. Test mode mock double (active ONLY during offline unit tests when test_mode=True)
-        is_metastable = self._fault_active or (self._fault_triggered and not self._mitigation_applied)
-        amp_ratio = 9.5 if self._fault_active else (2.4 if is_metastable else 1.05)
-        branch_amp = 3.0 if self._fault_active else (2.0 if is_metastable else 1.0)
-        queue_depth = 45 if self._fault_active else (25 if is_metastable else 0)
+        amp_ratio = 9.5 if self._fault_active else 1.05
+        branch_amp = 3.0 if self._fault_active else 1.0
+        queue_depth = 45 if self._fault_active else 0
         db_waiting = queue_depth
-        active_workers = 25 if is_metastable else 8
-        orphaned = 24 if is_metastable else 0
-        success_rate = 0.40 if self._fault_active else (0.50 if is_metastable else 0.98)
+        active_workers = 25 if self._fault_active else 8
+        orphaned = 24 if self._fault_active else 0
+        success_rate = 0.40 if self._fault_active else 0.98
         goodput = rate * success_rate
 
         return WorkloadSnapshot(
