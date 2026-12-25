@@ -70,7 +70,11 @@ class BaseAgent:
 
     def should_continue(self, state: State):
         last_message = state["messages"][-1]
-        if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
+        if not isinstance(last_message, AIMessage):
+            return END
+        if not last_message.tool_calls:
+            if not state.get("submitted", False):
+                return "force_submit"
             return END
         return "tool_node"
 
@@ -82,8 +86,12 @@ class BaseAgent:
         return "call_model"
 
     async def force_submit(self, state: State):
-        self.logger.warning(f"Agent reached step limit ({self.max_step}), forcing submission.")
-        prompt = HumanMessage("You have reached your step limit. Please submit your best answer using the submit tool.")
+        if state.get("num_steps", self.max_step) >= self.max_step:
+            self.logger.warning(f"Agent reached step limit ({self.max_step}), forcing submission.")
+            prompt = HumanMessage("You have reached your step limit. Please submit your best answer using the submit tool.")
+        else:
+            self.logger.warning("Agent stopped without calling submit_tool, forcing submission.")
+            prompt = HumanMessage("You have not submitted an answer yet. Please submit your best answer using the submit tool.")
         ai_message = self.llm.inference(messages=state["messages"] + [prompt], tools=[self.submit_tool])
 
         if isinstance(ai_message, AIMessage) and ai_message.tool_calls:
