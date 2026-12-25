@@ -68,7 +68,12 @@ SREGym is used by researchers and engineers at organizations including:
   <a href="https://www.paloaltonetworks.com/#gh-light-mode-only"><img src="assets/who-uses/light/palo-alto-networks.png" alt="Palo Alto Networks" height="29"></a><a href="https://www.paloaltonetworks.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/palo-alto-networks.png" alt="Palo Alto Networks" height="29"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://stackgen.com/#gh-light-mode-only"><img src="assets/who-uses/light/stackgen.png" alt="StackGen" height="30"></a><a href="https://stackgen.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/stackgen.png" alt="StackGen" height="30"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.redhat.com/en#gh-light-mode-only"><img src="assets/who-uses/light/redhat.png" alt="Red Hat" height="33"></a><a href="https://www.redhat.com/en#gh-dark-mode-only"><img src="assets/who-uses/dark/redhat.png" alt="Red Hat" height="33"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://talkops.ai/#gh-light-mode-only"><img src="assets/who-uses/light/talkops.png" alt="TalkOps" height="42"></a><a href="https://talkops.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/talkops.png" alt="TalkOps" height="42"></a>
+  <a href="https://talkops.ai/#gh-light-mode-only"><img src="assets/who-uses/light/talkops.png" alt="TalkOps" height="42"></a><a href="https://talkops.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/talkops.png" alt="TalkOps" height="42"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://seylo.in/#gh-light-mode-only"><img src="assets/who-uses/light/seylo.png" alt="Seylo" height="40"></a><a href="https://seylo.in/#gh-dark-mode-only"><img src="assets/who-uses/dark/seylo.png" alt="Seylo" height="40"></a>
+</p>
+
+<p align="center">
+  <a href="https://efresur.cn/#gh-light-mode-only"><img src="assets/who-uses/light/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a><a href="https://efresur.cn/#gh-dark-mode-only"><img src="assets/who-uses/dark/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a>
 </p>
 
 <p align="center">
