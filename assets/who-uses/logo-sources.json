@@ -56,5 +56,9 @@
   "redhat-light.svg": "https://www.redhat.com/cms/managed-files/Brand_Standars-Red_Hat-_color_on-white.svg (official horizontal logo; example background rectangle removed and outer canvas trimmed; logo paths and colors unchanged)",
   "redhat-dark.svg": "https://www.redhat.com/rhdc/managed-files/Brand_Standars-Red_Hat-_color_on-black.svg (official horizontal logo; example background rectangle removed and outer canvas trimmed; logo paths and colors unchanged)",
   "talkops-original.svg": "https://talkops.ai/img/talkops-logo-dark.svg (official header logo, unchanged)",
-  "talkops.svg": "Official TalkOps header logo with Inter weight 700 and 500 text outlined. Fonts linked by https://talkops.ai/assets/css/styles.cd5c184b.css from https://fonts.googleapis.com/; logo geometry and colors preserved. Dark text used only in the prepared light-theme PNG."
+  "talkops.svg": "Official TalkOps header logo with Inter weight 700 and 500 text outlined. Fonts linked by https://talkops.ai/assets/css/styles.cd5c184b.css from https://fonts.googleapis.com/; logo geometry and colors preserved. Dark text used only in the prepared light-theme PNG.",
+  "seylo-light.svg": "https://seylo.in/assets/brand/2026-11/lockup-horizontal-light.svg (official horizontal logo for light backgrounds)",
+  "seylo-dark.svg": "https://seylo.in/assets/brand/2026-11/lockup-horizontal-dark.svg (official horizontal logo for dark backgrounds)",
+  "enterpriseflow-mark.svg": "https://efresur.cn/logo-ef-key-dark.svg (official EF pixel-key symbol)",
+  "enterpriseflow.svg": "Official symbol plus EnterpriseFlow header wordmark from https://efresur.cn/ and https://efresur.cn/styles.css. Native macOS system lettering outlined at weight 750, optical size 17, font size 16, and -0.025em tracking. Version subtitle omitted; light PNG changes white fills to dark and preserves the blue gradient."
 }
