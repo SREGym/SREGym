@@ -1,0 +1,8 @@
+{
+  "Name": "GitLab CE",
+  "Namespace": "gitlab-ce",
+  "Desc": "GitLab Community Edition used by the platform team (group platform with projects api, web and infra), with external CloudNativePG PostgreSQL, persistent Redis, repository storage and configuration. One application pod runs Puma, Sidekiq and Gitaly. Team members watch the group's projects: issue notifications are delivered over SMTP through Sidekiq's mailers queue to the team's mail provider, which publishes a read-only delivery audit at http://notification-mailbox:8080/messages. The delivery-monitor deployment compares the group's new issues with that audit and logs notifications that did not arrive.",
+  "frontend_service": "gitlab-ce",
+  "frontend_port": 80,
+  "Supported Operations": ["Read and write projects, issues and Git files", "Inspect PostgreSQL and Redis", "Inspect application, Sidekiq and monitor logs", "Read the mail provider's delivery audit"]
+}

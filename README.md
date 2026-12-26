@@ -138,6 +138,8 @@ SREGym can be run on an emulated cluster using [kind](https://kind.sigs.k8s.io/)
 
 For an experimental Docker-in-Docker environment with a private cluster per run,
 including parallel problem execution, see the [DinD guide](./docker/dind/README.md).
+To run SREGym problems as [Harbor](https://harborframework.com) tasks on top of it,
+see [Running SREGym on Harbor](./docs/harbor.md).
 
 **Note:** If you run into pod crashes or "too many open files" errors, see the [kind README](./kind/README.md) for required host kernel settings and troubleshooting.
 
@@ -181,7 +183,8 @@ export AWS_PROFILE="bedrock"
 export AWS_DEFAULT_REGION="us-east-2"
 ```
 
-2. Run the full benchmark:
+2. Run all **20 problems in SREGym 2.0**. This is the default when you omit
+   both `--suite` and `--problem`.
 ```bash
 uv run main.py --agent stratus --model gpt-5
 ```
@@ -191,9 +194,45 @@ Or start with SREGym-Lite:
 uv run main.py --suite sregym-lite --agent stratus --model gpt-5
 ```
 
-Or run the SREGym-Lite faults on Frappe, Saleor and Slack Spine (see [the ported suite](./docs/SREGym-Lite-IA.md)):
+Use `--suite 2.0` to select the default explicitly, or `--suite 2.0-harbor`
+to run the 16 [Harbor-compatible problems](docs/harbor.md#generate-tasks).
+Both include Airport Meal Clearing, Metering Corrections Handoff and Shuffle
+Scale-Out. The other four require native SREGym. Use `--problem <id>` to run
+one registered problem, including problems outside the default suite.
+The six postmortem recreations previously labeled 2.0 now use `--suite 3.0`.
+
+<details>
+<summary>Prepare the native 2.0 suite</summary>
+
+On a Linux x86-64 host, run the following from the repository root after
+creating the benchmark cluster. The Airport build downloads and verifies
+the JDK, Flink and Kafka dependencies and builds the four JARs outside the
+agent's time limit. See the [airport operations guide](docs/airport-meal-clearing.md).
+
 ```bash
-uv run main.py --suite sregym-lite-ia --agent stratus --model gpt-5
+MEAL_BUILD_DISPATCH=1 bash sregym/conductor/problems/assets/airport_meal_clearing/stream/build.sh
+```
+
+Shuffle uses two workload images built from this checkout. For Kind, build
+and load them once per cluster. Set `KIND_CLUSTER_NAME` for a named cluster.
+
+```bash
+orders=ghcr.io/sregym/shuffle-orders:20261013.1
+helper=ghcr.io/sregym/shuffle-helper:20261013.1
+docker build --target runtime -t "$orders" docker/apps/shuffle
+docker build --target helper -t "$helper" docker/apps/shuffle
+kind load docker-image "$orders" "$helper" --name "${KIND_CLUSTER_NAME:-kind}"
+```
+
+For other clusters, make the same images available to the workers and set
+`SHUFFLE_IMAGE` and `SHUFFLE_HELPER_IMAGE` if their tags differ. The Harbor
+tasks build these dependencies automatically.
+
+</details>
+
+Or run the SREGym-Lite faults on Frappe, Saleor and Slack Spine (see [the ported suite](./docs/SREGym-Lite-Ported.md)):
+```bash
+uv run main.py --suite sregym-lite-ported --agent stratus --model gpt-5
 ```
 
 Use `--judge-model` to override the judge model separately (defaults to `--model`):
@@ -462,5 +501,10 @@ We are grateful to the generous support from
 * Anthropic ([AI for Science Program](https://www.anthropic.com/news/ai-for-science-program))
 * [Cohere Labs Catalyst Grant](https://cohere.com/research/grants)
 
+The Frappe, Saleor and Slack Spine applications and five of their problems are
+adapted from [Incident Arena](https://github.com/abundant-ai/incident-arena)
+(Apache-2.0), with SREGym fixes; see [the scenario guide](docs/scenario-problems.md).
+
 ## License
-Licensed under the [MIT](LICENSE.txt) license.
+Licensed under the [MIT](LICENSE.txt) license. Third-party components keep their
+own licenses (see the `LICENSE-*` and `NOTICE` files next to them).

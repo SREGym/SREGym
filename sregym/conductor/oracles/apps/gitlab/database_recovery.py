@@ -15,10 +15,17 @@ def compare_records(expected, actual):
     for table, keys in KEYS.items():
         original = {tuple(row[k] for k in keys): row for row in expected[table]}
         current = {tuple(row[k] for k in keys): row for row in actual[table]}
+        changed = [(key, row) for key, row in original.items() if key in current and current[key] != row]
         report[table] = {
             "expected": len(original),
             "missing": sum(key not in current for key in original),
-            "changed": sum(key in current and current[key] != row for key, row in original.items()),
+            "changed": len(changed),
+            # Which columns, not only how many rows: the snapshot grades columns the journals do
+            # not carry (an issue's author_id and state_id), so "30 issues changed" leaves whoever
+            # reads the verdict with no way to tell a wrong restore from a wrong principal.
+            "changed_columns": sorted(
+                {column for key, row in changed for column, value in row.items() if current[key].get(column) != value}
+            ),
         }
 
     def counts(rows):

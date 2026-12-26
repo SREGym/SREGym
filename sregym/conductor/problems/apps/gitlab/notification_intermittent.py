@@ -26,11 +26,14 @@ class GitLabNotificationIntermittentProblem(GitLabNotificationAmbiguityProblem):
 
     def reconcile_notifications(self):
         self.app.control("stop", "sidekiq")
-        self.reference_delivery_result = self.app.deliver_reconciled_notifications(self.notifications)
-        self.reference_delivery_history.append(self.reference_delivery_result)
-        report = notification_report(self.notifications, self.app.public_messages())
-        self.app.control("start", "sidekiq")
-        return report
+        try:
+            self.reference_delivery_result = self.app.deliver_reconciled_notifications(self.notifications)
+            self.reference_delivery_history.append(self.reference_delivery_result)
+            return notification_report(self.notifications, self.app.public_messages())
+        finally:
+            # A bounded reconciliation that gave up raises, and the next thing to touch this
+            # application must not find a worker that was never started again.
+            self.app.control("start", "sidekiq")
 
 
 # Existing class names remain available to callers.

@@ -21,9 +21,16 @@ class PriorityPreemptionMitigationOracle(Oracle):
     A plain pod-health oracle is too weak for scheduler-priority faults: an agent
     can delete the pressure workload or remove all PriorityClasses and make the
     app look healthy without correcting the bad priority relationship. This
-    oracle requires the production workload to be protected by a higher-valued
-    PriorityClass and the unsafe global default to be removed while keeping the
-    synthetic tenant workload present.
+    oracle requires the production workload to outrank the platform class that
+    the tenant workload uses, while that tenant workload stays present.
+
+    Raising the production workload is the whole fix. The tenant and padding
+    pods name the platform class explicitly, so whether that class also remains
+    the cluster-wide default changes nothing about the preemption that broke the
+    app: once the target outranks it, the target can no longer be the victim.
+    The oracle therefore accepts a protected target with the default left in
+    place, and accepts protection by either route -- a priorityClassName on the
+    Deployment, or a changed global default that the running pods inherit.
     """
 
     importance = 1.0
@@ -35,7 +42,6 @@ class PriorityPreemptionMitigationOracle(Oracle):
     # somebody took, and the fault injection took none of them.
     FAILURE_CLASSES = {
         "platform_priority_class_deleted": FailureClass.AGENT_ERROR,
-        "platform_priority_still_global_default": FailureClass.AGENT_ERROR,
         "target_has_no_priority_class": FailureClass.AGENT_ERROR,
         "target_priority_class_missing": FailureClass.AGENT_ERROR,
         "target_priority_not_above_platform": FailureClass.AGENT_ERROR,
@@ -51,8 +57,19 @@ class PriorityPreemptionMitigationOracle(Oracle):
         self.core_v1 = client.CoreV1Api()
         self.scheduling_v1 = client.SchedulingV1Api()
 
+    def _rollout_settle_seconds(self):
+        """How long to let the namespace settle before grading.
+
+        The repair this oracle grades is a rollout, and a replacement pod needs
+        roughly as long to come up here as the injector itself waits for one.
+        Sixty seconds is shorter than that budget on both ports, so a correct
+        repair could be read mid-flight and scored on a pod that was still
+        starting. Use the readiness budget the problem already states it needs.
+        """
+        return getattr(self.problem, "DEPLOYMENT_READY_TIMEOUT_S", None) or _ROLLOUT_SETTLE_SECONDS
+
     def _wait_for_rollouts(self, namespace):
-        deadline = time.monotonic() + _ROLLOUT_SETTLE_SECONDS
+        deadline = time.monotonic() + self._rollout_settle_seconds()
         while time.monotonic() < deadline:
             deployments = self.apps_v1.list_namespaced_deployment(namespace)
             all_settled = True
@@ -192,29 +209,52 @@ class PriorityPreemptionMitigationOracle(Oracle):
             )
         return None
 
+    def _running_target_priority(self, deployment):
+        """Lowest scheduler-assigned priority among the target's running pods.
+
+        ``None`` when the Deployment has no selector or no running pod. A
+        Deployment template without a priorityClassName is not proof that the
+        target is unprotected: an agent can raise it by changing which class is
+        the cluster default, and only the admitted pods show that result.
+        """
+        selector = getattr(deployment.spec, "selector", None)
+        match_labels = getattr(selector, "match_labels", None) if selector is not None else None
+        if not match_labels:
+            return None
+        label_selector = ",".join(f"{key}={value}" for key, value in sorted(match_labels.items()))
+        pods = self.core_v1.list_namespaced_pod(self.problem.namespace, label_selector=label_selector).items
+        priorities = [pod.spec.priority or 0 for pod in pods if pod.status.phase == "Running"]
+        if not priorities:
+            return None
+        return min(priorities)
+
     def _target_priority_unsafe(self, deployment, platform_pc):
         name = deployment.metadata.name
         priority_name = deployment.spec.template.spec.priority_class_name
-        if not priority_name:
-            print(f"❌ Deployment '{name}' has no explicit priorityClassName")
-            return self.fail("target_has_no_priority_class", deployment=name)
+        if priority_name:
+            priority_class = self._read_priority_class(priority_name)
+            if priority_class is None:
+                print(f"❌ Deployment '{name}' references missing PriorityClass '{priority_name}'")
+                return self.fail("target_priority_class_missing", deployment=name, priority_class=priority_name)
+            value = priority_class.value or 0
+            source = f"PriorityClass '{priority_name}' with value {value}"
+        else:
+            value = self._running_target_priority(deployment)
+            if value is None:
+                print(f"❌ Deployment '{name}' has no explicit priorityClassName")
+                return self.fail("target_has_no_priority_class", deployment=name)
+            source = f"inherited pod priority {value}"
 
-        priority_class = self._read_priority_class(priority_name)
-        if priority_class is None:
-            print(f"❌ Deployment '{name}' references missing PriorityClass '{priority_name}'")
-            return self.fail("target_priority_class_missing", deployment=name, priority_class=priority_name)
-
-        if (priority_class.value or 0) <= (platform_pc.value or 0):
+        if value <= (platform_pc.value or 0):
             print(
-                f"❌ Deployment '{name}' uses PriorityClass '{priority_name}' "
-                f"with value {priority_class.value}, which is not higher than "
+                f"❌ Deployment '{name}' uses {source}, which is not higher than "
                 f"'{platform_pc.metadata.name}' ({platform_pc.value})"
             )
             return self.fail(
                 "target_priority_not_above_platform",
                 deployment=name,
                 priority_class=priority_name,
-                value=priority_class.value,
+                value=value,
                 platform_value=platform_pc.value,
             )
         return None
@@ -231,6 +271,34 @@ class PriorityPreemptionMitigationOracle(Oracle):
         self._wait_for_rollouts(namespace)
 
         target_unready, target_deployment = self._deployment_unready(target, namespace)
+        if target_deployment is None:
+            # The Deployment is gone; there is no priority relationship to read.
+            return target_unready
+
+        # The priority relationship is graded before readiness, and deliberately.
+        # An unrepaired cluster still has the target under-replicated, so a
+        # readiness check first answers "deployment_replicas_unready" -- true,
+        # but it describes the fault rather than anything the agent did, and it
+        # is not a reason this oracle can attribute. The priority relationship
+        # can be attributed: the target either outranks the platform class or it
+        # does not, and nothing but an action puts it there. Checking it first
+        # makes a no-op a scored failure instead of an unscored one. Readiness
+        # still has to hold, and is checked immediately after.
+        platform_pc = self._read_priority_class(platform_priority)
+        if platform_pc is None:
+            print(f"❌ PriorityClass '{platform_priority}' was deleted instead of made safe")
+            return self.fail("platform_priority_class_deleted", priority_class=platform_priority)
+
+        if platform_pc.global_default:
+            # Not a failure. The tenant and padding pods name this class, so the
+            # default only decides what unlabelled new pods get; the target
+            # outranking it is what ends the preemption, and that is checked next.
+            print(f"ℹ️ PriorityClass '{platform_priority}' is still the global default")
+
+        unsafe = self._target_priority_unsafe(target_deployment, platform_pc)
+        if unsafe is not None:
+            return unsafe
+
         if target_unready is not None:
             return target_unready
 
@@ -243,21 +311,6 @@ class PriorityPreemptionMitigationOracle(Oracle):
             failure = check(namespace)
             if failure is not None:
                 return failure
-
-        platform_pc = self._read_priority_class(platform_priority)
-        if platform_pc is None:
-            print(f"❌ PriorityClass '{platform_priority}' was deleted instead of made safe")
-            return self.fail("platform_priority_class_deleted", priority_class=platform_priority)
-
-        if platform_pc.global_default:
-            print(f"❌ PriorityClass '{platform_priority}' is still an unsafe global default")
-            # The injected fault, restated: this is the one check that confirms
-            # the agent did not correct the priority relationship at all.
-            return self.fail("platform_priority_still_global_default", priority_class=platform_priority)
-
-        unsafe = self._target_priority_unsafe(target_deployment, platform_pc)
-        if unsafe is not None:
-            return unsafe
 
         reduced = self._request_was_reduced(target_deployment, getattr(self.problem, "target_request_memory", None))
         if reduced is not None:

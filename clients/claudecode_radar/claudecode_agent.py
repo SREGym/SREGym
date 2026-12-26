@@ -21,7 +21,6 @@ filtered cluster view an agent's kubectl would.
 import json
 import logging
 import os
-import subprocess
 from pathlib import Path
 
 from clients.claudecode.claudecode_agent import ClaudeCodeAgent
@@ -82,7 +81,7 @@ class RadarClaudeCodeAgent(ClaudeCodeAgent):
         path.write_text(json.dumps({"mcpServers": {"radar": {"type": "http", "url": radar_mcp_url()}}}, indent=2))
         return path
 
-    def run(self, instruction: str) -> int:
+    def run(self, instruction: str, *, resume: bool = False) -> int:
         # Mirrors ClaudeCodeAgent.run; the only additions are marked RADAR.
         model = self.model_name.split("/")[-1]
         invalid_patterns = ["bedrock", "litellm", "azure", "openai", "watsonx", "gemini"]
@@ -114,7 +113,6 @@ class RadarClaudeCodeAgent(ClaudeCodeAgent):
             env["ANTHROPIC_API_KEY"] = api_key
 
         env["ANTHROPIC_MODEL"] = model
-        reasoning_effort = os.environ.get("AGENT_REASONING_EFFORT")
         if "MAX_THINKING_TOKENS" in os.environ:
             env["MAX_THINKING_TOKENS"] = os.environ["MAX_THINKING_TOKENS"]
 
@@ -123,18 +121,7 @@ class RadarClaudeCodeAgent(ClaudeCodeAgent):
         remove_cluster_access_from_container()
         routing = ROUTING_PATH.read_text()
 
-        command = [
-            "claude",
-            "--verbose",
-            "--output-format",
-            "stream-json",
-            "--thinking-display",
-            "summarized",
-            "-p",
-            instruction,
-        ]
-        if reasoning_effort:
-            command.extend(["--effort", reasoning_effort])
+        command = self.cli_command(instruction, resume=resume)
         # RADAR
         command.extend(["--mcp-config", str(mcp_config), "--strict-mcp-config"])
         command.extend(["--append-system-prompt", routing])
@@ -145,25 +132,4 @@ class RadarClaudeCodeAgent(ClaudeCodeAgent):
 
         logger.info(f"Executing command: {' '.join(c if c != routing else '<routing.md>' for c in command)}")
 
-        try:
-            with open(self.output_path, "w") as out_file:
-                process = subprocess.Popen(
-                    command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    env=env,
-                    text=True,
-                    bufsize=1,
-                )
-                for line in process.stdout:
-                    out_file.write(line)
-                    out_file.flush()
-                    print(line, end="", flush=True)
-                process.wait()
-
-            logger.info(f"Claude Code finished with return code: {process.returncode}")
-            return process.returncode
-        except Exception as e:
-            logger.error(f"Error running Claude Code: {e}")
-            raise
+        return self.stream(command, env, append=resume)

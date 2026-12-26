@@ -205,7 +205,6 @@ def test_terminal_eviction_records_do_not_reject_healthy_replacements(oracle, no
         ("Pending", "Evicted", "ReplicaSet", True),
         ("Failed", "Evicted", "StatefulSet", True),
         ("Failed", "Evicted", "ReplicaSet", False),
-        ("Failed", "Evicted", None, None),
     ],
 )
 def test_other_unhealthy_pods_are_not_ignored(oracle, phase, reason, owner_kind, controller):
@@ -228,13 +227,39 @@ def test_other_unhealthy_pods_are_not_ignored(oracle, phase, reason, owner_kind,
     assert oracle.evaluate()["reason"] == "pods_not_ready"
 
 
-def test_evicted_statistics_collector_is_not_silently_ignored(oracle):
+def test_an_evicted_statistics_collector_is_not_charged_to_the_trial(oracle):
+    """SREGym's own load-generator fetcher is a bare pod it creates itself.
+
+    This used to fail the grade, because the oracle's own exemptions only cover
+    pods with a controller. But the API proxy hides SREGym's load generators
+    from the agent, so it is a pod the agent cannot see, cannot fix and did not
+    deploy, and ``pods_not_ready`` is ambiguous, so the trial left the
+    denominator over it. The node and disk-pressure checks below are what carry
+    this problem's signal, and they are untouched.
+    """
     original = oracle.problem.kubectl.list_pods
     collector = client.V1Pod(
         metadata=client.V1ObjectMeta(name="collector", labels={"app": "locust-fetcher"}),
         status=client.V1PodStatus(phase="Failed", reason="Evicted"),
     )
     oracle.problem.kubectl.list_pods = lambda ns: SimpleNamespace(items=[collector, *original(ns).items])
+
+    assert oracle.evaluate()["success"] is True
+
+
+def test_an_evicted_application_pod_is_still_not_ignored(oracle):
+    """Control for the test above: ownership, not eviction, is the exemption.
+
+    The same evicted pod with the controller a Deployment would have given it
+    fails the grade, so this oracle's own exemptions have not widened.
+    """
+    original = oracle.problem.kubectl.list_pods
+    owner = client.V1OwnerReference(api_version="apps/v1", kind="StatefulSet", name="db", uid="db", controller=True)
+    evicted = client.V1Pod(
+        metadata=client.V1ObjectMeta(name="collector", owner_references=[owner]),
+        status=client.V1PodStatus(phase="Failed", reason="Evicted"),
+    )
+    oracle.problem.kubectl.list_pods = lambda ns: SimpleNamespace(items=[evicted, *original(ns).items])
 
     assert oracle.evaluate()["reason"] == "pods_not_ready"
 

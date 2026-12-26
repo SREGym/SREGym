@@ -19,7 +19,7 @@ _VARIANT_OF = {
 }
 SOURCE_PORTS.update({variant: SOURCE_PORTS[source] for variant, source in _VARIANT_OF.items()})
 PORTED_PROBLEMS = {problem_id: factory for problem_id, factory in SOURCE_PORTS.values()}
-LITE_IA_PORTS = {
+LITE_PORTS = {
     source: SOURCE_PORTS[source]
     for source in [
         "cronjob_sidecar_blocks_completion_hotel_reservation",

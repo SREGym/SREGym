@@ -20,6 +20,7 @@ from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.environment import configure_port, make_app
 from sregym.conductor.problems.incorrect_image import IncorrectImage, _OriginalImage
 from sregym.generators.fault.inject_app import ApplicationFaultInjector
+from sregym.state import state_path, write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -139,7 +140,7 @@ class UpdateIncompatibleCorrelatedSlack(Problem):
 
     @property
     def _state_path(self) -> Path:
-        return Path(f"/tmp/sregym-{self.namespace}-pg-images.json")
+        return state_path(f"sregym-{self.namespace}-pg-images.json")
 
     def _set_image(self, name: str, container: str, image: str) -> None:
         patch = {"spec": {"template": {"spec": {"containers": [{"name": container, "image": image}]}}}}
@@ -152,7 +153,7 @@ class UpdateIncompatibleCorrelatedSlack(Problem):
             sts = self.kubectl.apps_v1_api.read_namespaced_stateful_set(name, self.namespace)
             container = sts.spec.template.spec.containers[0]
             self.original_images.setdefault(name, (container.name, container.image))
-        self._state_path.write_text(json.dumps(self.original_images))
+        write_state(self._state_path, json.dumps(self.original_images))
         for name in self.faulty_service:
             self._set_image(name, self.original_images[name][0], self.BAD_IMAGE)
             print(f"StatefulSet: {name} | image -> {self.BAD_IMAGE}")
@@ -181,7 +182,7 @@ class ImageSlowLoadSlack(Problem):
     ``STORE_HOLD_MS``. Here the dose is 10s (a latent deploy-time env) and the
     toggle is pushed only onto svc-notification, so users' unread badges
     (``GET /unread``) take 10s and time out while everything else is fast.
-    (Incident Arena tasks 009/010 push the same event onto auth, workspace and
+    (Other scenarios push the same event onto auth, workspace and
     notification together with a 100-250 ms dose.)
     """
 

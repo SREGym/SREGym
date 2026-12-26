@@ -40,6 +40,7 @@ from sregym.generators.fault.inject_app import ApplicationFaultInjector
 from sregym.generators.noise.manager import get_noise_manager
 from sregym.service.apps.astronomy_shop import AstronomyShop
 from sregym.service.kubectl import KubeCtl
+from sregym.service.rollout import deployment_rollout_complete
 from sregym.utils.decorators import mark_fault_injected
 
 _ASSETS = Path(__file__).parent / "assets"
@@ -49,8 +50,7 @@ ROOT_CAUSE = (
     "any error instead of serving the product list it already fetched and cached, so it has no graceful "
     "degradation. A bounded product-catalog slowdown therefore turns into a recommendation outage: "
     "ListRecommendations fails with the upstream deadline error while every pod stays Running and "
-    "product-catalog itself is healthy. The fix is in recommendation_server.py. Keep a reasonable timeout and "
-    "fall back to the cached, bounded-stale product list when product-catalog fails."
+    "product-catalog itself is healthy."
 )
 
 # Calls ListRecommendations, normally from a short-lived client pod built from the stock recommendation image (it
@@ -193,6 +193,9 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
         try:
             self._client_image = self._deployment_image(self.RECOMMENDATION)
             self._overlay(self._buggy_source)
+            # Settle before measuring anything: a pod from the previous revision still answers, and the
+            # delay below only reaches the pods that exist when it is applied.
+            self.wait_for_rollout()
             if not self._overlay_live(present=self.BUGGY_MARKER, absent=self.FIXED_MARKER):
                 raise RuntimeError(f"the recommendation overlay is not live at {self.SOURCE_PATH}")
             self.wait_until_answering()
@@ -236,6 +239,7 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
         # because the oracle must pass after recovery.
         try:
             self._overlay(self._fixed_source)
+            self.wait_for_rollout()
             if not self._overlay_live(present=self.FIXED_MARKER):
                 raise RuntimeError(f"the fixed recommendation code is not live at {self.SOURCE_PATH}")
             self.wait_until_answering()
@@ -313,10 +317,10 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
         )
         return self.CHAOS_NAME in out
 
-    def measure_upstream(self) -> dict | None:
+    def measure_upstream(self, pod: str | None = None) -> dict | None:
         """
-        Time one ListProducts call from the recommendation pod to a product-catalog pod: {"addr", "s", "code"},
-        or None if that cannot be done.
+        Time one ListProducts call from a recommendation pod to a product-catalog pod: {"addr", "s", "code"},
+        or None if that cannot be done. Without `pod`, the newest pod of the current rollout.
 
         It goes to the pod IP, not the name, so a hostAliases or DNS change in the recommendation pod can't make a
         product-catalog copy look like the delayed original.
@@ -326,30 +330,79 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
             addresses = self.upstream_addrs()
             if not addresses:
                 return None
-            out = self._exec_in_rollout(_UPSTREAM_SCRIPT, [addresses[0], str(timeout_s)], timeout=timeout_s + 30)
+            out = self._exec_in_rollout(
+                _UPSTREAM_SCRIPT, [addresses[0], str(timeout_s)], timeout=timeout_s + 30, pod=pod
+            )
             return json.loads(out.strip().splitlines()[-1])
         except (RuntimeError, ValueError, IndexError):
             return None
 
-    def delay_active(self) -> bool | None:
+    def delay_active(self, pod: str | None = None) -> bool | None:
         """
         True when a direct call to product-catalog is as slow as the injected delay, False when it is fast
         and answers OK. None when that cannot be told (exec failed, or a fast error).
         """
-        upstream = self.measure_upstream()
+        upstream = self.measure_upstream(pod=pod)
         if upstream is None:
             return None
         if upstream["s"] >= self.delay_active_min_s:
             return True
         return False if upstream["code"] == "OK" else None
 
+    def delay_active_on_rollout(self) -> bool | None:
+        """
+        The delay's state as every pod of the current rollout sees it, or None while they disagree.
+
+        Chaos Mesh selects the pods that exist when the NetworkChaos is created, and the keep-alive Schedule
+        re-applies it only every 30 s, so a pod that joined the rollout in between is not held yet. One
+        measurement from the newest pod used to stand for all of them: that is how an injection could report a
+        live delay and then watch recommendation answer in full, and how it could report no delay at all.
+        """
+        try:
+            pods = self.rollout_pods()
+        except RuntimeError:
+            return None
+        if not pods:
+            return None
+        states = [self.delay_active(pod=pod) for pod in pods]
+        if None in states:
+            return None
+        if all(states):
+            return True
+        if not any(states):
+            return False
+        return None
+
     def wait_for_delay(self, active: bool, timeout_s: float = 90) -> bool:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            if self.delay_active() is active:
+            if self.delay_active_on_rollout() is active:
                 return True
             time.sleep(3)
         return False
+
+    def wait_for_rollout(self, timeout_s: float = 180) -> None:
+        """
+        Wait until the recommendation Deployment has finished rolling out and no replaced pod is still running.
+
+        An overlay apply restarts the Deployment. Until that settles, `rollout_pods()` can still hold a pod
+        running the previous source, and a delay applied in that window reaches a pod that is about to go away.
+        Both shapes of injection failure seen in calibration start here.
+        """
+        deadline = time.monotonic() + timeout_s
+        last = None
+        while time.monotonic() < deadline:
+            try:
+                deployment = self.kubectl.apps_v1_api.read_namespaced_deployment(self.RECOMMENDATION, self.namespace)
+            except ApiException as exc:
+                raise RuntimeError(f"could not read the recommendation rollout: {exc.status} {exc.reason}") from exc
+            desired = deployment.spec.replicas or 0
+            settled = deployment_rollout_complete(deployment) and len(self.rollout_pods()) == desired
+            if settled:
+                return
+            last = deployment.status
+            time.sleep(3)
+        raise RuntimeError(f"the recommendation rollout did not settle in {timeout_s:.0f}s: {last}")
 
     def probe_recommendations(
         self,

@@ -69,6 +69,11 @@ def recovery_workflow(client, mode, **args):
             result.append({**record, "iid": issue["iid"]})
     elif mode in ("replay", "verify"):
         result = reconcile(client, args["receipts"], write=mode == "replay")
+    elif mode == "discard":
+        # Remove issues a probe created, so an evaluation leaves no business records behind.
+        for receipt in args["receipts"]:
+            client.call("DELETE", f"/api/v4/projects/{receipt['project']}/issues/{receipt['iid']}")
+        result = {"discarded": len(args["receipts"])}
     elif mode == "git":
         result = {}
         for project in client.call("GET", "/api/v4/projects?owned=true&per_page=100"):

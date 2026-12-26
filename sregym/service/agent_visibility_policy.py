@@ -1,10 +1,16 @@
 """Shared rules for the Kubernetes and observability data shown to agents."""
 
+import base64
+import binascii
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 HIDDEN_NAMESPACES: set[str] = {"chaos-mesh", "khaos"}
+# Where harness-owned workloads run. Anything the agent must not meet belongs
+# here rather than beside the application, because the rules below hide the
+# whole namespace and nothing else has to remember the object.
+HIDDEN_WORKLOAD_NAMESPACE = "khaos"
 HIDDEN_OBJECT_PATTERN = rf"(^|[^a-z0-9-])({'|'.join(sorted(HIDDEN_NAMESPACES))})/"
 HIDDEN_LABELS: dict[str, set[str]] = {
     "app": {"load-generator", "locust-fetcher"},
@@ -45,6 +51,34 @@ def is_helm_release_secret(resource: dict) -> bool:
     return resource.get("type") == HELM_RELEASE_SECRET_TYPE or name.startswith(HELM_RELEASE_SECRET_NAME_PREFIX)
 
 
+def _data_values(resource: dict) -> Iterator[str]:
+    """Yield each value of a ConfigMap or Secret data map, base64 decoded where it is."""
+    for field in ("data", "stringData"):
+        data = resource.get(field)
+        if not isinstance(data, dict):
+            continue
+        for value in data.values():
+            if not isinstance(value, str):
+                continue
+            yield value
+            try:
+                yield base64.b64decode(value, validate=True).decode("utf-8", "ignore")
+            except (binascii.Error, ValueError):
+                continue
+
+
+def is_collector_configuration(resource: dict) -> bool:
+    """Identify config objects that would show the agent the harness's own filter rules.
+
+    Prometheus and promtail keep their scrape and relabel rules in a ConfigMap
+    or Secret in ``observe``, which the agent can read. Those rules name the
+    namespaces hidden from it and the action taken on them, which says far more
+    than the metrics and log lines they drop. Matching on content rather than on
+    a list of object names keeps a collector added later from reopening this.
+    """
+    return any(mentions_chaos_mesh(text) or names_hidden_object(text) for text in _data_values(resource))
+
+
 def is_chaos_event(resource: dict, hidden_namespaces: set[str]) -> bool:
     # Kubernetes omits kind from items in an EventList, including watch events.
     if resource.get("kind") != "Event" and "involvedObject" not in resource and "regarding" not in resource:
@@ -80,6 +114,7 @@ def is_hidden_resource(
         metadata.get("namespace") in hidden_namespaces
         or has_hidden_label
         or is_helm_release_secret(resource)
+        or is_collector_configuration(resource)
         or is_chaos_event(resource, hidden_namespaces)
         or is_hidden_workload_event(resource, is_hidden_reference)
         or (not metadata.get("namespace") and mentions_chaos_mesh(str(metadata.get("name", ""))))
@@ -113,16 +148,26 @@ def sanitize_visible_resource(resource: dict) -> dict:
     return resource
 
 
+def _list_entries(data: dict, field: str) -> list[dict]:
+    """Kubernetes can encode an empty collection as null, including Table rows."""
+    entries = data[field]
+    if entries is None:
+        return []
+    if not isinstance(entries, list) or any(not isinstance(item, dict) for item in entries):
+        raise ValueError(f"Kubernetes returned invalid {field}")
+    return entries
+
+
 def filter_namespace_list(data: dict, hidden_namespaces: set[str]) -> dict:
     """Remove hidden namespaces from standard and Table list responses."""
     if "items" in data:
         data["items"] = [
-            item for item in data["items"] or [] if item.get("metadata", {}).get("name") not in hidden_namespaces
+            item for item in _list_entries(data, "items") if item.get("metadata", {}).get("name") not in hidden_namespaces
         ]
     if "rows" in data:
         data["rows"] = [
             row
-            for row in data["rows"] or []
+            for row in _list_entries(data, "rows")
             if isinstance(row.get("object"), dict)
             and row["object"].get("metadata", {}).get("name") not in hidden_namespaces
         ]
@@ -143,10 +188,10 @@ def filter_resource_list(
             return is_hidden_resource(item, hidden_namespaces, hidden_labels)
 
     if "items" in data:
-        data["items"] = [sanitize_visible_resource(item) for item in data["items"] or [] if not is_hidden(item)]
+        data["items"] = [sanitize_visible_resource(item) for item in _list_entries(data, "items") if not is_hidden(item)]
     if "rows" in data:
         data["rows"] = [
-            row for row in data["rows"] or [] if isinstance(row.get("object"), dict) and not is_hidden(row["object"])
+            row for row in _list_entries(data, "rows") if isinstance(row.get("object"), dict) and not is_hidden(row["object"])
         ]
         for row in data["rows"]:
             sanitize_visible_resource(row["object"])

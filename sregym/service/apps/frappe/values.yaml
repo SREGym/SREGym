@@ -1,6 +1,6 @@
-# SREGym deployment overlay for the Incident Arena frappe chart.
+# SREGym deployment overlay for the frappe chart.
 #
-# Deploys the healthy Frappe site with the images pinned by the Incident Arena
+# Deploys the healthy Frappe site with the images pinned by the
 # tasks and the workload shape every Frappe task shares (supervised long
 # workers and scheduler, no socketio), drops the Harbor harness (agent foothold,
 # egress proxy, DNS filter, in-chart Prometheus/Loki/obs-mcp) in favour of
@@ -63,7 +63,7 @@ sregym:
     app: load-generator
   loadgenEnv:
     # SREGym pins the episode start itself, possibly long after the sidecar
-    # boots (Incident Arena's 1800 s limit assumed Harbor's healthcheck).
+    # boots (the task's 1800 s limit assumed Harbor's healthcheck).
     - name: EPISODE_START_TIMEOUT_S
       value: "86400"
   neutralAnswerKey:

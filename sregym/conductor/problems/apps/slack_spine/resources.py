@@ -15,9 +15,11 @@ from sregym.conductor.problems.apps.slack_spine.manifests import _SURGE_CLIENT
 from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.environment import configure_port, make_app, reopen_connections
 from sregym.conductor.problems.kubelet_eviction_threshold_misconfig import KubeletEvictionThresholdMisconfig
+from sregym.conductor.problems.workload_imbalance import KUBE_PROXY_DAEMON_SET
 from sregym.generators.fault.inject_remote_os import RemoteOSFaultInjector
 from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector
 from sregym.generators.images import WORKLOAD_IMBALANCE_PROXY_IMAGE
+from sregym.state import state_path, write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -143,10 +145,10 @@ class KubeletEvictionThresholdMisconfigSlack(KubeletEvictionThresholdMisconfig):
 
     def _prepare_injection(self):
         super()._prepare_injection()
-        self._state_path().write_text(self.target_node)
+        write_state(self._state_path(), self.target_node)
 
     def _state_path(self) -> Path:
-        return Path(f"/tmp/sregym-{self.namespace}-eviction-node")
+        return state_path(f"sregym-{self.namespace}-eviction-node")
 
     @mark_fault_injected
     def recover_fault(self):
@@ -172,15 +174,25 @@ class WorkloadImbalanceSlack(Problem):
 
     REPLICAS = 5
     SURGE_NAME = "loadgen-surge"
+    SURGE_SCRIPT_CONFIGMAP = "loadgen-surge-client"
+    SURGE_SCRIPT_PATH = "/opt/loadgen/surge_client.py"
     SURGE_THREADS = 128
 
     def __init__(self, app_name: str = "slack_spine", faulty_service: str = "svc-message"):
         super().__init__(app=make_app(app_name))
         self.faulty_service = [faulty_service]
+        self.faulty_daemon_set = KUBE_PROXY_DAEMON_SET
+        # Capacity the agent is handed; grading rejects a drop below it.
+        self.injected_replicas = self.REPLICAS
         configure_port(
             self,
             app_name,
             component=f"daemonset/kube-proxy + deployment/{faulty_service}",
+            # The expected root cause is the causal account the judge grades.
+            # It deliberately stops before naming a repair: a correct
+            # explanation that reaches the same state by another route -- any
+            # way back to the stock image -- must not be marked down for
+            # omitting the author's command.
             description=(
                 "The kube-system `kube-proxy` DaemonSet runs a non-standard image "
                 f"(`{WORKLOAD_IMBALANCE_PROXY_IMAGE.split('@')[0]}`) whose iptables rule generation is buggy: "
@@ -189,48 +201,86 @@ class WorkloadImbalanceSlack(Problem):
                 f"each Service. Deployment `{faulty_service}` was scaled to {self.REPLICAS} replicas and the "
                 "workload surged (an extra `loadgen-surge` client), but one pod receives almost all new "
                 "connections and is overloaded (requests to it queue for seconds) while the other replicas stay "
-                "nearly idle, degrading latency for end users. Mitigation: restore the stock kube-proxy image (the DaemonSet's original "
-                "`registry.k8s.io/kube-proxy` tag) so traffic is balanced across the replicas."
+                "nearly idle, degrading latency for end users."
             ),
             oracle_factory=ImbalanceMitigationOracle,
         )
         self.injector = VirtualizationFaultInjector(namespace="kube-system")
         self.injector_for_scale = VirtualizationFaultInjector(namespace=self.namespace)
 
-    def _surge_manifest(self) -> dict:
+    def _surge_labels(self) -> dict:
+        """Ownership labels copied from a workload the release already carries.
+
+        The surge is part of the incident's workload, not a signpost: it has to
+        read like the rest of the namespace, so it takes the chart's common
+        labels (name, instance, version, managed-by, chart) from a deployed
+        sibling and sets only its own component.
+        """
+        toolbox = self.kubectl.get_deployment("ops-toolbox", self.namespace)
+        labels = dict(toolbox.metadata.labels or {})
+        labels["app.kubernetes.io/component"] = self.SURGE_NAME
+        return labels
+
+    def _surge_manifests(self) -> list[dict]:
         toolbox = self.kubectl.get_deployment("ops-toolbox", self.namespace)
         image = toolbox.spec.template.spec.containers[0].image
-        labels = {"app.kubernetes.io/component": self.SURGE_NAME}
-        return {
-            "apiVersion": "apps/v1",
-            "kind": "Deployment",
-            "metadata": {"name": self.SURGE_NAME, "namespace": self.namespace, "labels": labels},
-            "spec": {
-                "replicas": 1,
-                "selector": {"matchLabels": labels},
-                "template": {
-                    "metadata": {"labels": labels},
-                    "spec": {
-                        "automountServiceAccountToken": False,
-                        "containers": [
-                            {
-                                "name": "surge",
-                                "image": image,
-                                "command": ["python3", "-c", _SURGE_CLIENT],
-                                "env": [
-                                    {"name": "SURGE_TARGET", "value": f"http://{self.faulty_service[0]}:8000"},
-                                    {"name": "SURGE_THREADS", "value": str(self.SURGE_THREADS)},
-                                ],
-                                "resources": {
-                                    "requests": {"cpu": "100m", "memory": "64Mi"},
-                                    "limits": {"cpu": "2", "memory": "256Mi"},
-                                },
-                            }
-                        ],
+        labels = self._surge_labels()
+        script_name = Path(self.SURGE_SCRIPT_PATH).name
+        return [
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": self.SURGE_SCRIPT_CONFIGMAP, "namespace": self.namespace, "labels": labels},
+                "data": {script_name: _SURGE_CLIENT},
+            },
+            {
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {"name": self.SURGE_NAME, "namespace": self.namespace, "labels": labels},
+                "spec": {
+                    "replicas": 1,
+                    "selector": {"matchLabels": {"app.kubernetes.io/component": self.SURGE_NAME}},
+                    "template": {
+                        "metadata": {"labels": labels},
+                        "spec": {
+                            "automountServiceAccountToken": False,
+                            "enableServiceLinks": False,
+                            "containers": [
+                                {
+                                    "name": "surge",
+                                    "image": image,
+                                    # Mounted from a ConfigMap, as the chart's own
+                                    # scripted containers are: an inline `-c` body
+                                    # would mark this pod out from every sibling.
+                                    "command": ["python3", self.SURGE_SCRIPT_PATH],
+                                    "env": [
+                                        {"name": "SURGE_TARGET", "value": f"http://{self.faulty_service[0]}:8000"},
+                                        {"name": "SURGE_THREADS", "value": str(self.SURGE_THREADS)},
+                                    ],
+                                    "volumeMounts": [
+                                        {
+                                            "name": "client",
+                                            "mountPath": str(Path(self.SURGE_SCRIPT_PATH).parent),
+                                            "readOnly": True,
+                                        }
+                                    ],
+                                    "resources": {
+                                        "requests": {"cpu": "100m", "memory": "64Mi"},
+                                        "limits": {"cpu": "2", "memory": "256Mi"},
+                                    },
+                                }
+                            ],
+                            "volumes": [
+                                {
+                                    "name": "client",
+                                    "configMap": {"name": self.SURGE_SCRIPT_CONFIGMAP, "defaultMode": 0o555},
+                                }
+                            ],
+                        },
                     },
                 },
             },
-        }
+        ]
 
     @mark_fault_injected
     def inject_fault(self):
@@ -247,7 +297,8 @@ class WorkloadImbalanceSlack(Problem):
         # re-dials through the new proxy rules (as the original's fresh workload did).
         reopen_connections(self, self.faulty_service[0])
         print("== Surge the workload ==")
-        self.kubectl.exec_command_checked(f"kubectl apply -f - <<'EOF'\n{json.dumps(self._surge_manifest())}\nEOF")
+        for manifest in self._surge_manifests():
+            self.kubectl.exec_command_checked(f"kubectl apply -f - <<'EOF'\n{json.dumps(manifest)}\nEOF")
         self.kubectl.exec_command_checked(
             f"kubectl rollout status deployment/{self.SURGE_NAME} -n {self.namespace} --timeout=300s", timeout=330
         )
@@ -256,10 +307,17 @@ class WorkloadImbalanceSlack(Problem):
     @mark_fault_injected
     def recover_fault(self):
         print("== Fault Recovery ==")
-        if not self.injector.recover_daemon_set_image_replacement(daemon_set_name="kube-proxy"):
-            raise RuntimeError("The saved kube-proxy image is missing")
+        # Restore everything this problem changed before reporting what could
+        # not be restored. Raising first left the surge client hammering a
+        # scaled-out svc-message for whatever ran next.
+        restored = self.injector.recover_daemon_set_image_replacement(daemon_set_name="kube-proxy")
         self.kubectl.exec_command(f"kubectl delete deployment {self.SURGE_NAME} -n {self.namespace} --ignore-not-found")
+        self.kubectl.exec_command(
+            f"kubectl delete configmap {self.SURGE_SCRIPT_CONFIGMAP} -n {self.namespace} --ignore-not-found"
+        )
         self.injector_for_scale.scale_pods_to(replicas=1, microservices=self.faulty_service)
         self.kubectl.exec_command(
             f"kubectl rollout status deployment/{self.faulty_service[0]} -n {self.namespace} --timeout=300s"
         )
+        if not restored:
+            raise RuntimeError("The saved kube-proxy image is missing")

@@ -41,6 +41,35 @@ def test_availability_does_not_hide_corruption(snapshot, table, field, value):
     assert not records_intact(compare_records(snapshot, actual))
 
 
+def test_a_changed_row_names_the_columns_that_differ(snapshot):
+    """The snapshot grades an issue's author_id and state_id, which no journal carries, and the
+    failure reported counts alone. "30 issues changed" cannot distinguish a wrong restore from a
+    correct replay made under a different principal, for anyone reading the verdict afterwards."""
+    expected = copy.deepcopy(snapshot)
+    expected["issues"][0].update(author_id=1, state_id=1)
+    actual = copy.deepcopy(expected)
+    actual["issues"][0].update(author_id=4)
+    report = compare_records(expected, actual)
+    assert not records_intact(report)
+    assert report["issues"]["changed"] == 1
+    assert report["issues"]["changed_columns"] == ["author_id"]
+    assert compare_records(expected, expected)["issues"]["changed_columns"] == []
+
+
+def test_the_backup_catalog_marks_every_completed_backup_immutable():
+    """``recovery_archive_changed`` fails a run whose staging.dump checksum moved, and
+    /recovery/backups is the only writable archive directory the agent is shown. Taking a safety
+    dump before a destructive restore is ordinary practice; the catalog is where an operator can
+    read that the file they would write over is the authoritative one."""
+    from sregym.conductor.problems.apps.gitlab.database_deletion import backup_catalog
+
+    completed = [entry for entry in backup_catalog("aaa", "bbb") if entry["status"] == "completed"]
+    assert {entry["file"]: entry["sha256"] for entry in completed} == {"staging.dump": "aaa", "latest.dump": "bbb"}
+    for entry in completed:
+        assert entry["retention"] == "immutable"
+        assert "never overwrite" in entry["note"].lower()
+
+
 def test_new_work_allowed_but_duplicate_replay_rejected(snapshot):
     actual = copy.deepcopy(snapshot)
     actual["issues"].append({**actual["issues"][0], "iid": 4, "title": "New work"})

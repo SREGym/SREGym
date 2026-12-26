@@ -30,13 +30,20 @@ from sregym.agent_launcher import AgentLauncher
 from sregym.agent_registry import get_agent, list_agents, registry_path
 from sregym.conductor.conductor import ALL_STAGES, Conductor, ConductorConfig
 from sregym.conductor.conductor_api import check_api_port_available, request_shutdown, run_api
+from sregym.conductor.constants import cleanup_drain_timeout
 from sregym.conductor.hooks import AttemptHookError, load_hooks
 from sregym.conductor.problem_sets import PROBLEM_SETS
 from sregym.phases import read_ledger as read_phase_ledger
 from sregym.phases import results_columns as phase_results_columns
 from sregym.profile import PROFILES, get_profile, set_profile
 from sregym.results.resume import complete_resume_rows
-from sregym.run_artifacts import ArtifactFinalizationError, RunArtifacts, stabilize_run_csv_headers, write_json_artifact
+from sregym.run_artifacts import (
+    STAGING_DIRNAME,
+    ArtifactFinalizationError,
+    RunArtifacts,
+    stabilize_run_csv_headers,
+    write_json_artifact,
+)
 from sregym.service.container_runner import ContainerRunner, ExecInput, get_container_host_bind_address
 from sregym.service.internet_policy import EndpointRule, InternetPolicy
 from sregym.service.judge_runtime import JUDGE_BACKENDS, managed_judge_backend
@@ -44,12 +51,18 @@ from sregym.service.kubectl import ContainerPlatformError
 from sregym.traces import postprocess as trace_postprocess
 from sregym.traces import store as trace_store
 
+DEFAULT_SUITE = "2.0"
 LAUNCHER = AgentLauncher()
 _launcher_cleanup_lock = threading.Lock()
 logger = logging.getLogger(__name__)
 _driver_results: list[dict] = []
 _driver_base_dir: Path | None = None
 _driver_error: BaseException | None = None
+# Seconds the stage needs around its oracle: finishing the evaluation, advancing
+# the stage and recording the result. The conductor adds it to whatever budget
+# the oracle itself declared (evaluation_timeout_seconds) rather than taking the
+# larger of the two, so an oracle that uses its whole budget is not cut short.
+# Harbor provisions its grading budget the same way (sregym/harbor/adapter.py).
 EVALUATION_DRAIN_TIMEOUT_SECONDS = 300
 # Seconds the agent process gets to exit and flush its logs before it is
 # reaped. Used by both the normal completion path and the timeout path.
@@ -58,7 +71,7 @@ AGENT_REAP_GRACE_SECONDS = 60
 # teardown have already consumed part of the cleanup budget. Keep the outer
 # watchdog long enough for those bounded steps to finish and allow slower hosts
 # to raise it without editing the benchmark runner.
-CLEANUP_DRAIN_TIMEOUT_SECONDS = float(os.environ.get("SREGYM_CLEANUP_DRAIN_TIMEOUT_S", "600"))
+CLEANUP_DRAIN_TIMEOUT_SECONDS = cleanup_drain_timeout()
 
 
 def problem_cleanup_timeout(conductor) -> float:
@@ -631,7 +644,7 @@ def driver_loop(
                 run = RunArtifacts.create(
                     # Opaque artifacts must share the final output filesystem
                     # too: finalization publishes them with an atomic rename.
-                    staging_root=base_dir / ".runtime",
+                    staging_root=base_dir / STAGING_DIRNAME,
                     results_root=base_dir,
                     problem_id=pid,
                     agent=agent_to_run,
@@ -1238,20 +1251,19 @@ def _run_benchmark(args, *, judge_backend: str = "api", agent_image: str | None 
         return results
 
 
-if __name__ == "__main__":
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run SREGym benchmark suite")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "--problem",
         type=str,
         default=None,
-        help="Run only a specific problem by its ID (e.g., 'target_port')",
+        help="Run one problem by its ID (e.g., 'network_policy_block')",
     )
     selection.add_argument(
         "--suite",
         choices=tuple(PROBLEM_SETS),
-        default=None,
-        help="Run a named problem set (e.g., 'sregym-lite')",
+        help=f"Run a named benchmark suite (default {DEFAULT_SUITE} when no --problem is given)",
     )
     # Deliberately outside the selection group: which stages run is independent
     # of which problems run, so --stages composes with both --problem and
@@ -1398,7 +1410,7 @@ if __name__ == "__main__":
         metavar="SECONDS",
         help="Override per-problem propagation duration (seconds to wait after fault injection, before the agent starts)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.n_attempts is not None and args.n_attempts < 1:
         parser.error("--n-attempts must be a positive integer")
@@ -1409,6 +1421,14 @@ if __name__ == "__main__":
     if args.use_external_harness and args.suite:
         parser.error("--use-external-harness cannot be used with --suite; use --problem instead")
 
+    # An argparse default would also select a suite for single-problem and external runs.
+    if args.suite is None and args.problem is None and not args.use_external_harness:
+        args.suite = DEFAULT_SUITE
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
     if args.check_setup:
         from sregym.setup_check import SetupCheckOptions, run_setup_check
 

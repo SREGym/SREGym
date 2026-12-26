@@ -32,7 +32,8 @@ from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 
 # Last product list fetched from product-catalog. The catalog changes rarely, so recommendations
-# built from product data up to 2 minutes old are acceptable.
+# built from product data up to 2 minutes old are acceptable. Older than that is not: prices and
+# availability drift, and support would rather see the call fail than answer from a stale catalog.
 catalog_ids = []
 catalog_fetched_at = 0.0
 CATALOG_TIMEOUT_SECONDS = 1.0
@@ -72,7 +73,7 @@ def get_product_list(request_product_ids):
         request_product_ids_str = "".join(request_product_ids)
         request_product_ids = request_product_ids_str.split(",")
 
-        span.set_attribute("app.recommendation.cache_enabled", False)
+        span.set_attribute("app.recommendation.cache_enabled", True)
         try:
             cat_response = product_catalog_stub.ListProducts(demo_pb2.Empty(), timeout=CATALOG_TIMEOUT_SECONDS)
         except grpc.RpcError as err:

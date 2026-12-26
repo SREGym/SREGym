@@ -161,7 +161,7 @@ def problem(monkeypatch):
     p.namespace = "app"
     p.fault_injected = False
     p.mitigation_oracle = oracle
-    p.alerts = SimpleNamespace(capture_baseline=lambda: None, new=lambda: [])
+    p.alerts = SimpleNamespace(capture_baseline=lambda: None, new=lambda: [], unavailable=False)
     p.workspace = None
     p.artifact = SimpleNamespace(
         workspace=Mock(
@@ -173,7 +173,11 @@ def problem(monkeypatch):
     monkeypatch.setattr(protected, "leak_scan", lambda _: {})
     monkeypatch.setattr(protected, "workload_running", lambda _: True)
     monkeypatch.setattr(telemetry.Signals, "capture_baseline", lambda _: None)
-    monkeypatch.setattr(telemetry.Signals, "changes", lambda _: {"log_surges": {}, "cpu_surges": {}})
+    monkeypatch.setattr(
+        telemetry.Signals,
+        "changes",
+        lambda _: {"log_surges": {}, "cpu_surges": {}, "telemetry_unavailable": []},
+    )
     monkeypatch.setenv("CHAOS_PERSISTENCE_S", "0")
     return p
 
@@ -183,6 +187,21 @@ def test_real_request_failures_are_observable_without_new_alerts(problem):
     assert problem.fault_injected
     assert problem.gates["impact_pass"]
     assert problem.gates["observability_pass"]
+    assert problem.gates["observability_sources"] == ["request_symptoms"]
+    assert problem.gates["telemetry_unavailable"] == []
+
+
+def test_unread_telemetry_is_recorded_rather_than_counted_as_no_signal(problem, monkeypatch):
+    """A gate that passed without telemetry must say so; silence is not evidence."""
+    problem.alerts = SimpleNamespace(capture_baseline=lambda: None, new=lambda: [], unavailable=True)
+    monkeypatch.setattr(
+        telemetry.Signals,
+        "changes",
+        lambda _: {"log_surges": {}, "cpu_surges": {}, "telemetry_unavailable": ["cpu", "logs"]},
+    )
+    problem.inject_fault()
+    assert problem.gates["telemetry_unavailable"] == ["alerts", "cpu", "logs"]
+    assert problem.gates["observability_sources"] == ["request_symptoms"]
 
 
 def test_no_effect_injection_is_setup_failure(problem):

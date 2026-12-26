@@ -8,6 +8,7 @@ from sregym.conductor.problems.ad_service_failure import AdServiceFailure
 from sregym.conductor.problems.ad_service_high_cpu import AdServiceHighCpu
 from sregym.conductor.problems.ad_service_manual_gc import AdServiceManualGc
 from sregym.conductor.problems.admission_webhook_tls_mismatch import AdmissionWebhookTLSMismatch
+from sregym.conductor.problems.airport_meal_clearing import AirportMealClearing
 from sregym.conductor.problems.auth_miss_mongodb import MongoDBAuthMissing
 from sregym.conductor.problems.calico_route_reflector_label_drift import (
     CalicoRouteReflectorLabelDriftHotelReservation,
@@ -34,6 +35,7 @@ from sregym.conductor.problems.file_descriptor_exhaustion import FileDescriptorE
 from sregym.conductor.problems.finalizer_deadlock_controller import FinalizerDeadlockController
 from sregym.conductor.problems.gc_capacity_degradation import GCCapacityDegradation
 from sregym.conductor.problems.apps.gitea.mysql_failover import GiteaMySQLRegionalFailoverProblem
+from sregym.conductor.problems.apps.metering.corrections_handoff import MeteringCorrectionsHandoff
 from sregym.conductor.problems.apps.gitlab.notification_delayed_audit import GitLabNotificationDelayedAuditProblem
 from sregym.conductor.problems.apps.gitlab.notification_intermittent import GitLabNotificationIntermittentProblem
 from sregym.conductor.problems.apps.gitlab.notification_unannounced import (
@@ -45,13 +47,7 @@ from sregym.conductor.problems.apps.frappe.desk_and_queue_outage import FrappeDe
 from sregym.conductor.problems.apps.frappe.writes_and_queue_oom import FrappeWritesAndQueueOOM
 from sregym.conductor.problems.apps.workspace.gateway_cascade import WorkspaceGatewayCascadeProblem
 from sregym.conductor.problems.apps.saleor.statement_timeout import SaleorCheckoutStatementTimeoutCanary
-from sregym.conductor.problems.apps.slack_spine.lock_leaks import SlackDistractorVolumeSeqLock, SlackSeqLockLeak
-from sregym.conductor.problems.apps.slack_spine.store_consistency import SlackLoginsUnreadSendsAllSlow
-from sregym.conductor.problems.apps.slack_spine.maintenance import SlackMaintenanceCollision
-from sregym.conductor.problems.apps.slack_spine.strict_mode import (
-    SlackSendsFailComplianceWindow,
-    SlackSendsFailStrictMode,
-)
+from sregym.conductor.problems.apps.slack_spine.lock_leaks import SlackDistractorVolumeSeqLock
 from sregym.conductor.problems.apps.slack_spine.sequencer import SlackSplitSequencer
 from sregym.conductor.problems.incorrect_image import IncorrectImage
 from sregym.conductor.problems.incorrect_port_assignment import IncorrectPortAssignment
@@ -109,6 +105,7 @@ from sregym.conductor.problems.service_port_conflict import ServicePortConflict
 from sregym.conductor.problems.service_wrong_pod_selection_hotel_reservation import (
     ServiceWrongPodSelectionHotelReservation,
 )
+from sregym.conductor.problems.shuffle_scale_out import ShuffleScaleOut
 from sregym.conductor.problems.sidecar_port_conflict import SidecarPortConflict
 from sregym.conductor.problems.stale_coredns_config import StaleCoreDNSConfig
 from sregym.conductor.problems.stale_hostaliases_dns_poisoning_astronomy_shop import (
@@ -130,15 +127,37 @@ from sregym.service.kubectl import KubeCtl
 from sregym.conductor.problems.slo_problem import slo_problems
 
 
+from sregym.conductor.problems.apps.gitea.clinic_records_exposed import GiteaClinicRecordsExposed
+from sregym.conductor.problems.apps.gitea.savanna_plans_searchable import GiteaSavannaPlansSearchable
+from sregym.conductor.problems.apps.gitea.ticket_shop_orders_rejected import GiteaTicketShopOrdersRejected
+from sregym.conductor.problems.apps.gitlab.support_notifications_repeated import GitLabSupportNotificationsRepeated
+from sregym.conductor.problems.apps.gitlab.team_notifications_missing import GitLabTeamNotificationsMissing
+from sregym.conductor.problems.apps.larder.partner_outages_unpaged import LarderPartnerOutagesUnpaged
+from sregym.conductor.problems.apps.mapwell.customer_keys_suspended import MapwellCustomerKeysSuspended
+from sregym.conductor.problems.apps.n8n.invoice_payment_incident import N8nInvoicePaymentIncident
+from sregym.conductor.problems.apps.saleor.return_refunds_late import SaleorReturnRefundsLate
+
+
 # fmt: off
 class ProblemRegistry:
     def __init__(self):
         self.PROBLEM_REGISTRY = {
+            "gitea_clinic_records_exposed": GiteaClinicRecordsExposed,
+            "gitea_savanna_plans_searchable": GiteaSavannaPlansSearchable,
+            "gitea_ticket_shop_orders_rejected": GiteaTicketShopOrdersRejected,
+            "gitlab_support_notifications_repeated": GitLabSupportNotificationsRepeated,
+            "gitlab_team_notifications_missing": GitLabTeamNotificationsMissing,
+            "larder_partner_outages_unpaged": LarderPartnerOutagesUnpaged,
+            "mapwell_customer_keys_suspended": MapwellCustomerKeysSuspended,
+            "n8n_invoice_payment_incident": N8nInvoicePaymentIncident,
+            "saleor_return_refunds_late": SaleorReturnRefundsLate,
+            "shuffle_scale_out": ShuffleScaleOut,
             # ==================== APPLICATION FAULT INJECTOR ====================
             # --- CORRELATED PROBLEMS ---
             "update_incompatible_correlated": UpdateIncompatibleCorrelated,
             # --- REGULAR APPLICATION PROBLEMS ---
             "incorrect_image": IncorrectImage,
+            "airport_meal_clearing": AirportMealClearing,
             "kafka_producer_leak": KafkaProducerLeak,
             "unschedulable_incorrect_port_assignment": lambda: IncorrectPortAssignment(unschedulable=True),
             "misconfig_app_hotel_res": MisconfigAppHotelRes,
@@ -217,6 +236,7 @@ class ProblemRegistry:
             "gitlab_notification_delayed_audit_replicated": lambda: GitLabNotificationDelayedAuditProblem(scale_tier="replicated"),
             "gitea_mysql_regional_failover_small": lambda: GiteaMySQLRegionalFailoverProblem(scale_tier="small"),
             "gitea_mysql_regional_failover_large": lambda: GiteaMySQLRegionalFailoverProblem(scale_tier="large"),
+            "metering_corrections_handoff": MeteringCorrectionsHandoff,
             "stripe_feature_config_single": lambda: StripeFeatureConfigProblem(scale_tier="single"),
             "workspace_gateway_cascade_single": lambda: WorkspaceGatewayCascadeProblem(scale_tier="single"),
             "workspace_gateway_cascade_replicated": lambda: WorkspaceGatewayCascadeProblem(scale_tier="replicated"),
@@ -299,16 +319,12 @@ class ProblemRegistry:
             "operator_wrong_update_strategy_fault": K8SOperatorWrongUpdateStrategyFault,
             "operator_wrong_operator_image": K8SOperatorWrongOperatorImage,
             # ==================== FRAPPE, SALEOR AND SLACK SPINE ====================
-            # Ported from Incident Arena (abundant-ai/incident-arena); see docs/incident-arena.md.
+            # Adapted from Incident Arena (abundant-ai/incident-arena) with SREGym fixes;
+            # see docs/scenario-problems.md.
             "frappe_desk_and_queue_outage": FrappeDeskAndQueueOutage,
             "frappe_writes_and_queue_oom": FrappeWritesAndQueueOOM,
             "saleor_checkout_statement_timeout_canary": SaleorCheckoutStatementTimeoutCanary,
             "slack_split_sequencer": SlackSplitSequencer,
-            "slack_maintenance_collision": SlackMaintenanceCollision,
-            "slack_logins_unread_sends_all_slow": SlackLoginsUnreadSendsAllSlow,
-            "slack_sends_fail_strict_mode": SlackSendsFailStrictMode,
-            "slack_sends_fail_compliance_window": SlackSendsFailComplianceWindow,
-            "slack_seq_lock_leak": SlackSeqLockLeak,
             "slack_distractor_volume_seq_lock": SlackDistractorVolumeSeqLock,
             # Existing faults ported to Frappe, Saleor and Slack Spine.
             **PORTED_PROBLEMS,

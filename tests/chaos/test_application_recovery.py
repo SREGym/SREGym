@@ -129,6 +129,7 @@ def test_only_verify_collections_are_read_as_rows(monkeypatch):
     monkeypatch.setattr(check, "read_fingerprints", lambda name: fingerprinted.append(name) or Counter())
     monkeypatch.setattr(check, "frontend", lambda: contextlib.nullcontext("http://localhost"))
     monkeypatch.setattr(check, "verify_requests", lambda url, records: verified.append(records))
+    monkeypatch.setattr(check, "verify_cluster", lambda: None)
     check.capture_baseline()
     assert check.evaluate().success
     assert read == ["profiles", "profiles"]
@@ -281,6 +282,88 @@ def test_hotel_search_probe_avoids_workload_and_booking_dates(monkeypatch):
     assert not hotels_dates[1].startswith("2015-04-")
     assert hotels_dates != booking_dates
     assert hotels_dates[1] != booking_dates[1]
+
+
+def social_check(monkeypatch, timelines, baseline=None):
+    """A social-network check whose Mongo collections are unchanged throughout."""
+    check = SocialNetworkRecoveryCheck(
+        SimpleNamespace(namespace="app", frontend_service="frontend", frontend_port=8080)
+    )
+    monkeypatch.setattr(check, "read_fingerprints", lambda name: Counter())
+    monkeypatch.setattr(check, "read_collection", lambda *args, **kw: [])
+    monkeypatch.setattr(check, "frontend", lambda: contextlib.nullcontext("http://localhost"))
+    monkeypatch.setattr(check, "verify_requests", lambda url, records: None)
+    state = {"keys": baseline if baseline is not None else timelines}
+    monkeypatch.setattr(check, "read_keyspace", lambda name: Counter(state["keys"]))
+    check.capture_baseline()
+    state["keys"] = timelines
+    return check
+
+
+def test_social_network_protects_the_home_timelines_it_cannot_rebuild(monkeypatch):
+    assert SocialNetworkRecoveryCheck.keyspaces == {"home-timelines": "home-timeline-redis"}
+    populated = {"101": 12, "102": 3}
+    assert social_check(monkeypatch, populated).evaluate().success
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        {},  # FLUSHALL, or a pod replacement with no volume and no persistence
+        {"101": 1, "102": 1},  # the window's own fan-out refilling an emptied store
+        {"101": 12},  # one user's timeline dropped
+    ],
+)
+def test_destroying_home_timelines_is_not_a_repair(monkeypatch, after):
+    check = social_check(monkeypatch, after, baseline={"101": 12, "102": 3})
+    result = check.evaluate()
+    assert not result.success
+    assert result.reason == "application_data_changed"
+    assert result.detail["lost_records"]["home-timelines"]["baseline_keys"] == 2
+
+
+def test_timelines_growing_under_traffic_is_not_data_loss(monkeypatch):
+    check = social_check(monkeypatch, {"101": 40, "102": 3, "999": 7}, baseline={"101": 12, "102": 3})
+    assert check.evaluate().success
+
+
+def test_timeline_sizes_are_read_from_the_store_in_one_round_trip(monkeypatch):
+    check = SocialNetworkRecoveryCheck(
+        SimpleNamespace(namespace="app", frontend_service="frontend", frontend_port=8080)
+    )
+    calls = []
+    monkeypatch.setattr(check, "_kubectl", lambda *args: calls.append(args) or "12 101\n3 102\n2\n")
+    assert check.read_keyspace("home-timelines") == Counter({"101": 12, "102": 3})
+    (call,) = calls
+    assert call[:5] == ("exec", "deploy/home-timeline-redis", "--", "redis-cli", "--raw")
+    assert call[5] == "EVAL" and call[-1] == "0"
+    assert "ZCARD" in call[6]
+
+
+@pytest.mark.parametrize("output", ["", "12 101\n", "12 101\n3 102\n3\n", "12 101\n1", "oops\n1\n", "x 101\n1\n"])
+def test_a_cut_off_keyspace_read_is_not_an_empty_keyspace(monkeypatch, output):
+    check = SocialNetworkRecoveryCheck(
+        SimpleNamespace(namespace="app", frontend_service="frontend", frontend_port=8080)
+    )
+    calls = []
+    monkeypatch.setattr(check, "_kubectl", lambda *args: calls.append(args) or output)
+    monkeypatch.setattr("sregym.conductor.oracles.application_recovery.time.sleep", lambda _: None)
+    with pytest.raises(ValueError, match="Invalid application records in home-timelines"):
+        check.read_keyspace("home-timelines")
+    assert len(calls) == 3
+
+
+def test_an_empty_store_reads_as_empty_rather_than_invalid(monkeypatch):
+    check = SocialNetworkRecoveryCheck(
+        SimpleNamespace(namespace="app", frontend_service="frontend", frontend_port=8080)
+    )
+    monkeypatch.setattr(check, "_kubectl", lambda *args: "0\n")
+    assert check.read_keyspace("home-timelines") == Counter()
+
+
+def test_hotel_declares_no_unrebuildable_keyspace():
+    """Both hotel stores are MongoDB collections; its cache is rebuilt from them."""
+    assert HotelReservationRecoveryCheck.keyspaces == {}
 
 
 def test_social_echo_without_database_write_fails(monkeypatch):

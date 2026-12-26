@@ -1,6 +1,8 @@
 from kubernetes import client, config
 
 from sregym.conductor.oracles.alert_oracle import AlertOracle
+from sregym.conductor.oracles.compound import CompoundedOracle
+from sregym.conductor.oracles.gogc_mitigation import GOGCMitigationOracle
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
 from sregym.conductor.problems.base import Problem
 from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector
@@ -26,7 +28,14 @@ class GCCapacityDegradation(Problem):
         )
         # === Attach evaluation oracles ===
         self.diagnosis_oracle = LLMAsAJudgeOracle(problem=self, expected=self.root_cause)
-        self.mitigation_oracle = AlertOracle(problem=self, exclude_alerts=["HighRequestRate"])
+        # The latency alert alone flaps around its threshold with the fault still
+        # in place, so also require the injected GOGC to be gone.
+        self.mitigation_oracle = CompoundedOracle(
+            self,
+            stop_on_failure_reasons=frozenset({"gogc_still_aggressive"}),
+            gogc=GOGCMitigationOracle(self),
+            alerts=AlertOracle(problem=self, exclude_alerts=["HighRequestRate"]),
+        )
 
     def _apply_memory_limit(self):
         config.load_kube_config()
