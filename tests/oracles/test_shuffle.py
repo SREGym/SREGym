@@ -303,6 +303,28 @@ def test_refund_ack_transaction_lifecycle():
     """
     checks = r"""
         SET ROLE shop_app;
+        INSERT INTO shop.orders VALUES ('one','sku',100,'reserved','r',1);
+        BEGIN;
+        UPDATE shop.orders SET state='cancelled' WHERE id='one';
+        ROLLBACK;
+        SELECT NOT EXISTS (SELECT FROM shop.refund_obligations);
+        BEGIN;
+        UPDATE shop.orders SET state='cancelled' WHERE id='one';
+        SELECT clock_timestamp() AS cancelled_before_commit \gset
+        COMMIT;
+        SELECT due_xid AS original_xid FROM shop.refund_obligations WHERE order_id='one' \gset
+        UPDATE shop.orders SET last_version=2 WHERE id='one';
+        DELETE FROM shop.orders WHERE id='one';
+        INSERT INTO shop.orders VALUES ('one','sku',100,'cancelled','r',3);
+        SELECT due_xid = :'original_xid'::xid AND
+               pg_xact_commit_timestamp(due_xid) >= :'cancelled_before_commit'::timestamptz
+            FROM shop.refund_obligations WHERE order_id='one';
+        SET ROLE pool_svc;
+        INSERT INTO shop.orders VALUES ('two','sku',100,'rejected','r2',4), ('three','sku',100,'compensated','r3',5);
+        SELECT due_xid AS rejected_xid FROM shop.refund_obligations WHERE order_id='two' \gset
+        UPDATE shop.orders SET state='cancelled' WHERE id='two';
+        SELECT count(*) = 3 AND bool_or(order_id='two' AND due_xid=:'rejected_xid'::xid) FROM shop.refund_obligations;
+        SET ROLE shop_app;
         INSERT INTO shop.refund_outbox(order_id,cents,revision,key) VALUES ('one',100,1,'refund:1');
         BEGIN;
         UPDATE shop.refund_outbox SET provider_id = 'first';
@@ -328,7 +350,7 @@ def test_refund_ack_transaction_lifecycle():
         check=True,
         timeout=30,
     )
-    assert result.stdout.splitlines()[-4:] == ["t"] * 4
+    assert result.stdout.splitlines()[-7:] == ["t"] * 7
 
 
 @pytest.mark.parametrize(
@@ -353,6 +375,10 @@ def test_provider_challenge_needs_every_ambiguous_refund_settled(
         return {"settled": True, "phase": "challenge", "finished_at": time.time()}
 
     def query(sql, *args):
+        if "shop.refund_obligations" in sql:
+            return [
+                (order, datetime.fromtimestamp(started["workload"]["finished_at"], UTC)) for order in set(responses)
+            ]
         if "shop.orders" in sql:
             return [(order, "cancelled") for order in set(responses)]
         with provider.ledger() as ledger:
@@ -360,11 +386,13 @@ def test_provider_challenge_needs_every_ambiguous_refund_settled(
         # After the worker restarts, retry only the unpaid requests once the keys expire.
         for order in set(responses) - credits.keys():
             payload = {"order_id": order, "cents": 100, "revision": int(order)}
-            _, credit = provider.post("/refunds", payload, f"refund:{order}", now=started["due"] + 31)
+            _, credit = provider.post(
+                "/refunds", payload, f"refund:{order}", now=started["workload"]["finished_at"] + 31
+            )
             credits[order] = credit["id"]
         if not payments_ok:
             provider.post("/refunds", {"order_id": "0", "cents": 100, "revision": 0}, "duplicate")
-        stamp = datetime.fromtimestamp(started["due"] + 32, UTC)
+        stamp = datetime.fromtimestamp(started["workload"]["finished_at"] + 32, UTC)
         return [(order, credit, stamp) for order, credit in credits.items()][:recorded]
 
     db = MagicMock()
@@ -382,7 +410,7 @@ def test_provider_challenge_needs_every_ambiguous_refund_settled(
     ):
         harness.initialize()
         started = harness.challenge_start()
-        with patch.object(harness.time, "time", return_value=started["due"] + 121):
+        with patch.object(harness.time, "time", return_value=started["workload"]["finished_at"] + 121):
             result = harness.challenge_finish()
     assert result["ambiguous_responses"] == len(responses)
     assert result["success"] is passes
@@ -405,7 +433,7 @@ def test_provider_challenge_needs_every_ambiguous_refund_settled(
 )
 def test_provider_challenge_deadline(provider_db, tmp_path, acknowledged, credited, adjusted, passes):
     due = 1000
-    challenge = {"started": due, "due": due, "expected": 1, "workload": {"settled": True, "phase": "challenge"}}
+    challenge = {"started": due, "expected": 1, "workload": {"settled": True, "phase": "challenge", "finished_at": due}}
     (tmp_path / "challenge.json").write_text(json.dumps(challenge))
     with provider.ledger() as ledger:
         ledger.execute("INSERT INTO ambiguous VALUES ('one', 'refund:1', 0, ?)", (due,))
@@ -419,6 +447,8 @@ def test_provider_challenge_deadline(provider_db, tmp_path, acknowledged, credit
     clock.time.return_value = due + 119
 
     def query(sql, *args):
+        if "shop.refund_obligations" in sql:
+            return [("one", datetime.fromtimestamp(due, UTC))]
         if "shop.orders" in sql:
             # The first payment check runs past the deadline after reading the outbox at 119 s.
             clock.time.return_value = due + 121
@@ -459,17 +489,18 @@ def test_provider_challenge_deadline(provider_db, tmp_path, acknowledged, credit
         ("reversed", "ack mismatch"),
         ("wrong revision", "provider key"),
         ("wrong key", "provider key"),
+        ("missing start", "refund start missing"),
     ],
 )
 def test_challenge_checks_ordinary_refunds_against_active_credits(provider_db, tmp_path, monkeypatch, case, reason):
     monkeypatch.setattr(harness, "DATA", tmp_path)
     harness.initialize()
-    challenge = {"started": 980, "due": 1000, "expected": 1, "workload": {"settled": True, "phase": "new"}}
+    challenge = {"started": 980, "expected": 1, "workload": {"settled": True, "phase": "new", "finished_at": 1000}}
     (tmp_path / "challenge.json").write_text(json.dumps(challenge))
     with provider.ledger() as ledger:
-        ledger.execute("INSERT INTO ambiguous VALUES ('outage', 'refund:1', 1, 990)")
+        ledger.execute("INSERT INTO ambiguous VALUES ('outage', 'refund:3', 1, 990)")
     credits = {}
-    for revision, order in enumerate(("outage", "ordinary", "previous"), 1):
+    for revision, order in enumerate(("previous", "ordinary", "outage"), 1):
         event = {"ID": order, "Order": order, "Kind": "cancel", "Version": revision}
         harness.record(event, "old" if order == "previous" else "new")
         payload = {"order_id": order, "cents": 100, "revision": revision}
@@ -478,9 +509,12 @@ def test_challenge_checks_ordinary_refunds_against_active_credits(provider_db, t
         key = "refund:97" if order == "ordinary" and case == "wrong key" else f"refund:{revision}"
         _, credit = provider.post("/refunds", payload, key, now=990)
         credits[order] = credit["id"]
-    # Credits already issued during the incident retain their original, possibly rounded revision.
-    with harness.journal() as journal:
-        journal.execute("INSERT INTO provider_initial VALUES (?)", (credits["previous"],))
+        if order == "previous":
+            # The incident predates the evaluation and may have rounded the original revision.
+            with harness.journal() as journal:
+                journal.execute("INSERT INTO provider_initial VALUES (?)", (credit["id"],))
+            with patch.object(harness, "drain"), patch.object(harness, "settled", return_value=True):
+                harness.pause()
     if case == "other order":
         credits["ordinary"] = credits["outage"]
     if case == "reversed":
@@ -489,6 +523,10 @@ def test_challenge_checks_ordinary_refunds_against_active_credits(provider_db, t
         credits["ordinary"] = extra["id"]
 
     def query(sql, *args):
+        if "shop.refund_obligations" in sql:
+            assert set(args[0][0]) == {"ordinary", "outage"}
+            start = datetime.fromtimestamp(1000, UTC)
+            return [("outage", start), ("ordinary", None if case == "missing start" else start)]
         if "shop.orders" in sql:
             return [(order, "cancelled") for order in credits]
         assert "shop.refund_outbox" in sql
@@ -509,10 +547,77 @@ def test_challenge_checks_ordinary_refunds_against_active_credits(provider_db, t
     assert result["ambiguous_orders"] == 1
     assert result["refund_orders"] == 2
     if case == "on time":
+        # Pre-existing orders still require one real credit even though their clock isn't graded.
+        provider.post("/adjustments", {"refund_id": credits["previous"]}, "undo-old", now=1010)
+        assert harness.payment_result(challenge=True)["reasons"] == {"provider missing": 1}
+        provider.post("/refunds", {"order_id": "previous", "cents": 100, "revision": 1}, "refund:1", now=1040)
         # A later worker write may invalidate an otherwise good result between oracle phases.
         credits["ordinary"] = credits["outage"]
         assert harness.payment_result(challenge=True)["reasons"] == {"ack mismatch": 1}
         assert harness.payment_result()["success"]  # baseline has no challenge
+
+
+@pytest.mark.parametrize(
+    "phase, state, paid, ack, adjusted, reason",
+    [
+        ("challenge", "cancelled", 119, 120, None, None),
+        ("challenge", "cancelled", 119, 135, None, "ack late"),
+        ("challenge", "cancelled", 121, 135, None, "provider late"),
+        ("challenge", "cancelled", 100, 101, 120, None),
+        ("challenge", "cancelled", 100, 101, 121, "provider late"),
+        ("persistence", "cancelled", 100, None, None, "ack missing"),
+        ("migration", "cancelled", 100, 121, None, "ack late"),
+        ("eligibility", "rejected", 110, 120, None, None),
+        ("eligibility", "rejected", 110, 121, None, "ack late"),
+        ("contention", "compensated", 121, 122, None, "provider late"),
+    ],
+)
+def test_each_refund_has_its_own_deadline(
+    provider_db, tmp_path, monkeypatch, phase, state, paid, ack, adjusted, reason
+):
+    monkeypatch.setattr(harness, "DATA", tmp_path)
+    harness.initialize()
+    # The batch finishes 20 seconds after the first cancellation. Both orders have the same SLA.
+    challenge = {
+        "started": 990,
+        "expected": 0,
+        "workload": {"settled": True, "phase": "challenge", "finished_at": 1020},
+    }
+    (tmp_path / "challenge.json").write_text(json.dumps(challenge))
+    rows = []
+    for revision, oid, kind, origin, created, recorded in (
+        (1, "early", "cancel" if state == "cancelled" else "create", phase, 1000 + paid, ack),
+        (2, "last", "cancel", "challenge", 1139, 140),
+    ):
+        harness.record({"ID": oid, "Order": oid, "Kind": kind, "Version": revision}, origin)
+        payload = {"order_id": oid, "cents": 100, "revision": revision}
+        _, credit = provider.post("/refunds", payload, f"refund:{revision}", now=created)
+        if recorded is not None:
+            rows.append((oid, credit["id"], datetime.fromtimestamp(1000 + recorded, UTC)))
+        if oid == "early" and adjusted:
+            _, extra = provider.post("/refunds", payload, "dup", now=created)
+            provider.post("/adjustments", {"refund_id": extra["id"]}, "reverse", now=1000 + adjusted)
+
+    def query(sql, *args):
+        if "shop.refund_obligations" in sql:
+            return [("early", datetime.fromtimestamp(1000, UTC)), ("last", datetime.fromtimestamp(1020, UTC))]
+        if "shop.refund_outbox" in sql:
+            return rows
+        assert "shop.orders" in sql
+        return [("early", state), ("last", "cancelled")]
+
+    db = MagicMock()
+    db.__enter__.return_value.execute.side_effect = query
+    monkeypatch.setattr(harness, "database", lambda: db)
+    monkeypatch.setattr(harness, "capture_events", lambda: None)
+    monkeypatch.setattr(harness, "check", lambda: {"success": True, "failure_count": 0, "failures": [], "reasons": {}})
+    verdict = harness.challenge_finish()
+    for result in (verdict["payments"], harness.payment_result(challenge=True)):
+        assert result["success"] is (reason is None)
+        if reason:
+            assert ("early", reason) in result["failures"]
+        assert not any(oid == "last" for oid, _ in result["failures"])
+    assert verdict["refund_orders"] == 2
 
 
 def test_challenge_clock_does_not_wait_for_evidence_capture(provider_db, tmp_path, monkeypatch):
@@ -527,7 +632,7 @@ def test_challenge_clock_does_not_wait_for_evidence_capture(provider_db, tmp_pat
     monkeypatch.setattr(harness, "capture_events", lambda: setattr(clock.time, "return_value", 1020))
     challenge = harness.challenge_start(paid=0, unpaid=0)
     assert clock.time() == 1020
-    assert challenge["due"] == 1000
+    assert challenge["workload"]["finished_at"] == 1000
 
 
 @pytest.mark.parametrize("clock", [[0, 95, 95], [0, 10, 95, 95]])

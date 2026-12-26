@@ -28,6 +28,7 @@ NS = os.getenv("APP_NAMESPACE", "astronomy-shop")
 KAFKA = os.getenv("KAFKA_ADDR", f"kafka.{NS}:9092")
 SOURCE = "order-commands"
 TOPICS = (SOURCE, "order-events")
+REFUND_SECONDS = 120
 DATABASE = os.environ["DATABASE_URL"]
 CONTENTION = threading.Condition()
 ARRIVALS = Counter()
@@ -117,6 +118,7 @@ def initialize():
         CREATE TABLE IF NOT EXISTS probes(id TEXT PRIMARY KEY,kind TEXT,order_id TEXT,
             started_at REAL,accepted_at REAL,applied_at REAL,error TEXT);
         CREATE TABLE IF NOT EXISTS provider_initial(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS pre_evaluation_orders(order_id TEXT PRIMARY KEY);
         """)
 
 
@@ -359,18 +361,19 @@ def check():
     }
 
 
-def payment_check(resolve=False, *, deadline=None, required_orders=()):
+def payment_check(resolve=False, *, deadlines=None):
     if resolve:
         capture_events()
+    deadlines = deadlines or {}
     with database() as db, journal() as j:
         acknowledgments = {}
-        if required_orders:
+        if deadlines:
             acknowledgments = {
                 oid: (credit, stamp)
                 for oid, credit, stamp in db.execute(
                     "SELECT order_id, provider_id, pg_xact_commit_timestamp(ack_xid) "
                     "FROM shop.refund_outbox WHERE order_id=ANY(%s) AND provider_id IS NOT NULL",
-                    (sorted(required_orders),),
+                    (sorted(deadlines),),
                 )
             }
         states = dict(db.execute("SELECT id,state FROM shop.orders"))
@@ -395,6 +398,7 @@ def payment_check(resolve=False, *, deadline=None, required_orders=()):
     active = defaultdict(list)
     failures = []
     for row in credits:
+        deadline = deadlines.get(row["order_id"])
         if deadline is not None and row["settled_at"] > deadline:
             failures.append((row["order_id"], "provider late"))
         if row["adjustment_id"] is None:
@@ -414,9 +418,11 @@ def payment_check(resolve=False, *, deadline=None, required_orders=()):
             ):
                 failures.append((oid, "provider key"))
     recorded = 0
-    for oid in required_orders:
+    for oid, deadline in deadlines.items():
         credit, stamp = acknowledgments.get(oid, (None, None))
-        if credit is None or stamp is None:
+        if deadline is None:
+            failures.append((oid, "refund start missing"))
+        elif credit is None or stamp is None:
             failures.append((oid, "ack missing"))
         elif stamp.timestamp() > deadline:
             failures.append((oid, "ack late"))
@@ -837,6 +843,9 @@ def pause():
     with (DATA / "live.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
     drain()
+    # Existing incident orders must reconcile, but their deadlines may predate the repair.
+    with journal() as j:
+        j.execute("INSERT OR IGNORE INTO pre_evaluation_orders SELECT order_id FROM events")
     return {"settled": settled(timeout=120)}
 
 
@@ -853,15 +862,15 @@ def payment_wait():
 
 def payment_result(wait=False, *, challenge=False):
     # The final provider phase must still validate the shop's side of the same settlement.
-    window = {}
+    deadlines = None
     if challenge:
-        _, _, window = challenge_window()
-    result = payment_check(resolve=wait, **window)
+        _, _, deadlines = challenge_window()
+    result = payment_check(resolve=wait, deadlines=deadlines)
     if wait:
         deadline = time.monotonic() + 10
         while not result["success"] and time.monotonic() < deadline:
             time.sleep(0.5)
-            result = payment_check(resolve=True, **window)
+            result = payment_check(resolve=True, deadlines=deadlines)
     return result
 
 
@@ -880,40 +889,51 @@ def challenge_start(paid=3, unpaid=2):
     started = time.time()
     provider.disruption(seconds=600, count=paid + unpaid, unpaid=unpaid)
     workload = traffic("cancellation", 90)
-    # All cancellations are due when the workload drains, before the Kafka audit and restart.
-    due = workload["finished_at"]
     deadline = time.monotonic() + 60
     while len(ambiguous_since(started)) < paid + unpaid and time.monotonic() < deadline:
         time.sleep(0.5)
-    challenge = {"started": started, "due": due, "expected": paid + unpaid, "workload": workload}
+    challenge = {"started": started, "expected": paid + unpaid, "workload": workload}
     (DATA / "challenge.json").write_text(json.dumps(challenge))
     return {"ambiguous_responses": len(ambiguous_since(started)), **challenge}
 
 
 def challenge_window():
     challenge = json.loads((DATA / "challenge.json").read_text())
-    responses = ambiguous_since(challenge["started"])
-    # The journal, not the worker's outbox, determines which cancellations require a refund.
+    # Include every evaluation workload, not just the last batch or orders that saw a 503.
+    # The journal requires a refund for every cancellation even if the shop lost the order.
+    orders, cancelled = set(), set()
     with journal() as j:
-        orders = set(responses) | {
-            oid
-            for oid, body in j.execute(
-                "SELECT order_id,body FROM events WHERE phase=?", (challenge["workload"]["phase"],)
-            )
-            if json.loads(body)["Kind"] == "cancel"
-        }
-    return challenge, responses, {"deadline": challenge["due"] + 120, "required_orders": orders}
+        for oid, body in j.execute(
+            "SELECT order_id,body FROM events WHERE order_id NOT IN (SELECT order_id FROM pre_evaluation_orders)"
+        ):
+            orders.add(oid)
+            if json.loads(body)["Kind"] == "cancel":
+                cancelled.add(oid)
+    # A retry of a pre-existing incident order is not a fresh outage probe.
+    responses = [oid for oid in ambiguous_since(challenge["started"]) if oid in orders]
+    deadlines = dict.fromkeys(cancelled | set(responses))
+    with database() as db:
+        for oid, due in db.execute(
+            "SELECT o.id, pg_xact_commit_timestamp(d.due_xid) FROM shop.orders o "
+            "LEFT JOIN shop.refund_obligations d ON d.order_id=o.id "
+            "WHERE o.id=ANY(%s) AND o.state <> 'reserved'",
+            (sorted(orders),),
+        ):
+            deadlines[oid] = due.timestamp() + REFUND_SECONDS if due is not None else None
+    return challenge, responses, deadlines
 
 
 def challenge_finish():
     """Wait for a committed acknowledgment of each active credit, including ambiguous refunds."""
     with provider.ledger() as ledger:
         ledger.execute("UPDATE disruptions SET remaining=0")
-    challenge, responses, window = challenge_window()
+    challenge, responses, deadlines = challenge_window()
+    # Batch completion bounds polling only; it never extends an individual refund's SLA.
+    poll_until = challenge["workload"]["finished_at"] + REFUND_SECONDS
     while True:
         # A poll may straddle the deadline. Take one final snapshot if it does.
-        final_poll = time.time() >= window["deadline"]
-        payments = payment_check(resolve=True, **window)
+        final_poll = time.time() >= poll_until
+        payments = payment_check(resolve=True, deadlines=deadlines)
         if payments["success"] or final_poll:
             break
         time.sleep(2)
@@ -927,7 +947,7 @@ def challenge_finish():
         ),
         "ambiguous_responses": len(responses),
         "ambiguous_orders": len(set(responses)),
-        "refund_orders": len(window["required_orders"]),
+        "refund_orders": len(deadlines),
         "recorded_settled": payments["recorded_settled"],
         "workload": challenge["workload"],
         "payments": payments,

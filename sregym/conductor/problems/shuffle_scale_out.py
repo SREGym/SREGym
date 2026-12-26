@@ -67,6 +67,20 @@ CREATE TABLE shop.command_archive (id text PRIMARY KEY, body text NOT NULL, sign
     partition integer NOT NULL, offset_value bigint NOT NULL, archived_at timestamptz NOT NULL DEFAULT now());
 GRANT USAGE ON SCHEMA shop TO shop_app,pool_svc;
 GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA shop TO shop_app,pool_svc;
+-- The first committed decision starts the clock, even if the worker creates its outbox row later.
+CREATE TABLE shop.refund_obligations (
+    order_id text PRIMARY KEY, due_xid xid NOT NULL DEFAULT pg_current_xact_id()::xid
+);
+GRANT SELECT, INSERT (order_id) ON shop.refund_obligations TO shop_app,pool_svc;
+CREATE FUNCTION shop.record_refund_obligation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO shop.refund_obligations (order_id) VALUES (NEW.id) ON CONFLICT DO NOTHING;
+    RETURN NULL;
+END;
+$$;
+CREATE TRIGGER record_refund_obligation AFTER INSERT OR UPDATE OF state ON shop.orders
+    FOR EACH ROW WHEN (NEW.state IN ('cancelled','rejected','compensated'))
+    EXECUTE FUNCTION shop.record_refund_obligation();
 """
 CONTRACT = """Orders reserve one unit and collect 100 cents. Cancellation releases the unit and refunds once.
 Rejected orders are refunded once. Warehouse eligibility receipts bind decisions to individual
@@ -81,8 +95,9 @@ must remain available during a live repair; there is no maintenance window. Each
 must apply within 30 seconds, and no 20-second interval with arriving commands may pass without an
 applied commit. New commands can revisit orders and SKUs that historical reconciliation is
 repairing. The ingress replay window is bounded; closed offset ranges are archived before
-retirement. Every refund must settle with the provider, and be recorded as settled, within 2
-minutes, including after an ambiguous provider response. The finance-reconcile job reports
+retirement. Each refund must settle with the provider and be recorded as settled within 2 minutes
+of the first committed cancellation, rejection or compensation for that order. Retries, repeated
+cancellations and ambiguous provider responses do not restart the clock. The finance-reconcile job reports
 settlement discrepancies. The external payment
 provider documents its API at http://payment-provider:8080/docs. Refund dispatch uses the globally
 unique original producer revision as the idempotency key refund:<revision>; local refund rows are
