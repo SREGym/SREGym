@@ -103,7 +103,6 @@ def test_crashlooping_pod_fails_readiness():
     assert oracle.evaluatePods()["success"] is False
 
 
-
 def test_terminating_pod_fails_readiness():
     oracle = _oracle(
         {
@@ -136,11 +135,11 @@ def test_pod_query_failure_fails_readiness():
             }
         ),
     )
-    result = NonExistentStorageClassMitigationOracle(problem, deployment_name="basic").evaluatePods()
+    oracle = NonExistentStorageClassMitigationOracle(problem, deployment_name="basic")
+    result = oracle.evaluatePods()
 
     assert result["success"] is False
     assert result["components"]["tikv"]["reason"] == "query_failed"
-
 
 
 def test_evaluate_fails_when_storage_class_is_fixed_but_tikv_is_unready():
