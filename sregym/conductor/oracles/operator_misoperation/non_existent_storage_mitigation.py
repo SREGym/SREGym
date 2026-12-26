@@ -86,7 +86,10 @@ class NonExistentStorageClassMitigationOracle(Oracle):
                     f"kubectl get pvc -n {ns} -l app.kubernetes.io/instance={name},app.kubernetes.io/component=tikv -o json"
                 )
             )
-        except (RuntimeError, ValueError) as exc:
+            events_tail = self.kubectl.exec_command(
+                f"kubectl get events -n {ns} --sort-by=.metadata.creationTimestamp | tail -n 50"
+            )
+        except Exception as exc:
             return {
                 "success": False,
                 "error": str(exc),
@@ -113,10 +116,6 @@ class NonExistentStorageClassMitigationOracle(Oracle):
 
         pvc_pd = summarize_pvcs(pvc_pd_json)
         pvc_tikv = summarize_pvcs(pvc_tikv_json)
-        events_tail = self.kubectl.exec_command(
-            f"kubectl get events -n {ns} --sort-by=.metadata.creationTimestamp | tail -n 50"
-        )
-
         cr_has_bad = pd_sc == self.BAD_STORAGE_CLASS or tikv_sc == self.BAD_STORAGE_CLASS
         pvc_shows_bad = any(
             pvc.get("storageClassName") == self.BAD_STORAGE_CLASS for pvc in pvc_pd + pvc_tikv
