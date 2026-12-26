@@ -11,6 +11,19 @@ class FakeKubectl:
         self.components = components
 
     def exec_command(self, command):
+        if command.startswith("kubectl get tidbcluster"):
+            return json.dumps(
+                {
+                    "spec": {
+                        "pd": {"storageClassName": "openebs-hostpath"},
+                        "tikv": {"storageClassName": "openebs-hostpath"},
+                    }
+                }
+            )
+        if command.startswith("kubectl get pvc"):
+            return json.dumps({"items": []})
+        if command.startswith("kubectl get events"):
+            return ""
         for component in ("pd", "tikv", "tidb"):
             if f"component={component}" in command:
                 return json.dumps({"items": self.components.get(component, [])})
@@ -127,3 +140,20 @@ def test_pod_query_failure_fails_readiness():
 
     assert result["success"] is False
     assert result["components"]["tikv"]["reason"] == "query_failed"
+
+
+
+def test_evaluate_fails_when_storage_class_is_fixed_but_tikv_is_unready():
+    oracle = _oracle(
+        {
+            "pd": [_pod("basic-pd-0")],
+            "tikv": [_pod("basic-tikv-0", ready=False)],
+            "tidb": [_pod("basic-tidb-0")],
+        }
+    )
+
+    result = oracle.evaluate()
+
+    assert result["fault_applied"] is False
+    assert result["pod_readiness"]["success"] is False
+    assert result["success"] is False
