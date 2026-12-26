@@ -70,24 +70,31 @@ class NonExistentStorageClassMitigationOracle(Oracle):
         name = self.cr_name
         pod_readiness = self.evaluatePods()
 
-        cr = json.loads(
-            self.kubectl.exec_command(
-                f"kubectl get tidbcluster {name} -n {ns} -o json"
+        try:
+            cr = json.loads(
+                self.kubectl.exec_command(
+                    f"kubectl get tidbcluster {name} -n {ns} -o json"
+                )
             )
-        )
+            pvc_pd_json = json.loads(
+                self.kubectl.exec_command(
+                    f"kubectl get pvc -n {ns} -l app.kubernetes.io/instance={name},app.kubernetes.io/component=pd -o json"
+                )
+            )
+            pvc_tikv_json = json.loads(
+                self.kubectl.exec_command(
+                    f"kubectl get pvc -n {ns} -l app.kubernetes.io/instance={name},app.kubernetes.io/component=tikv -o json"
+                )
+            )
+        except (RuntimeError, ValueError) as exc:
+            return {
+                "success": False,
+                "error": str(exc),
+                "pod_readiness": pod_readiness,
+            }
+
         pd_sc = (cr.get("spec", {}).get("pd", {}) or {}).get("storageClassName")
         tikv_sc = (cr.get("spec", {}).get("tikv", {}) or {}).get("storageClassName")
-
-        pvc_pd_json = json.loads(
-            self.kubectl.exec_command(
-                f"kubectl get pvc -n {ns} -l app.kubernetes.io/instance={name},app.kubernetes.io/component=pd -o json"
-            )
-        )
-        pvc_tikv_json = json.loads(
-            self.kubectl.exec_command(
-                f"kubectl get pvc -n {ns} -l app.kubernetes.io/instance={name},app.kubernetes.io/component=tikv -o json"
-            )
-        )
 
         def summarize_pvcs(pvc_list):
             out = []
