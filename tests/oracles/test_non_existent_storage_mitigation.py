@@ -17,9 +17,12 @@ class FakeKubectl:
         raise AssertionError(f"Unexpected command: {command}")
 
 
-def _pod(name, *, phase="Running", ready=True, container_ready=True):
+def _pod(name, *, phase="Running", ready=True, container_ready=True, terminating=False):
+    metadata = {"name": name}
+    if terminating:
+        metadata["deletionTimestamp"] = "2026-12-27T00:00:00Z"
     return {
-        "metadata": {"name": name},
+        "metadata": metadata,
         "status": {
             "phase": phase,
             "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
@@ -85,3 +88,42 @@ def test_crashlooping_pod_fails_readiness():
     )
 
     assert oracle.evaluatePods()["success"] is False
+
+
+
+def test_terminating_pod_fails_readiness():
+    oracle = _oracle(
+        {
+            "pd": [_pod("basic-pd-0", terminating=True)],
+            "tikv": [_pod("basic-tikv-0")],
+            "tidb": [_pod("basic-tidb-0")],
+        }
+    )
+
+    result = oracle.evaluatePods()
+
+    assert result["success"] is False
+    assert result["components"]["pd"]["unhealthy_pods"] == ["basic-pd-0"]
+
+
+def test_pod_query_failure_fails_readiness():
+    class FailingKubectl(FakeKubectl):
+        def exec_command(self, command):
+            if "component=tikv" in command:
+                raise RuntimeError("Kubernetes API unavailable")
+            return super().exec_command(command)
+
+    problem = SimpleNamespace(
+        namespace="tidb-cluster",
+        kubectl=FailingKubectl(
+            {
+                "pd": [_pod("basic-pd-0")],
+                "tikv": [_pod("basic-tikv-0")],
+                "tidb": [_pod("basic-tidb-0")],
+            }
+        ),
+    )
+    result = NonExistentStorageClassMitigationOracle(problem, deployment_name="basic").evaluatePods()
+
+    assert result["success"] is False
+    assert result["components"]["tikv"]["reason"] == "query_failed"
