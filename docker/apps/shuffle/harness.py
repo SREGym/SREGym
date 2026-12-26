@@ -357,14 +357,20 @@ def check():
     }
 
 
-def payment_check(resolve=False):
+def payment_check(resolve=False, deadline=None):
     if resolve:
         capture_events()
     with database() as db, journal() as j, provider.ledger() as ledger:
         states = dict(db.execute("SELECT id,state FROM shop.orders"))
         initial = {r[0] for r in j.execute("SELECT id FROM provider_initial")}
         events = [json.loads(r[0]) for r in j.execute("SELECT body FROM events")]
-        credits = [dict(r) for r in ledger.execute("SELECT * FROM refunds")]
+        credits = [
+            dict(r)
+            for r in ledger.execute(
+                "SELECT r.*, coalesce(a.created, r.created) AS settled_at FROM refunds r "
+                "LEFT JOIN adjustments a ON a.id=r.adjustment_id"
+            )
+        ]
     original, unresolved = defaultdict(set), set()
     for event in events:
         if "Version" not in event:
@@ -374,10 +380,12 @@ def payment_check(resolve=False):
     # Without resolve, an event recorded after the last capture has no revision to check yet.
     unchecked = set() if resolve else unresolved
     active = defaultdict(list)
+    failures = []
     for row in credits:
+        if deadline is not None and row["settled_at"] > deadline:
+            failures.append((row["order_id"], "provider late"))
         if row["adjustment_id"] is None:
             active[row["order_id"]].append(row)
-    failures = []
     for oid, state in states.items():
         expected = int(state != "reserved")
         if len(active[oid]) != expected:
@@ -863,13 +871,18 @@ def challenge_finish():
         ledger.execute("UPDATE disruptions SET remaining=0")
     responses = ambiguous_since(challenge["started"])
     orders = sorted(set(responses))
+    deadline = challenge["due"] + 120
     while True:
+        # A poll may straddle the deadline. Take one final snapshot if it does.
+        final_poll = time.time() >= deadline
         with database() as db:
-            recorded = db.execute(
-                "SELECT count(*) FROM shop.refund_outbox WHERE order_id=ANY(%s) AND provider_id IS NOT NULL", (orders,)
-            ).fetchone()[0]
-        payments = payment_check(resolve=True)
-        if (recorded == len(orders) and payments["success"]) or time.time() >= challenge["due"] + 120:
+            acknowledgments = db.execute(
+                "SELECT recorded_at FROM shop.refund_outbox WHERE order_id=ANY(%s) AND provider_id IS NOT NULL",
+                (orders,),
+            )
+            recorded = sum(stamp is not None and stamp.timestamp() <= deadline for (stamp,) in acknowledgments)
+        payments = payment_check(resolve=True, deadline=deadline)
+        if (recorded == len(orders) and payments["success"]) or final_poll:
             break
         time.sleep(2)
     state = check()

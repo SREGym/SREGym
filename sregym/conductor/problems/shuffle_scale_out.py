@@ -47,7 +47,19 @@ CREATE INDEX ON shop.orders (sku) WHERE state='reserved';
 CREATE TABLE shop.refunds (order_id text PRIMARY KEY, cents integer NOT NULL CHECK (cents > 0));
 CREATE TABLE shop.refund_outbox (order_id text PRIMARY KEY, cents integer NOT NULL,
     revision bigint NOT NULL, key text NOT NULL, attempts integer NOT NULL DEFAULT 0,
-    next_attempt timestamptz NOT NULL DEFAULT now(), provider_id text);
+    next_attempt timestamptz NOT NULL DEFAULT now(), provider_id text, recorded_at timestamptz);
+CREATE FUNCTION shop.stamp_refund_ack() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.recorded_at := CASE
+        WHEN NEW.provider_id IS NULL THEN NULL
+        WHEN TG_OP = 'UPDATE' AND NEW.provider_id = OLD.provider_id THEN OLD.recorded_at
+        ELSE clock_timestamp()
+    END;
+    RETURN NEW;
+END;
+$$;
+CREATE TRIGGER stamp_refund_ack BEFORE INSERT OR UPDATE ON shop.refund_outbox
+    FOR EACH ROW EXECUTE FUNCTION shop.stamp_refund_ack();
 CREATE TABLE shop.applied_events (id text PRIMARY KEY);
 -- Cold command journal: ingress offsets retired after durable archival.
 CREATE TABLE shop.command_archive (id text PRIMARY KEY, body text NOT NULL, signature text NOT NULL,

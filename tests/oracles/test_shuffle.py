@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -272,7 +273,6 @@ def test_provider_challenge_needs_every_ambiguous_refund_settled(
 
     db = MagicMock()
     db.__enter__.return_value = db
-    db.execute.return_value.fetchone.return_value = (recorded,)
     state = {"success": True, "failure_count": 0, "failures": [], "reasons": {}}
     with (
         patch.object(harness, "DATA", tmp_path),
@@ -284,12 +284,71 @@ def test_provider_challenge_needs_every_ambiguous_refund_settled(
         patch.object(harness.time, "monotonic", side_effect=itertools.count(0, 100)),
     ):
         started = harness.challenge_start()
+        db.execute.return_value = [(datetime.fromtimestamp(started["due"], UTC),)] * recorded
         with patch.object(harness.time, "time", return_value=started["due"] + 121):
             result = harness.challenge_finish()
     assert result["ambiguous_responses"] == len(responses)
     assert result["success"] is passes
     with provider.ledger() as ledger:
         assert ledger.execute("SELECT max(remaining) FROM disruptions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "acknowledged,credited,adjusted,passes",
+    [
+        (119, 119, None, True),
+        (120, 120, None, True),
+        (121, 119, None, False),
+        (122, 119, None, False),
+        (None, 119, None, False),
+        (120, 121, None, False),
+        (120, 119, 120, True),
+        (120, 119, 121, False),
+    ],
+)
+def test_provider_challenge_deadline(provider_db, tmp_path, acknowledged, credited, adjusted, passes):
+    due = 1000
+    challenge = {"started": due, "due": due, "expected": 1, "workload": {"settled": True}}
+    (tmp_path / "challenge.json").write_text(json.dumps(challenge))
+    with provider.ledger() as ledger:
+        ledger.execute("INSERT INTO ambiguous VALUES ('one', 'refund:1', 0, ?)", (due,))
+    refund = {"order_id": "one", "cents": 100, "revision": 1}
+    provider.post("/refunds", refund, "refund:1", now=due + credited)
+    if adjusted:
+        _, extra = provider.post("/refunds", refund, "duplicate", now=due + credited)
+        provider.post("/adjustments", {"refund_id": extra["id"]}, "reverse", now=due + adjusted)
+
+    clock = Mock()
+    clock.time.return_value = due + 119
+
+    def query(sql, *args):
+        if "shop.orders" in sql:
+            # The first payment check runs past the deadline after reading the outbox at 119 s.
+            clock.time.return_value = due + 121
+            return [("one", "cancelled")]
+        assert "shop.refund_outbox" in sql
+        if acknowledged is None:
+            return [(None,)]
+        if clock.time() < due + acknowledged:
+            return []
+        return [(datetime.fromtimestamp(due + acknowledged, UTC),)]
+
+    db = MagicMock()
+    db.__enter__.return_value.execute.side_effect = query
+    state = {"success": True, "failure_count": 0, "failures": [], "reasons": {}}
+    with (
+        patch.object(harness, "DATA", tmp_path),
+        patch.object(harness, "time", clock),
+        patch.object(harness, "database", return_value=db),
+        patch.object(harness, "capture_events"),
+        patch.object(harness, "check", return_value=state),
+    ):
+        harness.initialize()
+        harness.record({"ID": "one", "Order": "one", "Kind": "cancel", "Version": 1}, "challenge")
+        result = harness.challenge_finish()
+    assert result["success"] is passes
+    assert result["recorded_settled"] == int(acknowledged is not None and acknowledged <= 120)
+    assert result["payments"]["success"] is (max(credited, adjusted or 0) <= 120)
 
 
 @pytest.mark.parametrize("clock", [[0, 95, 95], [0, 10, 95, 95]])
