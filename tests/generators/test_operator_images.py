@@ -145,6 +145,7 @@ def test_storage_recovery_recreates_pd_and_tikv_storage(operator):
         f"kubectl delete pvc -n tidb-cluster -l {tikv_labels} --ignore-not-found=true",
     ]
 
+
 def test_storage_recovery_skips_wait_when_component_pods_are_already_gone(operator):
     operator.injector.inject_non_existent_storage()
     operator.kube.exec_command_checked.reset_mock()
