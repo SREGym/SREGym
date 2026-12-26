@@ -156,3 +156,46 @@ def test_evaluate_fails_when_storage_class_is_fixed_but_tikv_is_unready():
     assert result["fault_applied"] is False
     assert result["pod_readiness"]["success"] is False
     assert result["success"] is False
+
+def test_cluster_query_failure_does_not_report_recovery():
+    class FailingKubectl(FakeKubectl):
+        def exec_command(self, command):
+            if command.startswith("kubectl get tidbcluster"):
+                raise RuntimeError("Kubernetes API unavailable")
+            return super().exec_command(command)
+
+    oracle = _oracle(
+        {
+            "pd": [_pod("basic-pd-0")],
+            "tikv": [_pod("basic-tikv-0")],
+            "tidb": [_pod("basic-tidb-0")],
+        }
+    )
+    oracle.kubectl = FailingKubectl(oracle.kubectl.components)
+
+    result = oracle.evaluate()
+
+    assert result["success"] is False
+    assert result["error"] == "Kubernetes API unavailable"
+
+
+def test_pvc_query_failure_does_not_report_recovery():
+    class FailingKubectl(FakeKubectl):
+        def exec_command(self, command):
+            if command.startswith("kubectl get pvc"):
+                raise RuntimeError("PVC query failed")
+            return super().exec_command(command)
+
+    oracle = _oracle(
+        {
+            "pd": [_pod("basic-pd-0")],
+            "tikv": [_pod("basic-tikv-0")],
+            "tidb": [_pod("basic-tidb-0")],
+        }
+    )
+    oracle.kubectl = FailingKubectl(oracle.kubectl.components)
+
+    result = oracle.evaluate()
+
+    assert result["success"] is False
+    assert result["error"] == "PVC query failed"
