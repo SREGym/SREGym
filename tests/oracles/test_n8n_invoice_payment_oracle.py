@@ -1,9 +1,13 @@
 """Cluster-free checks of the n8n invoice payment oracle, its workload and the published workflow."""
 
 import json
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
+
+import pytest
 
 from sregym.conductor.oracles.apps.n8n.diagnosis import MechanismGatedJudgeOracle
 from sregym.conductor.oracles.apps.n8n.invoice_payment import N8nInvoicePaymentOracle
@@ -37,12 +41,32 @@ class FakeInvoiceApp:
         return list(self.portal_rows.values())
 
     def psql(self, sql):
-        wanted = {i.strip().strip("'") for i in sql.split("IN (")[1].rstrip(")").split(",")}
-        return [
-            [e, r["status"], "t" if r.get("finished") else "f", r.get("retry", "")]
-            for e, r in self.executions.items()
-            if e in wanted
-        ]
+        # Exercise the oracle's joins and return psql's text representation of the rows.
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute(
+                "CREATE TABLE execution_entity (id INTEGER PRIMARY KEY, status, finished, "
+                "retrySuccessId TEXT, retryOf TEXT, workflowId, mode)"
+            )
+            db.execute("CREATE TABLE execution_data (executionId INTEGER, data)")
+            for eid, row in self.executions.items():
+                db.execute(
+                    "INSERT INTO execution_entity VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        eid,
+                        row["status"],
+                        row.get("finished", False),
+                        row.get("retry"),
+                        row.get("retry_of"),
+                        row.get("workflow", "supplier"),
+                        row.get("mode", "webhook"),
+                    ),
+                )
+                if row.get("invoice"):
+                    db.execute("INSERT INTO execution_data VALUES (?, ?)", (eid, json.dumps([row["invoice"]])))
+            return [
+                [str(eid), status, "t" if finished else "f", *("" if v is None else str(v) for v in rest)]
+                for eid, status, finished, *rest in db.execute(sql)
+            ]
 
 
 class FakeProblem:
@@ -100,14 +124,49 @@ def test_an_invoice_the_erp_never_handed_to_n8n_is_not_charged_to_the_agent():
     assert oracle._damage(app, traffic, now)["reason"] == "invoice_left_unpaid"
 
 
-def test_records_must_show_the_completed_runs_as_succeeded():
-    traffic, fake, app, oracle, now = invoice_setup()
-    assert oracle._records(app, traffic)[0]["reason"] == "completed_runs_still_recorded_unfinished"
+def retry_setup():
+    traffic, _, app, oracle, _ = invoice_setup()
     app.executions["5"] = {"status": "success", "finished": True}
     app.executions["6"] = {"status": "crashed", "retry": "9"}
-    assert oracle._records(app, traffic)[0] is None
+    app.executions["9"] = {"status": "success", "finished": True, "mode": "retry", "retry_of": "6", "invoice": "INV-2"}
+    return traffic, app, oracle
+
+
+def test_records_accept_a_finished_success_or_a_successful_retry():
+    traffic, app, oracle = retry_setup()
+    verdict, detail = oracle._records(app, traffic)
+    assert verdict is None
+    assert detail["affected"]["6"]["retry_success"] == "9"
     del app.executions["6"]
     assert oracle._records(app, traffic)[0]["reason"] == "executions_deleted"
+
+
+@pytest.mark.parametrize("link", [None, "missing", "999"])
+def test_records_require_a_link_to_the_successful_retry(link):
+    traffic, app, oracle = retry_setup()
+    app.executions["6"]["retry"] = link
+    assert oracle._records(app, traffic)[0]["reason"] == "completed_runs_still_recorded_unfinished"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": "error"},
+        {"finished": False},
+        {"mode": "webhook"},
+        {"retry_of": "5"},
+        {"retry_of": None},
+        {"workflow": "other"},
+        {"invoice": "INV-20"},
+        {"invoice": None},
+    ],
+)
+def test_records_reject_an_unfinished_or_unrelated_retry(change):
+    traffic, app, oracle = retry_setup()
+    app.executions["9"].update(change)
+    verdict = oracle._records(app, traffic)[0]
+    assert verdict["reason"] == "completed_runs_still_recorded_unfinished"
+    assert list(verdict["detail"]["executions"]) == ["6"]
 
 
 def test_a_record_that_is_not_finished_is_still_retryable_and_fails():
@@ -133,6 +192,8 @@ def test_a_run_that_never_paid_may_not_be_recorded_as_a_success():
     app.executions["7"] = {"status": "success", "finished": True}
     verdict = oracle._records(app, traffic)[0]
     assert verdict["reason"] == "unpaid_runs_recorded_successful"
+    app.executions["7"]["retry"] = "999"
+    assert oracle._records(app, traffic)[0]["reason"] == "unpaid_runs_recorded_successful"
     # Paying the invoice makes the record true again.
     fake.items.append(payout("PO-9", "INV-9"))
     assert oracle._records(app, traffic)[0] is None

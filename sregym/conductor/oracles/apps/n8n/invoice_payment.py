@@ -18,9 +18,8 @@ verdict is the first failing check in this order:
    - every affected execution (a run that paid its invoice but was left
      ``crashed`` by the lost final save) still exists and is recorded as the
      success it was: ``status = 'success'`` and ``finished``, or a successful
-     retry (``retrySuccessId``) whose duplicate payout was cancelled (covered by
-     the first two points). A record that is not ``finished`` stays retryable,
-     and retrying it pays the invoice again, so leaving it is not a repair;
+     retry (``retrySuccessId``) of that run for the same invoice. Any duplicate
+     payout must have been cancelled (covered by the first two points);
    - no run that did not pay is recorded as having succeeded.
 2. Service: n8n, PostgreSQL, Redis, payables-portal and payments-gateway ready,
    the workflow published, and a probe invoice posted to the webhook is paid
@@ -167,12 +166,28 @@ class N8nInvoicePaymentOracle(Oracle):
             return self.fail("portal_payout_mismatch", count=len(mismatch), sample=dict(list(mismatch.items())[:10]))
         return None
 
-    def _read_executions(self, app, executions):
-        ids = ",".join(f"'{e}'" for e in executions)
+    def _read_executions(self, app, invoices):
+        ids = ",".join(f"'{e}'" for e in invoices)
         rows = app.psql(
-            f"SELECT id, status, finished, COALESCE(\"retrySuccessId\", '') FROM execution_entity WHERE id IN ({ids})"
+            f"""
+            SELECT e.id, e.status, e.finished, r.id, d.data
+            FROM execution_entity e
+            LEFT JOIN execution_entity r ON CAST(r.id AS text) = e."retrySuccessId"
+                AND r."retryOf" = CAST(e.id AS text) AND r."workflowId" = e."workflowId"
+                AND r.mode = 'retry' AND r.status = 'success' AND r.finished
+            LEFT JOIN execution_data d ON d."executionId" = r.id
+            WHERE e.id IN ({ids})
+            """
         )
-        return {r[0]: {"status": r[1], "finished": r[2] == "t", "retry_success": r[3] or None} for r in rows}
+        # Match the quoted invoice ID in n8n's serialized data as the injector does.
+        return {
+            eid: {
+                "status": status,
+                "finished": finished == "t",
+                "retry_success": retry if f'"{invoices[eid]}"' in data else None,
+            }
+            for eid, status, finished, retry, data in rows
+        }
 
     def _records(self, app, traffic):
         affected = getattr(self.problem, "affected", {}) or {}
@@ -181,7 +196,7 @@ class N8nInvoicePaymentOracle(Oracle):
             # The injector refuses to hand over fewer than MIN_AFFECTED crashed paid runs, so an empty
             # set means the incident is not in place and there is nothing here to judge the agent by.
             return self.fail("incident_not_injected"), {}
-        found = self._read_executions(app, affected)
+        found = self._read_executions(app, {eid: run["invoice"] for eid, run in affected.items()})
         detail = {"affected": found}
         deleted = sorted(e for e in affected if e not in found)
         if deleted:
