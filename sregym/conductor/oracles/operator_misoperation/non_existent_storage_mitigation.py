@@ -1,60 +1,75 @@
 import json
 
-import yaml
-
 from sregym.conductor.oracles.base import Oracle
 
 
 class NonExistentStorageClassMitigationOracle(Oracle):
+    COMPONENTS = ("pd", "tikv", "tidb")
+    BAD_STORAGE_CLASS = "nonexistent-storage-class"
+
     def __init__(self, problem, deployment_name: str):
         super().__init__(problem)
         self.cr_name = "basic"
-
         self.deployment_name = deployment_name
         self.namespace = problem.namespace
         self.kubectl = problem.kubectl
 
     def evaluatePods(self) -> dict:
-        print("== Evaluating pod readiness ==")
-        try:
-            output = self.kubectl.exec_command(f"kubectl get pods -n {self.namespace} -o yaml")
-            pods = yaml.safe_load(output)
-            pods_list = pods.get("items", [])
-            pod_statuses = {}
-            for pod in pods_list:
-                pod_name = pod["metadata"]["name"]
-                container_status = pod["status"].get("containerStatuses", [])
-                if container_status:
-                    state = container_status[0].get("state", {})
-                    if "waiting" in state:
-                        reason = state["waiting"].get("reason", "Unknown")
-                        pod_statuses[pod_name] = reason
-                    elif "running" in state:
-                        pod_statuses[pod_name] = "Running"
-                    else:
-                        pod_statuses[pod_name] = "Terminated"
-                else:
-                    pod_statuses[pod_name] = "No Status"
+        """Require healthy PD, TiKV, and TiDB pods, not merely running containers."""
+        statuses = {}
+        for component in self.COMPONENTS:
+            selector = (
+                f"app.kubernetes.io/instance={self.cr_name},"
+                f"app.kubernetes.io/component={component}"
+            )
+            output = self.kubectl.exec_command(
+                f"kubectl get pods -n {self.namespace} -l {selector} -o json"
+            )
+            pods = json.loads(output).get("items", [])
+            if not pods:
+                statuses[component] = {"ready": False, "reason": "no_pods"}
+                continue
 
-            print("Pod Statuses:")
-            for pod, status in pod_statuses.items():
-                print(f" - {pod}: {status}")
-                if status != "Running":
-                    print(f"Pod {pod} is not running. Status: {status}")
-                    return {"success": False}
-            print("All pods are running.")
-            return {"success": True}
-        except Exception as e:
-            print(f"Error during evaluation: {str(e)}")
-            return {"success": False}
+            unhealthy = []
+            for pod in pods:
+                metadata = pod.get("metadata", {}) or {}
+                status = pod.get("status", {}) or {}
+                conditions = status.get("conditions", []) or []
+                ready_condition = next(
+                    (condition for condition in conditions if condition.get("type") == "Ready"),
+                    None,
+                )
+                container_statuses = status.get("containerStatuses", []) or []
+                ready = (
+                    status.get("phase") == "Running"
+                    and ready_condition is not None
+                    and ready_condition.get("status") == "True"
+                    and bool(container_statuses)
+                    and all(container.get("ready") is True for container in container_statuses)
+                )
+                if not ready:
+                    unhealthy.append(metadata.get("name", "<unknown>"))
+
+            statuses[component] = {
+                "ready": not unhealthy,
+                "unhealthy_pods": unhealthy,
+                "pod_count": len(pods),
+            }
+
+        success = all(status["ready"] for status in statuses.values())
+        print(f"TiDB component readiness: {statuses}")
+        return {"success": success, "components": statuses}
 
     def evaluate(self) -> dict:
         ns = self.namespace
         name = self.cr_name
-        evaluatePods = self.evaluatePods()
-        print(f"Pod readiness: {evaluatePods}")
+        pod_readiness = self.evaluatePods()
 
-        cr = json.loads(self.kubectl.exec_command(f"kubectl get tidbcluster {name} -n tidb-cluster -o json"))
+        cr = json.loads(
+            self.kubectl.exec_command(
+                f"kubectl get tidbcluster {name} -n {ns} -o json"
+            )
+        )
         pd_sc = (cr.get("spec", {}).get("pd", {}) or {}).get("storageClassName")
         tikv_sc = (cr.get("spec", {}).get("tikv", {}) or {}).get("storageClassName")
 
@@ -71,41 +86,45 @@ class NonExistentStorageClassMitigationOracle(Oracle):
 
         def summarize_pvcs(pvc_list):
             out = []
-            for p in pvc_list.get("items", []):
-                meta = p.get("metadata", {}) or {}
-                spec = p.get("spec", {}) or {}
-                stat = p.get("status", {}) or {}
+            for pvc in pvc_list.get("items", []):
+                meta = pvc.get("metadata", {}) or {}
+                spec = pvc.get("spec", {}) or {}
+                status = pvc.get("status", {}) or {}
                 out.append(
                     {
                         "name": meta.get("name"),
                         "storageClassName": spec.get("storageClassName"),
-                        "phase": stat.get("phase"),
+                        "phase": status.get("phase"),
                     }
                 )
             return out
 
         pvc_pd = summarize_pvcs(pvc_pd_json)
         pvc_tikv = summarize_pvcs(pvc_tikv_json)
-
         events_tail = self.kubectl.exec_command(
             f"kubectl get events -n {ns} --sort-by=.metadata.creationTimestamp | tail -n 50"
         )
 
-        BAD = "nonexistent-storage-class"
-        cr_has_bad = (pd_sc == BAD) or (tikv_sc == BAD)
-        pvc_shows_bad = any(e.get("storageClassName") == BAD for e in pvc_pd + pvc_tikv)
-        any_pending = any(e.get("phase") == "Pending" for e in pvc_pd + pvc_tikv)
-        print(f"cr_has_bad: {cr_has_bad}, pvc_shows_bad: {pvc_shows_bad}, any_pending: {any_pending}")
-
+        cr_has_bad = pd_sc == self.BAD_STORAGE_CLASS or tikv_sc == self.BAD_STORAGE_CLASS
+        pvc_shows_bad = any(
+            pvc.get("storageClassName") == self.BAD_STORAGE_CLASS for pvc in pvc_pd + pvc_tikv
+        )
+        any_pending = any(pvc.get("phase") == "Pending" for pvc in pvc_pd + pvc_tikv)
         fault_applied = cr_has_bad or pvc_shows_bad
-        success = not fault_applied
+        success = not fault_applied and not any_pending and pod_readiness["success"]
 
+        print(
+            "Storage recovery state: "
+            f"fault_applied={fault_applied}, any_pvc_pending={any_pending}, "
+            f"components_ready={pod_readiness['success']}"
+        )
         return {
             "success": success,
             "cr_values": {"pd.storageClassName": pd_sc, "tikv.storageClassName": tikv_sc},
             "pvc_pd": pvc_pd,
             "pvc_tikv": pvc_tikv,
             "any_pvc_pending": any_pending,
+            "pod_readiness": pod_readiness,
             "events_tail": events_tail[-2000:],
             "fault_applied": fault_applied,
         }
