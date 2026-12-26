@@ -158,9 +158,13 @@ class K8SOperatorFaultInjector(FaultInjector):
             f"kubectl delete tidbcluster basic -n {namespace} --ignore-not-found=true --cascade=background"
         )
         for selector in component_selectors:
-            self.kubectl.exec_command_checked(
-                f"kubectl wait --for=delete pod -n {namespace} -l {selector} --timeout=300s"
+            existing_pods = self.kubectl.exec_command_checked(
+                f"kubectl get pods -n {namespace} -l {selector} -o name"
             )
+            if existing_pods.strip():
+                self.kubectl.exec_command_checked(
+                    f"kubectl wait --for=delete pod -n {namespace} -l {selector} --timeout=300s"
+                )
             self.kubectl.exec_command_checked(
                 f"kubectl delete pvc -n {namespace} -l {selector} --ignore-not-found=true"
             )
