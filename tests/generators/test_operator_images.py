@@ -30,6 +30,8 @@ def operator(monkeypatch, tmp_path):
     kube.core_v1_api.read_namespace.return_value.metadata.uid = "namespace-1"
 
     def execute(command, input_data=None):
+        if command.startswith("kubectl get pods"):
+            return json.dumps({"items": [{"metadata": {"name": "basic-pod"}}]})
         if command.startswith("kubectl get tidbcluster"):
             return json.dumps(state.cluster) if state.cluster is not None else ""
         if command.startswith("kubectl patch"):
@@ -150,7 +152,7 @@ def test_storage_recovery_skips_wait_when_component_pods_are_already_gone(operat
 
     def no_pods(command, input_data=None):
         if command.startswith("kubectl get pods"):
-            return ""
+            return json.dumps({"items": []})
         return original_execute(command, input_data)
 
     operator.kube.exec_command_checked.side_effect = no_pods
