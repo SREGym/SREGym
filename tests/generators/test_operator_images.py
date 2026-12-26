@@ -123,20 +123,22 @@ def test_recovery_state_is_scoped_to_the_namespace_uid(operator):
         operator.injector.recover_wrong_update_strategy()
 
 
-def test_storage_recovery_deletes_in_background_and_waits_for_pd_pods(operator):
-    # A foreground cascade can take minutes: the operator keeps recreating the StatefulSets
-    # of the terminating cluster. Delete in the background, then wait for the PD pods to go
-    # before removing their PVCs, so PD can't adopt a PVC with the invalid storage class.
+def test_storage_recovery_recreates_pd_and_tikv_storage(operator):
+    # PD storage loss changes the cluster ID. TiKV's old volume must also be
+    # recreated or its old cluster ID prevents it from joining the new PD cluster.
     operator.injector.inject_non_existent_storage()
     operator.kube.exec_command_checked.reset_mock()
-    labels = "app.kubernetes.io/instance=basic,app.kubernetes.io/component=pd"
+    pd_labels = "app.kubernetes.io/instance=basic,app.kubernetes.io/component=pd"
+    tikv_labels = "app.kubernetes.io/instance=basic,app.kubernetes.io/component=tikv"
 
     operator.injector.recover_non_existent_storage()
 
     commands = [call.args[0] for call in operator.kube.exec_command_checked.call_args_list]
     deletes = [c for c in commands if not c.startswith("kubectl get")]
-    assert deletes[:3] == [
+    assert deletes[:5] == [
         "kubectl delete tidbcluster basic -n tidb-cluster --ignore-not-found=true --cascade=background",
-        f"kubectl wait --for=delete pod -n tidb-cluster -l {labels} --timeout=300s",
-        f"kubectl delete pvc -n tidb-cluster -l {labels} --ignore-not-found=true",
+        f"kubectl wait --for=delete pod -n tidb-cluster -l {pd_labels} --timeout=300s",
+        f"kubectl delete pvc -n tidb-cluster -l {pd_labels} --ignore-not-found=true",
+        f"kubectl wait --for=delete pod -n tidb-cluster -l {tikv_labels} --timeout=300s",
+        f"kubectl delete pvc -n tidb-cluster -l {tikv_labels} --ignore-not-found=true",
     ]
