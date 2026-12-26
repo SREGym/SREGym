@@ -18,7 +18,7 @@ import yaml
 from clients.harness.bedrock import is_bedrock_model
 from sregym.service.docker_egress import DEFAULT_EGRESS_PROXY_IMAGE, DockerEgress
 from sregym.service.internet_policy import EndpointRule, InternetPolicy
-from sregym.service.provider_endpoints import provider_endpoint_rules
+from sregym.service.provider_endpoints import agent_provider, is_provider_variable, provider_endpoint_rules
 
 logger = logging.getLogger("all.sregym.container_runner")
 
@@ -152,8 +152,9 @@ def _host_aws_credentials() -> dict[str, str]:
 
 
 class ContainerRunner:
-    # Env vars forwarded from host to agent containers.
+    # Env vars that can be forwarded from host to agent containers.
     # These cover LiteLLM and the provider integrations used by agent CLIs.
+    # _forwarded_host_vars() narrows them to the provider the agent uses.
     API_KEY_VARS = [
         # OpenAI
         "OPENAI_API_KEY",
@@ -448,27 +449,67 @@ class ContainerRunner:
         args.extend(["-v", f"{auth_dst}:/root/.codex/auth.json:ro"])
         self._credential_tmps.append(tmp)
 
+    def _lookup_env(self, name: str, extra_env: dict[str, str] | None = None) -> str:
+        # First source that *defines* the var wins, matching how
+        # _build_env_flags layers them. A caller setting it empty is
+        # masking it, not deferring to the host.
+        for source in (extra_env or {}, self.config.env_vars, os.environ):
+            if name in source:
+                return str(source[name] or "")
+        return ""
+
+    def _is_aws_model(self, model: str) -> bool:
+        provider = model.split("/", 1)[0].casefold()
+        return any(provider == p or provider.startswith((f"{p}-", f"{p}_")) for p in self.AWS_MODEL_PROVIDERS)
+
+    def _agent_provider(self, extra_env: dict[str, str] | None = None) -> str | None:
+        """The provider whose credentials this agent needs, or None if no agent or model is configured."""
+        policy = self.config.internet_policy
+        agent = policy.agent_name or ""
+        model = next(
+            (m for var in self.MODEL_ID_VARS if (m := self._lookup_env(var, extra_env))), policy.model_id or ""
+        )
+        if not agent and not model:
+            return None
+
+        environment = {name: self._lookup_env(name, extra_env) for name in ("AGENT_API_BASE", "AGENT_API_KEY")}
+        try:
+            return agent_provider(agent, model, environment)
+        except ValueError:
+            if self._is_aws_model(model):
+                return "bedrock"
+            if not all(environment.values()):
+                logger.warning(
+                    "Unknown model provider for agent '%s' and model '%s': no provider credentials were forwarded. "
+                    "Set the ones it needs in the agent's kickoff_env.",
+                    agent,
+                    model,
+                )
+            return "custom"
+
+    def _forwarded_host_vars(self, provider: str | None) -> list[str]:
+        """The API_KEY_VARS an agent may receive: its own provider's, plus the ones no provider owns.
+
+        The agent runs as root and can read its container's whole environment, so
+        a credential it does not need has to stay out of the container.
+        """
+        if provider is None:
+            # Benchmark runs always set a model. A bare runner has no provider to narrow to.
+            return list(self.API_KEY_VARS)
+        return [
+            name for name in self.API_KEY_VARS if is_provider_variable(name, provider) or not is_provider_variable(name)
+        ]
+
     def _run_uses_aws(self, extra_env: dict[str, str] | None = None) -> bool:
         """Whether this run resolves AWS credentials, and so needs ~/.aws."""
-
-        def lookup(name: str) -> str:
-            # First source that *defines* the var wins, matching how
-            # _build_env_flags layers them. A caller setting it empty is
-            # masking it, not deferring to the host.
-            for source in (extra_env or {}, self.config.env_vars, os.environ):
-                if name in source:
-                    return str(source[name] or "")
-            return ""
-
-        def is_aws_model(model: str) -> bool:
-            provider = model.split("/", 1)[0].casefold()
-            return any(provider == p or provider.startswith(f"{p}-") for p in self.AWS_MODEL_PROVIDERS)
-
-        if any(lookup(var) for var in self.AWS_CREDENTIAL_VARS):
-            return True
         # A default profile in ~/.aws/config needs no AWS_* var set, so the
-        # model id is the only signal left that an AWS run needs the mount.
-        return any(is_aws_model(lookup(var)) for var in self.MODEL_ID_VARS)
+        # provider is the only signal left that an AWS run needs the mount.
+        provider = self._agent_provider(extra_env)
+        if provider == "bedrock":
+            return True
+        # Host AWS vars that are not forwarded are no reason to mount the directory.
+        available = {*self._forwarded_host_vars(provider), *self.config.env_vars, *(extra_env or {})}
+        return any(var in available and self._lookup_env(var, extra_env) for var in self.AWS_CREDENTIAL_VARS)
 
     def cleanup_credential_tmps(self) -> None:
         """Remove throwaway credential directories."""
@@ -478,10 +519,11 @@ class ContainerRunner:
 
     def _build_env_vars(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
         env_vars = dict(self.config.env_vars)
+        provider = self._agent_provider(extra_env) if self.config.forward_host_credentials else None
 
-        # Forward API keys from host (skip empty values to avoid overriding
-        # other auth mechanisms like OAuth subscription tokens)
-        for var in self.API_KEY_VARS if self.config.forward_host_credentials else ():
+        # Forward the agent's own API keys from host (skip empty values to avoid
+        # overriding other auth mechanisms like OAuth subscription tokens)
+        for var in self._forwarded_host_vars(provider) if self.config.forward_host_credentials else ():
             if var in os.environ and var not in env_vars and os.environ[var]:
                 env_vars[var] = os.environ[var]
 
@@ -501,7 +543,7 @@ class ContainerRunner:
                 env_vars.pop(name, None)
             # A filtered container can't reach the instance metadata service or an SSO cache refresh,
             # so pass the host's resolved AWS chain (profile, SSO, instance role) in as plain keys.
-            if self.config.forward_host_credentials and not env_vars.get("AWS_ACCESS_KEY_ID"):
+            if provider == "bedrock" and not env_vars.get("AWS_ACCESS_KEY_ID"):
                 resolved = _host_aws_credentials()
                 if resolved:
                     env_vars.update(resolved)
