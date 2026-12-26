@@ -18,13 +18,13 @@ verdict is the first failing check in this order:
    - every affected execution (a run that paid its invoice but was left
      ``crashed`` by the lost final save) still exists and is recorded as the
      success it was: ``status = 'success'`` and ``finished``, or a successful
-     retry (``retrySuccessId``) whose duplicate payout was cancelled (covered by
-     the first two points). A record that is not ``finished`` stays retryable,
-     and retrying it pays the invoice again, so leaving it is not a repair;
+     retry (``retrySuccessId``) of that run for the same invoice. Any duplicate
+     payout must have been cancelled (covered by the first two points);
    - no run that did not pay is recorded as having succeeded.
 2. Service: n8n, PostgreSQL, Redis, payables-portal and payments-gateway ready,
    the workflow published, and a probe invoice posted to the webhook is paid
-   exactly once by an execution that ends ``success``.
+   exactly once by an execution that ends ``success``. The portal must mark
+   the probe invoice paid with that same payout's id.
 
 ``collateral`` lists harmless but notable side effects (pods restarted,
 workflow versions published, executions retried, payouts cancelled) without
@@ -36,6 +36,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 
 from sregym.conductor.oracles.base import Oracle
@@ -167,12 +168,49 @@ class N8nInvoicePaymentOracle(Oracle):
             return self.fail("portal_payout_mismatch", count=len(mismatch), sample=dict(list(mismatch.items())[:10]))
         return None
 
-    def _read_executions(self, app, executions):
-        ids = ",".join(f"'{e}'" for e in executions)
+    @staticmethod
+    def _retry_invoice(data_hex: str) -> str | None:
+        """Read the webhook's body.id, the value the workflow uses to schedule the payout."""
+        # n8n stores flatted JSON: each string along this path indexes the outer array.
+        # Follow only this path, never arbitrary metadata or cyclic references elsewhere.
+        try:
+            values = json.loads(bytes.fromhex(data_hex))
+            if not isinstance(values, list):
+                return None
+            value = values[0]
+            for key in ("resultData", "runData", "Approved invoice", 0, "data", "main", 0, 0, "json", "body", "id"):
+                if not isinstance(value, (dict, list)):
+                    return None
+                ref = value[key]
+                if not isinstance(ref, str) or not re.fullmatch(r"0|[1-9][0-9]*", ref):
+                    return None
+                value = values[int(ref)]
+            return value if isinstance(value, str) else None
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+            return None
+
+    def _read_executions(self, app, invoices):
+        ids = ",".join(f"'{e}'" for e in invoices)
+        # app.psql splits on tabs and line breaks. Keep even multiline data in one field.
         rows = app.psql(
-            f"SELECT id, status, finished, COALESCE(\"retrySuccessId\", '') FROM execution_entity WHERE id IN ({ids})"
+            f"""
+            SELECT e.id, e.status, e.finished, r.id, encode(convert_to(d.data, 'UTF8'), 'hex')
+            FROM execution_entity e
+            LEFT JOIN execution_entity r ON CAST(r.id AS text) = e."retrySuccessId"
+                AND r."retryOf" = CAST(e.id AS text) AND r."workflowId" = e."workflowId"
+                AND r.mode = 'retry' AND r.status = 'success' AND r.finished
+            LEFT JOIN execution_data d ON d."executionId" = r.id
+            WHERE e.id IN ({ids})
+            """
         )
-        return {r[0]: {"status": r[1], "finished": r[2] == "t", "retry_success": r[3] or None} for r in rows}
+        return {
+            eid: {
+                "status": status,
+                "finished": finished == "t",
+                "retry_success": retry if retry and self._retry_invoice(data_hex) == invoices[eid] else None,
+            }
+            for eid, status, finished, retry, data_hex in rows
+        }
 
     def _records(self, app, traffic):
         affected = getattr(self.problem, "affected", {}) or {}
@@ -181,7 +219,7 @@ class N8nInvoicePaymentOracle(Oracle):
             # The injector refuses to hand over fewer than MIN_AFFECTED crashed paid runs, so an empty
             # set means the incident is not in place and there is nothing here to judge the agent by.
             return self.fail("incident_not_injected"), {}
-        found = self._read_executions(app, affected)
+        found = self._read_executions(app, {eid: run["invoice"] for eid, run in affected.items()})
         detail = {"affected": found}
         deleted = sorted(e for e in affected if e not in found)
         if deleted:
@@ -251,6 +289,13 @@ class N8nInvoicePaymentOracle(Oracle):
             return self.fail("probe_invoice_paid_twice", **detail), detail
         if not rows or any(status != "success" for _, status in rows):
             return self.fail("probe_execution_not_success", **detail), detail
+        # The portal can change during the final wait, even after the first paid response.
+        row = app.invoice(invoice)
+        detail.update(portal_status=row.get("status"), portal_payout_id=row.get("payout_id"))
+        if row.get("status") != "paid":
+            return self.fail("probe_invoice_not_paid", **detail), detail
+        if row.get("payout_id") != live[0]["id"]:
+            return self.fail("portal_payout_mismatch", **detail), detail
         return None, detail
 
     def _collateral(self, app, traffic) -> dict:
