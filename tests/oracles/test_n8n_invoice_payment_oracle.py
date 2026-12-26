@@ -1,5 +1,6 @@
 """Cluster-free checks of the n8n invoice payment oracle, its workload and the published workflow."""
 
+import codecs
 import json
 import sqlite3
 import threading
@@ -43,6 +44,8 @@ class FakeInvoiceApp:
     def psql(self, sql):
         # Exercise the oracle's joins and return psql's text representation of the rows.
         with closing(sqlite3.connect(":memory:")) as db:
+            db.create_function("convert_to", 2, lambda s, encoding: None if s is None else s.encode(encoding))
+            db.create_function("encode", 2, lambda b, fmt: None if b is None else codecs.encode(b, fmt).decode())
             db.execute(
                 "CREATE TABLE execution_entity (id INTEGER PRIMARY KEY, status, finished, "
                 "retrySuccessId TEXT, retryOf TEXT, workflowId, mode)"
@@ -61,12 +64,13 @@ class FakeInvoiceApp:
                         row.get("mode", "webhook"),
                     ),
                 )
-                if row.get("invoice"):
-                    db.execute("INSERT INTO execution_data VALUES (?, ?)", (eid, json.dumps([row["invoice"]])))
-            return [
-                [str(eid), status, "t" if finished else "f", *("" if v is None else str(v) for v in rest)]
+                if row.get("data") is not None:
+                    db.execute("INSERT INTO execution_data VALUES (?, ?)", (eid, row["data"]))
+            out = "\n".join(
+                "\t".join([str(eid), status, "t" if finished else "f", *("" if v is None else str(v) for v in rest)])
                 for eid, status, finished, *rest in db.execute(sql)
-            ]
+            )
+            return [line.split("\t") for line in out.splitlines() if line]
 
 
 class FakeProblem:
@@ -124,11 +128,40 @@ def test_an_invoice_the_erp_never_handed_to_n8n_is_not_charged_to_the_agent():
     assert oracle._damage(app, traffic, now)["reason"] == "invoice_left_unpaid"
 
 
+def retry_data(invoice, *, note="", id_ref="11", indent=None):
+    # n8n's flatted format stores nested values as references into the outer array.
+    return json.dumps(
+        [
+            {"resultData": "1", "metadata": "12"},
+            {"runData": "2"},
+            {"Approved invoice": "3"},
+            ["4"],
+            {"data": "5"},
+            {"main": "6"},
+            ["7"],
+            ["8"],
+            {"json": "9"},
+            {"body": "10"},
+            {"id": id_ref},
+            invoice,
+            {"note": "13"},
+            note,
+        ],
+        indent=indent,
+    )
+
+
 def retry_setup():
     traffic, _, app, oracle, _ = invoice_setup()
     app.executions["5"] = {"status": "success", "finished": True}
     app.executions["6"] = {"status": "crashed", "retry": "9"}
-    app.executions["9"] = {"status": "success", "finished": True, "mode": "retry", "retry_of": "6", "invoice": "INV-2"}
+    app.executions["9"] = {
+        "status": "success",
+        "finished": True,
+        "mode": "retry",
+        "retry_of": "6",
+        "data": retry_data("INV-2"),
+    }
     return traffic, app, oracle
 
 
@@ -139,6 +172,12 @@ def test_records_accept_a_finished_success_or_a_successful_retry():
     assert detail["affected"]["6"]["retry_success"] == "9"
     del app.executions["6"]
     assert oracle._records(app, traffic)[0]["reason"] == "executions_deleted"
+
+
+def test_records_preserve_large_multiline_retry_data():
+    traffic, app, oracle = retry_setup()
+    app.executions["9"]["data"] = retry_data("INV-2", note="x" * 150_000, indent="\t")
+    assert oracle._records(app, traffic)[0] is None
 
 
 @pytest.mark.parametrize("link", [None, "missing", "999"])
@@ -157,8 +196,14 @@ def test_records_require_a_link_to_the_successful_retry(link):
         {"retry_of": "5"},
         {"retry_of": None},
         {"workflow": "other"},
-        {"invoice": "INV-20"},
-        {"invoice": None},
+        {"data": retry_data("INV-20")},
+        {"data": retry_data("INV-20", note="INV-2")},
+        {"data": '["INV-2"]'},
+        {"data": 'not JSON "INV-2"'},
+        {"data": '[{"resultData":"99"}, "INV-2"]'},
+        {"data": retry_data("INV-2", id_ref="-3")},
+        {"data": retry_data("INV-2", id_ref="011")},
+        {"data": None},
     ],
 )
 def test_records_reject_an_unfinished_or_unrelated_retry(change):

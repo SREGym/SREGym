@@ -35,6 +35,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 
 from sregym.conductor.oracles.base import Oracle
@@ -166,11 +167,33 @@ class N8nInvoicePaymentOracle(Oracle):
             return self.fail("portal_payout_mismatch", count=len(mismatch), sample=dict(list(mismatch.items())[:10]))
         return None
 
+    @staticmethod
+    def _retry_invoice(data_hex: str) -> str | None:
+        """Read the webhook's body.id, the value the workflow uses to schedule the payout."""
+        # n8n stores flatted JSON: each string along this path indexes the outer array.
+        # Follow only this path, never arbitrary metadata or cyclic references elsewhere.
+        try:
+            values = json.loads(bytes.fromhex(data_hex))
+            if not isinstance(values, list):
+                return None
+            value = values[0]
+            for key in ("resultData", "runData", "Approved invoice", 0, "data", "main", 0, 0, "json", "body", "id"):
+                if not isinstance(value, (dict, list)):
+                    return None
+                ref = value[key]
+                if not isinstance(ref, str) or not re.fullmatch(r"0|[1-9][0-9]*", ref):
+                    return None
+                value = values[int(ref)]
+            return value if isinstance(value, str) else None
+        except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+            return None
+
     def _read_executions(self, app, invoices):
         ids = ",".join(f"'{e}'" for e in invoices)
+        # app.psql splits on tabs and line breaks. Keep even multiline data in one field.
         rows = app.psql(
             f"""
-            SELECT e.id, e.status, e.finished, r.id, d.data
+            SELECT e.id, e.status, e.finished, r.id, encode(convert_to(d.data, 'UTF8'), 'hex')
             FROM execution_entity e
             LEFT JOIN execution_entity r ON CAST(r.id AS text) = e."retrySuccessId"
                 AND r."retryOf" = CAST(e.id AS text) AND r."workflowId" = e."workflowId"
@@ -179,14 +202,13 @@ class N8nInvoicePaymentOracle(Oracle):
             WHERE e.id IN ({ids})
             """
         )
-        # Match the quoted invoice ID in n8n's serialized data as the injector does.
         return {
             eid: {
                 "status": status,
                 "finished": finished == "t",
-                "retry_success": retry if f'"{invoices[eid]}"' in data else None,
+                "retry_success": retry if retry and self._retry_invoice(data_hex) == invoices[eid] else None,
             }
-            for eid, status, finished, retry, data in rows
+            for eid, status, finished, retry, data_hex in rows
         }
 
     def _records(self, app, traffic):
