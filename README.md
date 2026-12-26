@@ -73,7 +73,8 @@ SREGym is used by researchers and engineers at organizations including:
 </p>
 
 <p align="center">
-  <a href="https://efresur.cn/#gh-light-mode-only"><img src="assets/who-uses/light/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a><a href="https://efresur.cn/#gh-dark-mode-only"><img src="assets/who-uses/dark/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a>
+  <a href="https://efresur.cn/#gh-light-mode-only"><img src="assets/who-uses/light/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a><a href="https://efresur.cn/#gh-dark-mode-only"><img src="assets/who-uses/dark/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.splunk.com/#gh-light-mode-only"><img src="assets/who-uses/light/splunk.png" alt="Splunk" height="40"></a><a href="https://www.splunk.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/splunk.png" alt="Splunk" height="40"></a>
 </p>
 
 <p align="center">

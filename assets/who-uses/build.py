@@ -233,6 +233,12 @@ def build(theme):
                 else (("#f8fafc", ink), ("#ffffff", ink)),
             ),
         ),
+        "splunk": (
+            HEIGHT,
+            centered_logo(
+                "splunk.svg", 170, 62, replacements=(("<svg ", f'<svg fill="{ink}" '),)
+            ),
+        ),
         "washington": (HEIGHT, washington_logo(dark, ink, muted)),
         "illinois": (
             HEIGHT,
