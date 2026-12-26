@@ -12,6 +12,7 @@ below, with the numbers the runs actually recorded.
 
 import json
 import subprocess
+import threading
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -20,6 +21,7 @@ from kubernetes.client.rest import ApiException
 
 from sregym.conductor.oracles.apps.astronomy_shop import postgres
 from sregym.conductor.oracles.imbalance_mitigation import AstronomyShopImbalanceOracle, ImbalanceMitigationOracle
+from sregym.conductor.problems.workload_imbalance import WorkloadImbalance
 
 STOCK_IMAGE = "registry.k8s.io/kube-proxy:v1.32.11"
 PATCHED_IMAGE = "ghcr.io/sregym/kube-proxy:20260913.1@sha256:e46c633a"
@@ -222,7 +224,8 @@ def shop(cluster, problem, monkeypatch):
     check.capture_baseline()
     cluster.inject()
     cluster.samples = [[200, 190, 210, 195, 205]]
-    return check, sql
+    yield check, sql
+    check.stop_sampling()
 
 
 @pytest.mark.parametrize("current,missing", [([], 2), (["new", "other"], 2), (["first", "new", "another"], 1)])
@@ -235,7 +238,72 @@ def test_balanced_frontend_cannot_hide_lost_orders(shop, cluster, current, missi
     assert verdict["success"] is False
     assert verdict["reason"] == "order_history_lost"
     assert verdict["failure_class"] == "ambiguous"
-    assert verdict["detail"] == {"original": 2, "missing": missing}
+    assert verdict["detail"] == {"observed": 2, "missing": missing}
+
+
+@pytest.mark.parametrize("handover", [[], ["inherited"]])
+def test_orders_created_after_handover_remain_protected(shop, cluster, handover):
+    check, sql = shop
+    check.ORDER_SAMPLE_SECONDS = 0.01
+    sampled = threading.Event()
+    original = handover + ["later"]
+
+    def snapshot(*args, **kwargs):
+        if sql.call_count == 1:
+            return NS(stdout=json.dumps(handover))
+        sampled.set()
+        return NS(stdout=json.dumps(original))
+
+    sql.side_effect = snapshot
+    check.capture_handover()
+    # A pre-agent readiness poll must not stop the observer.
+    assert check.evaluate_fault_readiness()["reason"] == "fault_still_present"
+    assert sampled.wait(timeout=3)
+    problem = WorkloadImbalance.__new__(WorkloadImbalance)
+    problem.mitigation_oracle = check
+    problem.end_attempt()
+    problem.end_attempt()
+    assert check._sampler is None
+    cluster.daemon_set_image = STOCK_IMAGE
+    sql.side_effect = None
+    sql.return_value = NS(stdout=json.dumps(handover + ["replacement"]))
+    verdict = check.evaluate()
+    assert verdict["reason"] == "order_history_lost"
+    assert verdict["detail"] == {"observed": len(original), "missing": 1}
+
+
+def test_intermittent_order_probe_does_not_erase_evidence(shop, cluster):
+    check, sql = shop
+    check.ORDER_SAMPLE_SECONDS = 0.01
+    recovered = threading.Event()
+
+    def snapshot(*args, **kwargs):
+        if sql.call_count == 1:
+            return NS(stdout='["first"]')
+        if sql.call_count == 2:
+            raise subprocess.CalledProcessError(1, ["kubectl", "exec"])
+        recovered.set()
+        return NS(stdout='["later"]')
+
+    sql.side_effect = snapshot
+    check.capture_handover()
+    assert recovered.wait(timeout=3)
+    check.stop_sampling()
+    assert check.observed_orders == {"first", "later"}
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate()["detail"] == {"observed": 2, "missing": 1}
+
+
+def test_recovery_drains_the_sampler_even_if_cluster_cleanup_fails(shop):
+    check, sql = shop
+    sql.return_value = NS(stdout="[]")
+    check.capture_handover()
+    problem = WorkloadImbalance.__new__(WorkloadImbalance)
+    problem.mitigation_oracle = check
+    problem._restore_cluster = Mock(side_effect=RuntimeError("cluster unavailable"))
+    problem.recover_fault()
+    problem._restore_cluster.assert_called_once()
+    assert check._sampler is None
 
 
 @pytest.mark.parametrize("original", ['["first", "second"]', "[]"])

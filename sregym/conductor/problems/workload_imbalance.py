@@ -71,8 +71,17 @@ class WorkloadImbalance(Problem):
         print("== Wait the workload to be stable ==")
         time.sleep(10)
 
+    def end_attempt(self):
+        self.mitigation_oracle.stop_sampling()
+
     @mark_fault_injected
     def recover_fault(self):
+        try:
+            self._restore_cluster()
+        finally:
+            self.end_attempt()
+
+    def _restore_cluster(self):
         print("== Fault Recovery ==")
         # Restore everything this problem changed before reporting what could
         # not be restored. Raising here first left the replicas scaled out and

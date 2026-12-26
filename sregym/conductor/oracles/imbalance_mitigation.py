@@ -32,6 +32,8 @@ the metrics window, then sample.
 """
 
 import json
+import logging
+import threading
 import time
 
 from kubernetes.client.rest import ApiException
@@ -381,7 +383,9 @@ class ImbalanceMitigationOracle(Oracle):
 
 
 class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
-    """A balanced frontend must also retain the orders present at handover."""
+    """A balanced frontend must retain the orders observed during the attempt."""
+
+    ORDER_SAMPLE_SECONDS = 15
 
     FAILURE_CLASSES = {
         # The database has ephemeral storage. An OOM restart can lose the
@@ -392,7 +396,10 @@ class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
 
     def __init__(self, problem):
         super().__init__(problem)
-        self.handover_orders: set[str] | None = None
+        self.observed_orders: set[str] | None = None
+        self._orders_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._sampler: threading.Thread | None = None
 
     def _order_ids(self) -> set[str]:
         # order_id is the entire row. New checkouts can replenish a count
@@ -403,22 +410,48 @@ class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
         return set(ids)
 
     def capture_handover(self) -> None:
-        # The surge runs through propagation. Only protect orders the agent
-        # actually inherited. A failed read must stop setup.
-        self.handover_orders = self._order_ids()
+        # The surge runs through propagation. Start observing at handover, even
+        # when the first checkout has yet to arrive. A failed read stops setup.
+        self.stop_sampling()
+        self.observed_orders = self._order_ids()
+        self._stop.clear()
+        self._sampler = threading.Thread(target=self._sample_orders, name="shop-orders", daemon=True)
+        self._sampler.start()
+
+    def _sample_orders(self) -> None:
+        while not self._stop.wait(self.ORDER_SAMPLE_SECONDS):
+            try:
+                current = self._order_ids()
+            except Exception as exc:
+                # A rollout can temporarily have no unique serving endpoint.
+                # Never replace earlier evidence with an empty snapshot.
+                logging.getLogger(__name__).warning("Order sample unavailable: %s", exc)
+                continue
+            with self._orders_lock:
+                self.observed_orders.update(current)
+
+    def stop_sampling(self) -> None:
+        self._stop.set()
+        if self._sampler is not None:
+            self._sampler.join(timeout=45)
+            if self._sampler.is_alive():
+                raise RuntimeError("Order sampling did not finish")
+            self._sampler = None
 
     def evaluate(self, solution=None, trace=None, duration=None) -> dict:
-        if self.handover_orders is None:
+        if self.observed_orders is None:
             return self.fail("oracle_baseline_missing", snapshot="order_history")
         verdict = super().evaluate(solution, trace, duration)
         if not verdict["success"]:
             return verdict
         try:
-            missing = self.handover_orders - self._order_ids()
+            with self._orders_lock:
+                observed = self.observed_orders.copy()
+            missing = observed - self._order_ids()
         except ValueError as exc:
             return self.fail("order_history_unavailable", error=str(exc))
         except Exception as exc:
             return self.fail_from_exception(exc)
         if missing:
-            return self.fail("order_history_lost", original=len(self.handover_orders), missing=len(missing))
+            return self.fail("order_history_lost", observed=len(observed), missing=len(missing))
         return verdict

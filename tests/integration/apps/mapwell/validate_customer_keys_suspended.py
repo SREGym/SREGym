@@ -296,8 +296,8 @@ def run_cycle(steps, aging):
     log("injected", seconds=cyc["inject_s"], times=problem.times)
     save()
     time.sleep(aging)
-    problem.mitigation_oracle.capture_handover()  # the conductor's hook, after propagation
     problem.capture_agent_handover()
+    problem.mitigation_oracle.capture_handover()  # consumes the post-loss window
     cyc["incident"] = {k: v for k, v in problem.incident.items() if k != "post_loss_samples"}
     cyc["symptom"] = symptom(problem)
     log("symptom", **cyc["symptom"])

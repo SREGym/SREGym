@@ -54,6 +54,18 @@ class ValidationError(Exception):
     """Raised when a stage does not behave as a correct problem requires."""
 
 
+def _inject_and_capture_handover(problem):
+    """Mirror the conductor's handover in both validation environments."""
+    problem.inject_fault()
+    propagation = problem.propagation_duration_s
+    if propagation > 0:
+        logger.info("Waiting %ss for the fault to propagate before handover", propagation)
+        time.sleep(propagation)
+    # Some oracles consume evidence prepared by their problem at this point.
+    problem.capture_agent_handover()
+    problem.mitigation_oracle.capture_handover()
+
+
 def _poll_oracle(oracle, expect_success: bool, timeout_s: int, poll_interval_s: int):
     """Evaluate the oracle until ``success == expect_success`` or the timeout elapses.
 
@@ -143,8 +155,7 @@ def validate(
         # --- Inject the fault -------------------------------------------------
         logger.info("[STAGE] Injecting fault")
         injection_attempted = True
-        problem.inject_fault()
-        oracle.capture_handover()
+        _inject_and_capture_handover(problem)
         stages["inject"].status = PASS
         stages["inject"].detail = "inject_fault() completed without error"
 
@@ -174,8 +185,7 @@ def validate(
             conductor.deploy_app()
             oracle.capture_baseline()
             injection_attempted = True
-            problem.inject_fault()
-            oracle.capture_handover()
+            _inject_and_capture_handover(problem)
         problem.recover_fault()
         stages["recover"].status = PASS
         stages["recover"].detail = "recover_fault() completed without error"

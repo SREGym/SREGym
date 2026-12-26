@@ -15,7 +15,7 @@ def validator():
 
 
 def _conductor(monkeypatch, validator):
-    problem = Mock()
+    problem = Mock(propagation_duration_s=0)
     problem.namespace = "test-app"
     problem.mitigation_oracle.evaluate.side_effect = [{"success": False}, {"success": True}]
     conductor = Mock()
@@ -94,7 +94,7 @@ def test_failed_port_forward_cleanup_still_stops_proxy(monkeypatch, validator):
 def test_destructive_grader_gets_fresh_recovery_only_when_requested(monkeypatch, validator):
     conductor, original = _conductor(monkeypatch, validator)
     original.mitigation_oracle.validation_requires_fresh_recovery = True
-    fresh = Mock(namespace=original.namespace)
+    fresh = Mock(namespace=original.namespace, propagation_duration_s=0)
     fresh.mitigation_oracle.evaluate.return_value = {"success": True}
     conductor.problems.get_problem_instance.side_effect = [original, fresh]
     passed, _ = validator.validate("problem", 0, 0, 0)
@@ -108,3 +108,34 @@ def test_destructive_grader_gets_fresh_recovery_only_when_requested(monkeypatch,
     fresh.recover_fault.assert_called_once()
     fresh.mitigation_oracle.evaluate.assert_called_once()
     fresh.app.cleanup.assert_called_once()
+
+
+def test_validator_captures_problem_evidence_before_each_oracle_snapshot(monkeypatch, validator):
+    conductor, original = _conductor(monkeypatch, validator)
+    original.mitigation_oracle.validation_requires_fresh_recovery = True
+    fresh = Mock(namespace=original.namespace, propagation_duration_s=5)
+    fresh.mitigation_oracle.evaluate.return_value = {"success": True}
+    conductor.problems.get_problem_instance.side_effect = [original, fresh]
+    events = []
+    monkeypatch.setattr(validator.time, "sleep", lambda seconds: events.append(("wait", seconds)))
+
+    def configure(problem, name):
+        # Mapwell's oracle reads a window populated by the preceding problem hook.
+        incident = {}
+        problem.inject_fault.side_effect = lambda: events.append(("inject", name))
+        problem.capture_agent_handover.side_effect = lambda: incident.update(post_loss_window=name)
+        problem.mitigation_oracle.capture_handover.side_effect = lambda: events.append(
+            ("snapshot", incident["post_loss_window"])
+        )
+
+    configure(original, "initial")
+    configure(fresh, "fresh")
+    passed, _ = validator.validate("problem", 0, 0, 0)
+    assert passed
+    assert events == [
+        ("inject", "initial"),
+        ("snapshot", "initial"),
+        ("inject", "fresh"),
+        ("wait", 5),
+        ("snapshot", "fresh"),
+    ]
