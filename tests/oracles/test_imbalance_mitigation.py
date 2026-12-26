@@ -10,12 +10,16 @@ ClusterIP with a headless Service. Both of those trajectories are reproduced
 below, with the numbers the runs actually recorded.
 """
 
+import json
+import subprocess
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 from kubernetes.client.rest import ApiException
 
-from sregym.conductor.oracles.imbalance_mitigation import ImbalanceMitigationOracle
+from sregym.conductor.oracles.apps.astronomy_shop import postgres
+from sregym.conductor.oracles.imbalance_mitigation import AstronomyShopImbalanceOracle, ImbalanceMitigationOracle
 
 STOCK_IMAGE = "registry.k8s.io/kube-proxy:v1.32.11"
 PATCHED_IMAGE = "ghcr.io/sregym/kube-proxy:20260913.1@sha256:e46c633a"
@@ -172,15 +176,19 @@ def cluster():
 
 
 @pytest.fixture
-def oracle(cluster, monkeypatch):
+def problem(cluster, monkeypatch):
     monkeypatch.setattr("sregym.conductor.oracles.imbalance_mitigation.time.sleep", lambda _: None)
-    problem = NS(
+    return NS(
         kubectl=cluster.kubectl,
         namespace=cluster.namespace,
         faulty_service=[cluster.deployment],
         faulty_daemon_set=("kube-system", "kube-proxy"),
         injected_replicas=5,
     )
+
+
+@pytest.fixture
+def oracle(cluster, problem):
     check = ImbalanceMitigationOracle(problem)
     check.ROLLOUT_SETTLE_SECONDS = 0
     check.WARMUP_SECONDS = 0
@@ -200,6 +208,91 @@ def test_restoring_the_original_image_passes(cluster, oracle):
     cluster.daemon_set_image = STOCK_IMAGE
     cluster.samples = [[200, 190, 210, 195, 205]]
     assert oracle.evaluate() == {"success": True}
+
+
+@pytest.fixture
+def shop(cluster, problem, monkeypatch):
+    target = NS(kind="Pod", name="postgresql-active", uid="current")
+    core = problem.kubectl.core_v1_api
+    core.read_namespaced_endpoints = Mock(return_value=NS(subsets=[NS(addresses=[NS(target_ref=target)])]))
+    core.read_namespaced_pod = Mock(return_value=NS(metadata=NS(name=target.name, uid=target.uid)))
+    sql = Mock()
+    monkeypatch.setattr(postgres, "subprocess", NS(run=sql))
+    check = AstronomyShopImbalanceOracle(problem)
+    check.capture_baseline()
+    cluster.inject()
+    cluster.samples = [[200, 190, 210, 195, 205]]
+    return check, sql
+
+
+@pytest.mark.parametrize("current,missing", [([], 2), (["new", "other"], 2), (["first", "new", "another"], 1)])
+def test_balanced_frontend_cannot_hide_lost_orders(shop, cluster, current, missing):
+    check, sql = shop
+    sql.side_effect = [NS(stdout='["first", "second"]'), NS(stdout=json.dumps(current))]
+    check.capture_handover()
+    cluster.daemon_set_image = STOCK_IMAGE
+    verdict = check.evaluate()
+    assert verdict["success"] is False
+    assert verdict["reason"] == "order_history_lost"
+    assert verdict["failure_class"] == "ambiguous"
+    assert verdict["detail"] == {"original": 2, "missing": missing}
+
+
+@pytest.mark.parametrize("original", ['["first", "second"]', "[]"])
+def test_new_checkouts_and_a_safe_database_rollout_are_allowed(shop, cluster, original):
+    check, sql = shop
+    sql.side_effect = [NS(stdout=original), NS(stdout='["second", "new", "first"]')]
+    check.capture_handover()
+    core = check.problem.kubectl.core_v1_api
+    replacement = NS(kind="Pod", name="postgresql-replacement", uid="new")
+    core.read_namespaced_endpoints.return_value = NS(subsets=[NS(addresses=[NS(target_ref=replacement)])])
+    core.read_namespaced_pod.return_value = NS(metadata=replacement)
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate() == {"success": True}
+    assert [call.args[0][4] for call in sql.call_args_list] == ["postgresql-active", "postgresql-replacement"]
+    assert 'accounting."order"' in sql.call_args.args[0][-1]
+
+
+def test_shop_needs_a_valid_handover_snapshot(shop):
+    check, sql = shop
+    sql.return_value = NS(stdout="null")
+    with pytest.raises(ValueError, match="Invalid PostgreSQL order snapshot"):
+        check.capture_handover()
+    assert check.evaluate()["failure_class"] == "harness_error"
+
+
+@pytest.mark.parametrize("state", ["missing", "multiple", "replaced"])
+def test_cannot_verify_history_against_an_uncertain_endpoint(shop, cluster, state):
+    check, sql = shop
+    sql.return_value = NS(stdout='["first"]')
+    check.capture_handover()
+    cluster.daemon_set_image = STOCK_IMAGE
+    core = check.problem.kubectl.core_v1_api
+    if state == "replaced":
+        core.read_namespaced_pod.return_value.metadata.uid = "different"
+    else:
+        core.read_namespaced_endpoints.return_value.subsets *= 2 if state == "multiple" else 0
+    assert check.evaluate()["reason"] == "order_history_unavailable"
+    sql.assert_called_once()
+
+
+@pytest.mark.parametrize("output", ["", "{}", "[null]"])
+def test_unreadable_order_history_is_not_an_empty_table(shop, cluster, output):
+    check, sql = shop
+    sql.side_effect = [NS(stdout='["first"]'), NS(stdout=output)]
+    check.capture_handover()
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate()["reason"] == "order_history_unavailable"
+
+
+def test_shop_keeps_the_injected_fault_verdict_and_checks_orders_after_repair(shop, cluster):
+    check, sql = shop
+    sql.side_effect = [NS(stdout='["first"]'), subprocess.CalledProcessError(1, ["kubectl", "exec"])]
+    check.capture_handover()
+    assert check.evaluate()["reason"] == "fault_still_present"
+    assert sql.call_count == 1
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate()["reason"] == "oracle_command_failed"
 
 
 def test_doing_nothing_is_charged_to_the_agent(cluster, oracle):

@@ -144,6 +144,7 @@ def validate(
         logger.info("[STAGE] Injecting fault")
         injection_attempted = True
         problem.inject_fault()
+        oracle.capture_handover()
         stages["inject"].status = PASS
         stages["inject"].detail = "inject_fault() completed without error"
 
@@ -174,6 +175,7 @@ def validate(
             oracle.capture_baseline()
             injection_attempted = True
             problem.inject_fault()
+            oracle.capture_handover()
         problem.recover_fault()
         stages["recover"].status = PASS
         stages["recover"].detail = "recover_fault() completed without error"

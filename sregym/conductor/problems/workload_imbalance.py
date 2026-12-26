@@ -1,6 +1,6 @@
 import time
 
-from sregym.conductor.oracles.imbalance_mitigation import ImbalanceMitigationOracle
+from sregym.conductor.oracles.imbalance_mitigation import AstronomyShopImbalanceOracle
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
 from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.environment import reopen_connections
@@ -46,7 +46,7 @@ class WorkloadImbalance(Problem):
 
         self.diagnosis_oracle = LLMAsAJudgeOracle(problem=self, expected=self.root_cause)
 
-        self.mitigation_oracle = ImbalanceMitigationOracle(problem=self)
+        self.mitigation_oracle = AstronomyShopImbalanceOracle(problem=self)
 
         self.app.create_workload()
 

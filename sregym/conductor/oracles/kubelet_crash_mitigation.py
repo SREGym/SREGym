@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import subprocess
 import time
 import uuid
 from collections import Counter
@@ -10,6 +9,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from kubernetes.client.rest import ApiException
 
+from sregym.conductor.oracles.apps.astronomy_shop.postgres import ORDER_IDS_SQL, postgres_sql
 from sregym.conductor.oracles.base import Oracle
 from sregym.service.agent_visibility_policy import HIDDEN_LABELS
 from sregym.service.rollout import deployment_rollout_complete
@@ -129,41 +129,7 @@ class KubeletCrashMitigationOracle(Oracle):
         return None
 
     def _sql(self, query):
-        # Resolve the current Service endpoint, not the oldest pod matching a
-        # label. A stranded old database may still be listed as Running.
-        core = self.problem.kubectl.core_v1_api
-        endpoints = core.read_namespaced_endpoints("postgresql", self.problem.namespace)
-        addresses = [address for subset in endpoints.subsets or [] for address in subset.addresses or []]
-        if not addresses or addresses[0].target_ref is None:
-            raise ValueError("PostgreSQL has no pod endpoint")
-        target = addresses[0].target_ref
-        pod = core.read_namespaced_pod(target.name, self.problem.namespace)
-        if target.kind != "Pod" or pod.metadata.uid != target.uid:
-            raise ValueError("PostgreSQL endpoint identity changed")
-        result = subprocess.run(
-            [
-                "kubectl",
-                "-n",
-                self.problem.namespace,
-                "exec",
-                pod.metadata.name,
-                "--",
-                "psql",
-                "-U",
-                "root",
-                "-d",
-                "otel",
-                "-v",
-                "ON_ERROR_STOP=1",
-                "-Atc",
-                query,
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=20,
-        )
-        return result.stdout.strip()
+        return postgres_sql(self.problem, query)
 
     def _records(self):
         snapshots = {}
@@ -181,7 +147,7 @@ class KubeletCrashMitigationOracle(Oracle):
         self._shop("/api/cart", {"userId": user, "item": {"productId": self.product_id, "quantity": 2}})
 
     def _checkout(self):
-        previous = set(json.loads(self._sql("SELECT coalesce(json_agg(order_id), '[]') FROM accounting.\"order\"")))
+        previous = set(json.loads(self._sql(ORDER_IDS_SQL)))
         user = uuid.uuid4().hex
         self._add_item(user)
         result = self._shop(

@@ -33,6 +33,7 @@ def test_success_requires_oracle_transition_and_cleanup(monkeypatch, validator):
     assert validator.Conductor.call_args.kwargs["config"].deploy_loki
     problem.mitigation_oracle.capture_baseline.assert_called_once()
     problem.inject_fault.assert_called_once()
+    problem.mitigation_oracle.capture_handover.assert_called_once()
     problem.recover_fault.assert_called_once()
     problem.app.cleanup.assert_called_once()
     conductor.kubectl.wait_for_namespace_deletion.assert_called_once_with("test-app")
@@ -103,6 +104,7 @@ def test_destructive_grader_gets_fresh_recovery_only_when_requested(monkeypatch,
     assert conductor.problem is fresh
     fresh.mitigation_oracle.capture_baseline.assert_called_once()
     fresh.inject_fault.assert_called_once()
+    fresh.mitigation_oracle.capture_handover.assert_called_once()
     fresh.recover_fault.assert_called_once()
     fresh.mitigation_oracle.evaluate.assert_called_once()
     fresh.app.cleanup.assert_called_once()
