@@ -144,16 +144,32 @@ class K8SOperatorFaultInjector(FaultInjector):
         if current is not None and current["metadata"]["uid"] != saved["uid"]:
             raise RuntimeError("TiDBCluster was recreated; refusing to delete a different cluster")
         namespace = shlex.quote(self.namespace)
-        labels = "app.kubernetes.io/instance=basic,app.kubernetes.io/component=pd"
-        # Finish removal before restoring the CR, otherwise PD can adopt a
-        # leftover PVC carrying the invalid storage class.
-        # Background cascade: with foreground the operator keeps recreating the
-        # StatefulSets of the terminating CR, so the delete can take minutes.
+        component_selectors = [
+            "app.kubernetes.io/instance=basic,app.kubernetes.io/component=pd",
+            "app.kubernetes.io/instance=basic,app.kubernetes.io/component=tikv",
+        ]
+        # PD's data is lost when its PVC is recreated. Keeping TiKV's old
+        # volumes leaves it with the previous cluster ID, so it cannot join
+        # the newly initialized PD cluster. Remove both components' pods and
+        # PVCs before restoring the original TiDBCluster spec.
+        # Background cascade avoids the operator recreating StatefulSets while
+        # the CR is terminating.
         self.kubectl.exec_command_checked(
             f"kubectl delete tidbcluster basic -n {namespace} --ignore-not-found=true --cascade=background"
         )
-        self.kubectl.exec_command_checked(f"kubectl wait --for=delete pod -n {namespace} -l {labels} --timeout=300s")
-        self.kubectl.exec_command_checked(f"kubectl delete pvc -n {namespace} -l {labels} --ignore-not-found=true")
+        for selector in component_selectors:
+            pod_list = json.loads(
+                self.kubectl.exec_command_checked(
+                    f"kubectl get pods -n {namespace} -l {selector} -o json"
+                )
+            )
+            if pod_list.get("items"):
+                self.kubectl.exec_command_checked(
+                    f"kubectl wait --for=delete pod -n {namespace} -l {selector} --timeout=300s"
+                )
+            self.kubectl.exec_command_checked(
+                f"kubectl delete pvc -n {namespace} -l {selector} --ignore-not-found=true"
+            )
         self.kubectl.exec_command_checked(f"kubectl apply -f - -n {namespace}", input_data=json.dumps(saved["cluster"]))
         path.unlink()
 

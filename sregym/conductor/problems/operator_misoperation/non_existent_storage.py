@@ -1,5 +1,5 @@
 """
-This fault specifies a non-existent storage class.
+Tests recovery from a TiDBCluster that uses a storage class that does not exist.
 """
 
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
