@@ -29,21 +29,33 @@ Agents can read application logs, use ordinary debug containers and roll out
 application changes. The proxy rejects privileged containers, host namespaces,
 host filesystem mounts and the `NET_ADMIN`, `SYS_ADMIN` and `ALL` capabilities.
 It also restricts changes to existing workloads with those privileges and
-interactive access to their pods. Egress policy changes still depend on
-the internet mode.
+interactive access to their pods. A full replacement, JSON Patch or JSON
+Merge Patch can remove the last restricted permission when the proxy can
+verify the resulting workload. Egress policy changes still depend on the
+internet mode.
 
 Two workload imbalance tasks need to restore the original `kube-proxy` image.
 Before fault injection the conductor fingerprints the DaemonSet UID and pod
 template. For these tasks the proxy asks Kubernetes for a dry run of the
-proposed repair. It permits the privileged update only if the resulting UID
-and template match the original. A failed preview cannot authorize a repair.
+proposed repair, including the caller's field manager, conflict resolution
+and validation options for server-side apply. It permits the privileged
+update only if the resulting UID and template match the original. A failed
+preview cannot authorize a repair.
 The conductor clears the exception when it sets up any other task.
+
+On a non-emulated cluster, `node_clock_drift_hotel_reservation` defaults to
+diagnosis only. The mitigation grader requires the original worker's clock to
+be corrected. The reference recovery needs privileged node access, so an
+explicit mitigation request fails before deployment and fault injection.
+The conductor can still restore the clock during cleanup.
 
 The pinned MCP image predates these checks. On deployment the conductor
 mounts the MCP entry point, proxy and policy module read-only from an immutable
 ConfigMap. The container checks the file digests before startup. The conductor
 verifies that the forwarded MCP endpoint reports the expected policy before
-the agent starts, including when a cluster is reused. Rebuild Harbor task
+the agent starts. Reused deployments retain their image, placement and
+unrelated settings. A custom image must support the same Python module paths
+and startup tools as the pinned image. Rebuild Harbor task
 images to pick up a revised conductor and proxy.
 
 ## Cluster maintenance

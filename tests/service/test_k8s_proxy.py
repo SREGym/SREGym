@@ -36,10 +36,11 @@ from sregym.service.k8s_proxy import (
     _is_node_proxy_request,
     _is_secret_collection_delete,
     _is_secret_watch_request,
+    _repair_preview_path,
     _requires_json_secret_response,
     _response_filter_type,
 )
-from sregym.service.kubernetes_access_policy import daemon_set_baseline
+from sregym.service.kubernetes_access_policy import KUBE_PROXY_PATH, daemon_set_baseline
 
 HELM_SECRET_NAME = f"{HELM_RELEASE_SECRET_NAME_PREFIX}astronomy-shop.v1"
 HELM_SECRET = {
@@ -1130,6 +1131,95 @@ def test_fault_isolation_permits_only_original_kube_proxy_template(proxy, method
         assert FakeHTTPSConnection.bodies[-1] == FakeHTTPSConnection.bodies[-2]
     assert status == (200 if case == "restored" else 403)
     assert [(verb, url) for verb, url, _ in FakeHTTPSConnection.requests] == expected
+
+
+@pytest.mark.parametrize("case", ["restored", "different", "conflict"])
+def test_fault_isolation_previews_server_side_apply_with_original_options(proxy, case):
+    def daemon_set(image):
+        spec = {"hostNetwork": True, "containers": [{"name": "kube-proxy", "image": image}]}
+        return {"metadata": {"uid": "original"}, "spec": {"template": {"spec": spec}}}
+
+    original = daemon_set("stock")
+    proxy.kube_proxy_baseline = daemon_set_baseline(original)
+    options = "fieldManager=worker%2Frecovery&force=true&fieldValidation=Strict"
+    path = f"{KUBE_PROXY_PATH}?{options}"
+    preview = f"{KUBE_PROXY_PATH}?dryRun=All&{options}"
+    result = original if case != "different" else daemon_set("other")
+    # A preview that loses the caller's force option sees an ownership conflict.
+    FakeHTTPSConnection.response = FakeResponse(b"{}", status=409)
+    FakeHTTPSConnection.responses = {
+        KUBE_PROXY_PATH: FakeResponse(json.dumps(daemon_set("injected")).encode()),
+        preview: FakeResponse(json.dumps(result).encode(), status=409 if case == "conflict" else 200),
+        path: FakeResponse(json.dumps(result).encode()),
+    }
+    status, _, _ = request(
+        proxy,
+        path,
+        method="PATCH",
+        headers={"Content-Type": "application/apply-patch+yaml"},
+        body=yaml.safe_dump(result).encode(),
+    )
+    expected = [("GET", KUBE_PROXY_PATH), ("PATCH", preview)]
+    if case == "restored":
+        expected.append(("PATCH", path))
+        assert FakeHTTPSConnection.bodies[-1] == FakeHTTPSConnection.bodies[-2]
+    assert [(verb, url) for verb, url, _ in FakeHTTPSConnection.requests] == expected
+    assert status == (200 if case == "restored" else 403)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "force=true",
+        "fieldManager=m&force=invalid",
+        "fieldManager=a&fieldManager=b",
+        "fieldManager=m&fieldValidation=invalid",
+    ],
+)
+def test_fault_isolation_rejects_invalid_apply_options(options):
+    with pytest.raises(ValueError):
+        _repair_preview_path(f"{KUBE_PROXY_PATH}?{options}", "application/apply-patch+yaml")
+
+
+def test_fault_isolation_preview_always_uses_fixed_path_and_dry_run():
+    preview = _repair_preview_path(
+        f"{KUBE_PROXY_PATH}?dryRun=All&fieldManager=custom&force=false&other=ignored", "application/apply-patch+yaml"
+    )
+    assert preview == f"{KUBE_PROXY_PATH}?dryRun=All&fieldManager=custom&force=false"
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("kind", ["json-patch", "merge-patch", "put", "still_privileged", "partial"])
+def test_fault_isolation_allows_resolved_removal_of_last_privilege(proxy, filtered, kind):
+    if filtered:
+        proxy.stop()
+        proxy.restrict_network_access = True
+        proxy.start()
+    path = "/apis/apps/v1/namespaces/app/deployments/api"
+    spec = {"hostNetwork": True, "containers": [{"name": "api", "image": "original"}]}
+    if kind == "still_privileged":
+        spec["hostPID"] = True
+    current = {"spec": {"template": {"spec": spec}}}
+    FakeHTTPSConnection.response = FakeResponse(json.dumps(current).encode())
+    method = "PATCH"
+    content = "application/json-patch+json"
+    change = [{"op": "remove", "path": "/spec/template/spec/hostNetwork"}]
+    if kind == "put":
+        method, content = "PUT", "application/json"
+        change = copy.deepcopy(current)
+        del change["spec"]["template"]["spec"]["hostNetwork"]
+    elif kind == "merge-patch":
+        content = "application/merge-patch+json"
+        change = {"spec": {"template": {"spec": {"hostNetwork": None}}}}
+    elif kind == "partial":
+        content = "application/merge-patch+json"
+        change = {"spec": {"replicas": 2}}
+    status, _, _ = request(
+        proxy, path, method=method, headers={"Content-Type": content}, body=json.dumps(change).encode()
+    )
+    allowed = kind not in {"still_privileged", "partial"}
+    assert status == (200 if allowed else 403)
+    assert [verb for verb, _, _ in FakeHTTPSConnection.requests] == (["GET", method] if allowed else ["GET"])
 
 
 @pytest.mark.parametrize("capability", ["NET_ADMIN", "SYS_ADMIN", "ALL"])

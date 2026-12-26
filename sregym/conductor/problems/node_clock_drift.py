@@ -62,6 +62,9 @@ _NODE_PROBE_LABEL = "node-probe"
 class NodeClockDriftHotelReservation(Problem):
     """Inject node clock drift causing TLS validation failures."""
 
+    # The grader checks the original worker's clock. Only the conductor
+    # can run the privileged recovery probe during cleanup.
+    mitigation_requires_node_access = True
     clock_drift_seconds = 86400 * 30
     clock_injector_namespace = "default"
     clock_injector_image = "ubuntu:22.04"

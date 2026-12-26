@@ -24,9 +24,16 @@ from sregym.service.mcp_server import MCPServer
 pytestmark = pytest.mark.integration
 
 
+class _DiagnosticForward(MCPServer):
+    """This read-only check attaches to a campaign whose policy it did not select."""
+
+    def _is_port_forward_healthy(self) -> bool:
+        return bool(self._forwarded_policy_id())
+
+
 @pytest.fixture
 def mcp_forward(monkeypatch):
-    server = MCPServer()
+    server = _DiagnosticForward()
     # Use our own free port, never the active campaign's port-forward.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

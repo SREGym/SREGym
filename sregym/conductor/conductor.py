@@ -309,6 +309,15 @@ class Conductor:
                 self.logger.warning(f"Unknown stage '{name}' in tasklist; skipping.")
                 continue
 
+            if name == "mitigation" and getattr(self.problem, "mitigation_requires_node_access", False) is True:
+                # Keep the oracle for validation and cleanup. Agent mitigation
+                # cannot rely on privileged node operations in either mode.
+                reason = f"Agent mitigation for {self.problem_id!r} requires node access blocked by the pod policy."
+                if explicitly_requested:
+                    raise ValueError(f"{reason} Use --stages diagnosis to run diagnosis only.")
+                self.logger.warning("%s Skipping mitigation.", reason)
+                continue
+
             if getattr(self.problem, f"{name}_oracle", None):
                 self.stage_sequence.append(
                     {

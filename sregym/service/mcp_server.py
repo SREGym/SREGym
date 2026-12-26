@@ -49,17 +49,12 @@ class MCPServer:
         self.kubectl = KubeCtl()
         self.restrict_network_access = restrict_network_access
 
-    def _is_running(self) -> bool:
-        """Check whether the namespace already has a ready MCP deployment."""
-        result = self.kubectl.exec_command(
-            f"kubectl get deployment {self.service_name} -n {self.namespace} --ignore-not-found -o json"
+    def _existing_deployment(self) -> dict | None:
+        """Preserve custom settings even when a previous rollout is still pending."""
+        result = self.kubectl.exec_command_checked(
+            f"kubectl get deployment {self.service_name} -n {self.namespace} --ignore-not-found -o json", timeout=30
         )
-        # exec_command returns stderr on failure (e.g. "Error from server (NotFound)"),
-        # so an empty or non-JSON response is not a healthy Deployment.
-        try:
-            return deployment_rollout_complete(json.loads(result))
-        except (ValueError, TypeError):
-            return False
+        return json.loads(result) if result.strip() else None
 
     def _network_environment(self) -> dict[str, str]:
         value = str(self.restrict_network_access).lower()
@@ -106,7 +101,7 @@ class MCPServer:
             "data": data,
         }
 
-    def _deployment_resources(self) -> list[dict]:
+    def _deployment_resources(self, *, existing: dict | None = None) -> list[dict]:
         """Configure the rendered manifests before any resource is applied."""
         rendered = self.kubectl.exec_command_checked(f"kubectl kustomize {MCP_SERVER_K8S}", timeout=30)
         resources = [body for body in yaml.safe_load_all(rendered) if body]
@@ -117,12 +112,18 @@ class MCPServer:
                 resources[index] = restricted_cluster_role(body)
             elif body["kind"] == "Deployment" and body["metadata"]["name"] == self.service_name:
                 deployment_index = index
-                # Match Kubernetes's progressDeadlineSeconds to the rollout budget so a
-                # slow image pull does not trip the default 600s deadline mid-download.
-                body["spec"]["progressDeadlineSeconds"] = max(
-                    int(body["spec"].get("progressDeadlineSeconds") or 600),
-                    MCP_ROLLOUT_TIMEOUT_SECONDS,
-                )
+                if existing is not None:
+                    # Strategic merge matches containers, volumes and environment
+                    # entries by name and volume mounts by mountPath. Leave all
+                    # operator-owned fields (including image and placement) out.
+                    body["spec"] = {"template": {"spec": {"containers": [{"name": self.service_name}]}}}
+                    if existing["spec"].get("replicas") == 0:
+                        body["spec"]["replicas"] = 1
+                else:
+                    body["spec"]["progressDeadlineSeconds"] = max(
+                        int(body["spec"].get("progressDeadlineSeconds") or 600),
+                        MCP_ROLLOUT_TIMEOUT_SECONDS,
+                    )
                 pod = body["spec"]["template"]["spec"]
                 for container in pod["containers"]:
                     if container["name"] == self.service_name:
@@ -139,10 +140,30 @@ class MCPServer:
                                 },
                             }
                         )
+                        if existing is not None:
+                            self._clear_stale_env_sources(existing, container)
         if policy is None:
             raise RuntimeError("MCP deployment is missing its policy container")
         resources.insert(deployment_index, policy)
         return resources
+
+    def _clear_stale_env_sources(self, existing: dict, container: dict) -> None:
+        """Avoid retaining a conflicting value or reference under strategic merge."""
+        containers = existing["spec"]["template"]["spec"]["containers"]
+        current = next((c for c in containers if c["name"] == self.service_name), None)
+        if current is None:
+            raise RuntimeError("Existing MCP deployment is missing its policy container")
+        previous = {e["name"]: e for e in current.get("env", [])}
+        for entry in container["env"]:
+            old = previous.get(entry["name"], {})
+            if "value" in entry and "valueFrom" in old:
+                entry["valueFrom"] = None
+            elif "valueFrom" in entry:
+                if "value" in old:
+                    entry["value"] = None
+                for key in old.get("valueFrom") or {}:
+                    if key not in entry["valueFrom"]:
+                        entry["valueFrom"][key] = None
 
     def _rollout_diagnostics(self) -> str:
         """Capture bounded diagnostics so a slow MCP bootstrap is debuggable."""
@@ -187,14 +208,33 @@ class MCPServer:
 
     def deploy(self):
         """Apply the selected mode and wait for readiness before exposing MCP."""
-        resources = self._deployment_resources()
-        # Reconcile reused servers too. An environment update alone cannot
-        # install the pod policy on the older, pinned MCP image.
-        already_running = self._is_running()
+        existing = self._existing_deployment()
+        resources = self._deployment_resources(existing=existing)
+        if existing is not None:
+            deployment = next(r for r in resources if r["kind"] == "Deployment")
+            # A previous installation can have stopped before creating the
+            # Service. Restore missing dependencies without resetting live ones.
+            present = self.kubectl.exec_command_checked(
+                f"kubectl get service/{self.service_name} serviceaccount/{self.service_name} "
+                f"-n {self.namespace} --ignore-not-found -o name",
+                timeout=30,
+            ).splitlines()
+            resources = [
+                r
+                for r in resources
+                if r["kind"] not in {"Namespace", "Deployment"}
+                and f"{r['kind'].lower()}/{r['metadata']['name']}" not in present
+            ]
         self.kubectl.exec_command_checked("kubectl apply -f -", input_data=yaml.safe_dump_all(resources), timeout=60)
+        if existing is not None:
+            self.kubectl.exec_command_checked(
+                f"kubectl patch deployment/{self.service_name} -n {self.namespace} --type=strategic --patch-file=/dev/stdin",
+                input_data=json.dumps({"spec": deployment["spec"]}),
+                timeout=60,
+            )
 
         self._wait_for_rollout()
-        if not already_running:
+        if existing is None or not deployment_rollout_complete(existing):
             self.kubectl.wait_for_ready(self.namespace)
         if not self._is_port_forward_healthy():
             self.start_port_forward()
@@ -208,18 +248,20 @@ class MCPServer:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             return s.connect_ex(("127.0.0.1", port)) == 0
 
-    def _is_port_forward_healthy(self) -> bool:
-        """Check if the port-forward is actually serving traffic, not just bound."""
+    def _forwarded_policy_id(self) -> str | None:
+        """Read the active proxy's policy from the forwarded health endpoint."""
         base_url = f"http://127.0.0.1:{self.port}"
         try:
             resp = requests.get(f"{base_url}/healthz", timeout=5)
             resp.close()
-            # A forward can remain attached to the previous pod after rollout.
-            # An old SSE endpoint cannot attest to the active policy.
-            expected = pod_policy_id(self.restrict_network_access, self.kube_proxy_baseline)
-            return resp.status_code == 200 and resp.headers.get("X-Pod-Policy") == expected
-        except Exception:
-            return False
+            return resp.headers.get("X-Pod-Policy") if resp.status_code == 200 else None
+        except requests.RequestException:
+            return None
+
+    def _is_port_forward_healthy(self) -> bool:
+        # A forward can remain attached to the previous pod after rollout.
+        expected = pod_policy_id(self.restrict_network_access, self.kube_proxy_baseline)
+        return self._forwarded_policy_id() == expected
 
     def _kill_stale_port_forward(self):
         """Kill any existing kubectl port-forward process on our port."""

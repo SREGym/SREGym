@@ -11,6 +11,7 @@ from sregym.service.agent_visibility_policy import HIDDEN_LABELS, HIDDEN_NAMESPA
 from sregym.service.kubectl import WAIT_FOR_POD_READY_TIMEOUT
 from sregym.service.kubernetes_access_policy import pod_policy_id, restricted_cluster_role
 from sregym.service.mcp_server import MCPServer
+from tests.integration.test_agent_connectivity import _DiagnosticForward
 
 
 @pytest.fixture
@@ -30,6 +31,60 @@ def verbs(role, resource, group="crd.projectcalico.org"):
     }
 
 
+def customized_deployment():
+    return {
+        "metadata": {"generation": 1},
+        "spec": {
+            "replicas": 1,
+            "template": {
+                "spec": {
+                    "nodeSelector": {"pool": "worker"},
+                    "containers": [{"name": "mcp-server", "image": "mirror.example/mcp:1"}],
+                }
+            },
+        },
+        "status": dict(observedGeneration=1, replicas=1, readyReplicas=1, updatedReplicas=1, availableReplicas=1),
+    }
+
+
+def installed_commands(manifests, deployment, *, present="service/mcp-server\nserviceaccount/mcp-server\n"):
+    def execute(command, **kwargs):
+        if command.startswith("kubectl kustomize "):
+            return manifests
+        if command.startswith("kubectl get deployment "):
+            return json.dumps(deployment) if deployment is not None else ""
+        if command.startswith("kubectl get service/"):
+            return present
+        return ""
+
+    return execute
+
+
+def deployed_pod(calls, resources, reuse):
+    patches = [call for call in calls if call.args[0].startswith("kubectl patch ")]
+    if reuse:
+        assert {body["kind"] for body in resources} == {"ClusterRole", "ClusterRoleBinding", "ConfigMap"}
+        (update,) = patches
+        assert "deployment/mcp-server -n sregym --type=strategic --patch-file=/dev/stdin" in update.args[0]
+        pod = json.loads(update.kwargs["input_data"])["spec"]["template"]["spec"]
+        assert set(pod) == {"containers", "volumes"}
+        (container,) = pod["containers"]
+        assert container["name"] == "mcp-server"
+        assert set(container) == {"name", "command", "volumeMounts", "env"}
+        assert {e["name"] for e in container["env"]} == {
+            "BLOCK_WORKLOAD_CREATION",
+            "RESTRICT_NETWORK_ACCESS",
+            "KUBE_PROXY_BASELINE",
+        }
+        assert "apply" in calls[calls.index(update) - 1].args[0]
+    else:
+        assert not patches
+        deployment = next(body for body in resources if body["kind"] == "Deployment")
+        assert next(i for i, r in enumerate(resources) if r["kind"] == "ConfigMap") < resources.index(deployment)
+        pod = deployment["spec"]["template"]["spec"]
+    return pod
+
+
 @pytest.mark.parametrize("filtered", [True, False])
 @pytest.mark.parametrize("already_running", [True, False])
 def test_deploy_applies_final_permissions_before_exposing_mcp(rendered_manifests, filtered, already_running):
@@ -37,10 +92,9 @@ def test_deploy_applies_final_permissions_before_exposing_mcp(rendered_manifests
         server = MCPServer(restrict_network_access=filtered)
     events = Mock()
     events.attach_mock(server.kubectl.exec_command_checked, "command")
-    server.kubectl.exec_command_checked.side_effect = lambda command, **kwargs: (
-        rendered_manifests if command.startswith("kubectl kustomize ") else ""
+    server.kubectl.exec_command_checked.side_effect = installed_commands(
+        rendered_manifests, customized_deployment() if already_running else None
     )
-    server._is_running = Mock(return_value=already_running)
     server._is_port_forward_healthy = Mock(side_effect=[False, True])
     server.start_port_forward = Mock()
     events.attach_mock(server.start_port_forward, "expose")
@@ -61,8 +115,7 @@ def test_deploy_applies_final_permissions_before_exposing_mcp(rendered_manifests
     assert "patch" in verbs(role, "configmaps", "")
 
     expected = str(filtered).lower()
-    deployment = next(body for body in resources if body["kind"] == "Deployment")
-    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    container = deployed_pod(calls, resources, already_running)["containers"][0]
     env = {entry["name"]: entry.get("value") for entry in container["env"]}
     assert env["RESTRICT_NETWORK_ACCESS"] == expected
     assert env["BLOCK_WORKLOAD_CREATION"] == expected
@@ -83,9 +136,8 @@ def test_fault_isolation_applies_current_policy_on_fresh_and_reused_deployments(
     with patch("sregym.service.mcp_server.KubeCtl"):
         server = MCPServer(restrict_network_access=False)
     server.kube_proxy_baseline = "a" * 64
-    server._is_running = Mock(return_value=already_running)
-    server.kubectl.exec_command_checked.side_effect = lambda command, **kwargs: (
-        rendered_manifests if "kustomize" in command else ""
+    server.kubectl.exec_command_checked.side_effect = installed_commands(
+        rendered_manifests, customized_deployment() if already_running else None
     )
     with patch(
         "sregym.service.mcp_server.requests.get",
@@ -96,16 +148,14 @@ def test_fault_isolation_applies_current_policy_on_fresh_and_reused_deployments(
     assert not any("set env" in call.args[0] for call in calls)
     resources = list(yaml.safe_load_all(next(call.kwargs["input_data"] for call in calls if "apply" in call.args[0])))
     policy = next(item for item in resources if item["kind"] == "ConfigMap")
-    deployment = next(item for item in resources if item["kind"] == "Deployment")
-    assert resources.index(policy) < resources.index(deployment)
+    pod = deployed_pod(calls, resources, already_running)
     assert policy["immutable"] and is_hidden_resource(policy, HIDDEN_NAMESPACES, HIDDEN_LABELS)
-    pod = deployment["spec"]["template"]["spec"]
     container = pod["containers"][0]
     env = {item["name"]: item.get("value") for item in container["env"]}
     reference = next(item["valueFrom"] for item in container["env"] if item["name"] == "KUBE_PROXY_BASELINE")
     assert reference == {"configMapKeyRef": {"name": policy["metadata"]["name"], "key": "baseline"}}
     assert policy["data"]["baseline"] == server.kube_proxy_baseline
-    assert server.kube_proxy_baseline not in json.dumps(deployment)
+    assert server.kube_proxy_baseline not in json.dumps(pod)
     assert env["RESTRICT_NETWORK_ACCESS"] == "false"
     volume = next(volume for volume in pod["volumes"] if "configMap" in volume)
     assert volume["configMap"]["name"] == policy["metadata"]["name"]
@@ -138,7 +188,7 @@ def test_fault_isolation_refuses_an_incompatible_forward_after_reconnect(rendere
     with patch("sregym.service.mcp_server.KubeCtl"):
         server = MCPServer()
     server.restrict_network_access = filtered
-    server._is_running = Mock(return_value=False)
+    server._existing_deployment = Mock(return_value=None)
     server.kubectl.exec_command_checked.return_value = rendered_manifests
     server.start_port_forward = Mock()
     server.stop_port_forward = Mock()
@@ -159,7 +209,7 @@ def test_fault_isolation_reconnects_after_the_repair_exception_expires(rendered_
     previous = next(item for item in server._deployment_resources() if item["kind"] == "Deployment")
     previous["metadata"]["generation"] = 1
     previous["status"] = dict(observedGeneration=1, replicas=1, readyReplicas=1, updatedReplicas=1, availableReplicas=1)
-    server.kubectl.exec_command.return_value = json.dumps(previous)
+    server.kubectl.exec_command_checked.side_effect = installed_commands(rendered_manifests, previous)
     server.kube_proxy_baseline = ""
     # A forward can still point to the terminating pod after rollout.
     old = Mock(status_code=200, headers={"X-Pod-Policy": pod_policy_id(False, "a" * 64)})
@@ -181,9 +231,49 @@ def test_fault_isolation_reconnects_after_the_repair_exception_expires(rendered_
         for call in server.kubectl.exec_command_checked.call_args_list
         if "apply" in call.args[0]
     )
-    assert "kind: Deployment" in applied
+    assert "kind: Deployment" not in applied
+    pod = deployed_pod(server.kubectl.exec_command_checked.call_args_list, list(yaml.safe_load_all(applied)), True)
+    assert (
+        pod["volumes"][0]["configMap"]["name"]
+        != previous["spec"]["template"]["spec"]["volumes"][-1]["configMap"]["name"]
+    )
     assert "mcp-pod-policy" in applied
     assert "a" * 64 not in applied
+
+
+@pytest.mark.parametrize("state", ["suspended", "old_replica", "not_updated", "custom_count"])
+def test_fault_isolation_recovers_incomplete_mcp_rollout(rendered_manifests, state):
+    with patch("sregym.service.mcp_server.KubeCtl"):
+        server = MCPServer()
+    deployment = customized_deployment()
+    if state == "suspended":
+        deployment["spec"]["replicas"] = 0
+    elif state == "not_updated":
+        deployment["status"]["updatedReplicas"] = 0
+    elif state == "old_replica":
+        deployment["status"]["replicas"] = 2
+    else:
+        deployment["spec"]["replicas"] = 3
+    present = "service/mcp-server\n" if state == "old_replica" else ""
+    server.kubectl.exec_command_checked.side_effect = installed_commands(
+        rendered_manifests, deployment, present=present
+    )
+    server._is_port_forward_healthy = Mock(return_value=True)
+    server.deploy()
+    calls = server.kubectl.exec_command_checked.call_args_list
+    applied = next(call.kwargs["input_data"] for call in calls if call.args[0].startswith("kubectl apply"))
+    kinds = {obj["kind"] for obj in yaml.safe_load_all(applied)}
+    assert "Deployment" not in kinds
+    assert "ServiceAccount" in kinds
+    assert ("Service" in kinds) is (not present)
+    spec = json.loads(next(call.kwargs["input_data"] for call in calls if "kubectl patch" in call.args[0]))["spec"]
+    if state == "suspended":
+        assert spec["replicas"] == 1
+    else:
+        assert "replicas" not in spec
+    assert "nodeSelector" not in spec["template"]["spec"]
+    assert "rollout status" in calls[-1].args[0]
+    server.kubectl.wait_for_ready.assert_called_once_with("sregym")
 
 
 def test_restricted_role_does_not_change_the_open_manifest(rendered_manifests):
@@ -195,16 +285,17 @@ def test_restricted_role_does_not_change_the_open_manifest(rendered_manifests):
     assert restricted_cluster_role(restricted) == restricted
 
 
-@pytest.mark.parametrize("failed_command", ["kustomize", "apply", "rollout"])
+@pytest.mark.parametrize("failed_command", ["get deployment", "kustomize", "apply", "patch deployment", "rollout"])
 def test_failed_mcp_configuration_is_not_exposed(rendered_manifests, failed_command):
     with patch("sregym.service.mcp_server.KubeCtl"):
         server = MCPServer(restrict_network_access=True)
-    server._is_running = Mock(return_value=False)
     server.start_port_forward = Mock()
 
     def execute(command, **kwargs):
         if failed_command in command:
             raise RuntimeError("configuration failed")
+        if "get deployment" in command and failed_command == "patch deployment":
+            return json.dumps(customized_deployment())
         return rendered_manifests if command.startswith("kubectl kustomize ") else ""
 
     server.kubectl.exec_command_checked.side_effect = execute
@@ -254,6 +345,19 @@ def test_mcp_diagnostic_failures_remain_bounded_and_do_not_hide_rollout_error(mo
     diagnostics = server.kubectl.exec_command_checked.call_args_list[1:]
     assert len(diagnostics) == 2
     assert all(call.kwargs["timeout"] == 10 for call in diagnostics)
+
+
+@pytest.mark.parametrize("filtered, baseline", [(True, ""), (False, "a" * 64)])
+def test_fault_isolation_connectivity_check_accepts_active_campaign_policy(filtered, baseline):
+    response = Mock(status_code=200, headers={"X-Pod-Policy": pod_policy_id(filtered, baseline)})
+    with (
+        patch("sregym.service.mcp_server.KubeCtl"),
+        patch("sregym.service.mcp_server.requests.get", return_value=response),
+    ):
+        assert _DiagnosticForward()._is_port_forward_healthy()
+        assert not MCPServer()._is_port_forward_healthy()
+        response.headers.clear()
+        assert not _DiagnosticForward()._is_port_forward_healthy()
 
 
 @pytest.mark.parametrize("status", [200, 204, 401, 500, 503])

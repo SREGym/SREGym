@@ -316,8 +316,14 @@ def _inspect_workload_request(
 
     if _contains_helm_release_secret_name(data):
         return "forbidden"
+    media_type = content_type.partition(";")[0].strip().lower()
     try:
-        proposed = apply_json_patch(current or {}, data) if isinstance(data, list) else data
+        if isinstance(data, list):
+            proposed = apply_json_patch(current or {}, data)
+        elif method == "PATCH" and media_type == "application/merge-patch+json":
+            proposed = merge_object(current or {}, data)
+        else:
+            proposed = data
     except (JsonPatchException, JsonPointerException, TypeError, KeyError):
         return "invalid"
     # Internet access never grants host access. Code changes to an existing
@@ -325,8 +331,34 @@ def _inspect_workload_request(
     if workload_adds_network_access(resource, proposed, current):
         return "network_escape"
     if current and proposed != current and workload_network_settings(resource, current):
-        return "network_escape"
+        # Only a full replacement or a resolved patch can prove that the
+        # resulting pod no longer has any of the restricted permissions.
+        complete = method == "PUT" or media_type in {"application/json-patch+json", "application/merge-patch+json"}
+        if not complete or _object_subresource(path) or workload_network_settings(resource, proposed):
+            return "network_escape"
     return None
+
+
+def _repair_preview_path(path: str, content_type: str) -> str:
+    """Preview the same field ownership and validation decisions without persisting a write."""
+    query = parse_qs(urlsplit(path).query, keep_blank_values=True)
+    options = {"dryRun": "All"}
+    apply = content_type.partition(";")[0].strip().lower() == "application/apply-patch+yaml"
+    for name in ("fieldManager", "force", "fieldValidation"):
+        if name not in query:
+            continue
+        values = query[name]
+        if len(values) != 1 or not values[0]:
+            raise ValueError(f"Expected one non-empty {name}")
+        options[name] = values[0]
+    if "force" in options and (not apply or options["force"] not in {"true", "false"}):
+        raise ValueError("Invalid server-side apply force option")
+    if "fieldValidation" in options and options["fieldValidation"] not in {"Strict", "Warn", "Ignore"}:
+        raise ValueError("Invalid field validation option")
+    if apply and "fieldManager" not in options:
+        raise ValueError("Server-side apply requires a field manager")
+    options.setdefault("fieldManager", "sregym")
+    return KUBE_PROXY_PATH + "?" + urlencode(options)
 
 
 def _object_path(path: str) -> str:
@@ -896,19 +928,15 @@ class KubernetesAPIProxy:
                             reference_visibility.popitem(last=False)
                 return hidden
 
-            def _restores_kube_proxy(self, method, body, content_type, baseline):
-                """Let Kubernetes resolve the patch, including strategic merges and rollback.
-
-                This request never persists a change. Use the fixed resource URL
-                and dry-run option, independent of any caller-supplied query.
-                """
-                path = KUBE_PROXY_PATH + "?dryRun=All&fieldManager=sregym"
+            def _restores_kube_proxy(self, path, method, body, content_type, baseline):
+                """Let Kubernetes resolve strategic merges, server-side apply and rollback."""
+                preview = _repair_preview_path(path, content_type)
                 headers = {"Accept": "application/json", "Content-Type": content_type}
                 if bearer_token:
                     headers["Authorization"] = f"Bearer {bearer_token}"
                 conn = self._get_upstream_connection(timeout=10)
                 try:
-                    conn.request(method, path, body=body, headers=headers)
+                    conn.request(method, preview, body=body, headers=headers)
                     response = conn.getresponse()
                     output = response.read()
                     return response.status == 200 and daemon_set_baseline(json.loads(output)) == baseline
@@ -933,7 +961,7 @@ class KubernetesAPIProxy:
                         and current
                         and method in {"PUT", "PATCH"}
                         and urlsplit(path).path == KUBE_PROXY_PATH
-                        and self._restores_kube_proxy(method, body, content_type, baseline)
+                        and self._restores_kube_proxy(path, method, body, content_type, baseline)
                     ):
                         return None
                     return result
