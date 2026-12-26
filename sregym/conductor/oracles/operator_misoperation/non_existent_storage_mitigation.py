@@ -22,10 +22,14 @@ class NonExistentStorageClassMitigationOracle(Oracle):
                 f"app.kubernetes.io/instance={self.cr_name},"
                 f"app.kubernetes.io/component={component}"
             )
-            output = self.kubectl.exec_command(
-                f"kubectl get pods -n {self.namespace} -l {selector} -o json"
-            )
-            pods = json.loads(output).get("items", [])
+            try:
+                output = self.kubectl.exec_command(
+                    f"kubectl get pods -n {self.namespace} -l {selector} -o json"
+                )
+                pods = json.loads(output).get("items", [])
+            except Exception as exc:
+                statuses[component] = {"ready": False, "reason": "query_failed", "error": str(exc)}
+                continue
             if not pods:
                 statuses[component] = {"ready": False, "reason": "no_pods"}
                 continue
@@ -41,7 +45,8 @@ class NonExistentStorageClassMitigationOracle(Oracle):
                 )
                 container_statuses = status.get("containerStatuses", []) or []
                 ready = (
-                    status.get("phase") == "Running"
+                    not metadata.get("deletionTimestamp")
+                    and status.get("phase") == "Running"
                     and ready_condition is not None
                     and ready_condition.get("status") == "True"
                     and bool(container_statuses)
