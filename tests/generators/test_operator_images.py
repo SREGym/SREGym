@@ -142,3 +142,21 @@ def test_storage_recovery_recreates_pd_and_tikv_storage(operator):
         f"kubectl wait --for=delete pod -n tidb-cluster -l {tikv_labels} --timeout=300s",
         f"kubectl delete pvc -n tidb-cluster -l {tikv_labels} --ignore-not-found=true",
     ]
+
+def test_storage_recovery_skips_wait_when_component_pods_are_already_gone(operator):
+    operator.injector.inject_non_existent_storage()
+    operator.kube.exec_command_checked.reset_mock()
+    original_execute = operator.kube.exec_command_checked.side_effect
+
+    def no_pods(command, input_data=None):
+        if command.startswith("kubectl get pods"):
+            return ""
+        return original_execute(command, input_data)
+
+    operator.kube.exec_command_checked.side_effect = no_pods
+
+    operator.injector.recover_non_existent_storage()
+
+    commands = [call.args[0] for call in operator.kube.exec_command_checked.call_args_list]
+    assert not any("kubectl wait --for=delete pod" in command for command in commands)
+    assert sum(command.startswith("kubectl delete pvc") for command in commands) == 2
