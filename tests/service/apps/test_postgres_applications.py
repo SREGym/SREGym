@@ -17,9 +17,30 @@ from sregym.service.apps.gitlab.application import GitLabApplication
 from sregym.service.apps.gitlab.recovery import GitLabRecoveryApplication
 from sregym.service.apps.mattermost.application import MattermostApplication
 from sregym.service.apps.mattermost.workflow import workflow as mattermost_workflow
+from sregym.service.apps.metering.application import MeteringApplication
 from sregym.service.apps.stripe.application import StripeApplication
 
 pytestmark = pytest.mark.usefixtures("offline_kubectl")
+
+
+def test_metering_publisher_patch_preserves_the_debian_release():
+    app = MeteringApplication()
+    app.kubectl = Mock()
+    app.command = Mock(return_value="")
+    app.hidden = Mock(return_value="")
+    app.apply_documents = Mock()
+
+    app.deploy()
+    app.patch_publishers()
+
+    for name in ("core", "billing"):
+        images = [
+            doc["spec"]["template"]["spec"]["containers"][0]["image"]
+            for batch in app.apply_documents.call_args_list
+            for doc in batch.args[0]
+            if doc["kind"] == "StatefulSet" and doc["metadata"]["name"] == name
+        ]
+        assert images == ["postgres:17.4-bookworm", "postgres:17.6-bookworm"]
 
 
 @pytest.mark.parametrize("cls", [GitLabApplication, MattermostApplication, StripeApplication])
