@@ -39,6 +39,7 @@ from sregym.service.k8s_proxy import (
     _requires_json_secret_response,
     _response_filter_type,
 )
+from sregym.service.kubernetes_access_policy import daemon_set_baseline
 
 HELM_SECRET_NAME = f"{HELM_RELEASE_SECRET_NAME_PREFIX}astronomy-shop.v1"
 HELM_SECRET = {
@@ -238,12 +239,15 @@ def test_scale_translation_does_not_allow_opaque_deployment_mutations(proxy):
     assert not FakeHTTPSConnection.requests
 
 
-@pytest.mark.parametrize("field,kind,path", [
-    ("items", "LimitRangeList", "/api/v1/namespaces/default/limitranges"),
-    ("rows", "Table", "/api/v1/namespaces/default/limitranges"),
-    ("items", "NamespaceList", "/api/v1/namespaces"),
-    ("rows", "Table", "/api/v1/namespaces"),
-])
+@pytest.mark.parametrize(
+    "field,kind,path",
+    [
+        ("items", "LimitRangeList", "/api/v1/namespaces/default/limitranges"),
+        ("rows", "Table", "/api/v1/namespaces/default/limitranges"),
+        ("items", "NamespaceList", "/api/v1/namespaces"),
+        ("rows", "Table", "/api/v1/namespaces"),
+    ],
+)
 @pytest.mark.parametrize("empty", [None, []])
 def test_empty_kubernetes_collections_are_not_proxy_errors(proxy, field, kind, path, empty):
     FakeHTTPSConnection.response = FakeResponse(json.dumps({"apiVersion": "v1", "kind": kind, field: empty}).encode())
@@ -949,7 +953,7 @@ def test_pod_cannot_mount_a_helm_release_secret(proxy):
 
 
 @pytest.mark.parametrize("restricted", [False, True])
-def test_host_network_restriction_does_not_change_open_mode(proxy, restricted):
+def test_host_network_restriction_is_independent_of_internet_mode(proxy, restricted):
     # The handler captures this flag when the server starts.
     proxy.stop()
     proxy.restrict_network_access = restricted
@@ -963,8 +967,8 @@ def test_host_network_restriction_does_not_change_open_mode(proxy, restricted):
         body=json.dumps(patch).encode(),
     )
 
-    assert status == (403 if restricted else 200)
-    assert any(method == "PATCH" for method, _, _ in FakeHTTPSConnection.requests) is not restricted
+    assert status == 403
+    assert not any(method == "PATCH" for method, _, _ in FakeHTTPSConnection.requests)
 
 
 @pytest.mark.parametrize(
@@ -1002,7 +1006,7 @@ def test_filtered_proxy_blocks_exec_into_a_host_network_pod(proxy):
     status, _, body = request(proxy, "/api/v1/namespaces/kube-system/pods/calico-node-abcde/exec?command=sh")
 
     assert status == 403
-    assert b"Cannot exec into a host-network pod" in body
+    assert b"Cannot access a pod with host or network privileges" in body
     assert [(method, p) for method, p, _ in FakeHTTPSConnection.requests] == [
         ("GET", "/api/v1/namespaces/kube-system/pods/calico-node-abcde")
     ]
@@ -1055,6 +1059,148 @@ def reach_in(proxy, method: str, template: str, pod_path: str):
     body = EPHEMERAL_CONTAINER_PATCH if method == "PATCH" else None
     headers = {"Content-Type": "application/strategic-merge-patch+json"} if body else None
     return request(proxy, template.format(pod=pod_path), method=method, headers=headers, body=body)
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"hostPID": True},
+        {"hostNetwork": True},
+        {"hostIPC": True},
+        {"volumes": [{"name": "data", "hostPath": {"path": "/data"}}]},
+        {"containers": [{"name": "main", "securityContext": {"privileged": True}}]},
+        {"containers": [{"name": "main", "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}]},
+        {"initContainers": [{"name": "init", "securityContext": {"capabilities": {"add": ["SYS_ADMIN"]}}}]},
+    ],
+)
+@pytest.mark.parametrize("filtered", [False, True])
+def test_fault_isolation_blocks_privileged_workloads_in_either_internet_mode(proxy, spec, filtered):
+    if filtered:
+        proxy.stop()
+        proxy.restrict_network_access = True
+        proxy.start()
+    path = "/api/v1/namespaces/astronomy-shop/pods"
+    headers = {"Content-Type": "application/json"}
+    body = json.dumps({"spec": spec}).encode()
+    assert request(proxy, path, method="POST", headers=headers, body=body)[0] == 403
+    assert not FakeHTTPSConnection.requests
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("method", ["PATCH", "PUT"])
+@pytest.mark.parametrize("case", ["restored", "different_template", "replacement_uid", "unavailable", "ordinary_task"])
+def test_fault_isolation_permits_only_original_kube_proxy_template(proxy, method, case, filtered):
+    if filtered:
+        proxy.stop()
+        proxy.restrict_network_access = True
+        proxy.start()
+    path = "/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy"
+    preview = path + "?dryRun=All&fieldManager=sregym"
+
+    def daemon_set(image):
+        spec = {"hostNetwork": True, "containers": [{"name": "kube-proxy", "image": image}]}
+        return {"metadata": {"uid": "original"}, "spec": {"template": {"spec": spec}}}
+
+    original = daemon_set("stock")
+    current = daemon_set("injected")
+    result = daemon_set("stock")
+    if case == "different_template":
+        result["spec"]["template"]["spec"]["containers"][0]["image"] = "other"
+    if case == "replacement_uid":
+        result["metadata"]["uid"] = "different"
+    if case != "ordinary_task":
+        proxy.kube_proxy_baseline = daemon_set_baseline(original)
+    FakeHTTPSConnection.responses = {
+        path: FakeResponse(json.dumps(current).encode()),
+        preview: FakeResponse(json.dumps(result).encode(), status=503 if case == "unavailable" else 200),
+    }
+    content = "application/strategic-merge-patch+json" if method == "PATCH" else "application/json"
+    update = result
+    if method == "PATCH":
+        containers = result["spec"]["template"]["spec"]["containers"]
+        update = {"spec": {"template": {"spec": {"containers": containers}}}}
+    status, _, _ = request(
+        proxy, path, method=method, headers={"Content-Type": content}, body=json.dumps(update).encode()
+    )
+    expected = [("GET", path)]
+    if case != "ordinary_task":
+        expected.append((method, preview))
+    if case == "restored":
+        expected.append((method, path))
+        assert FakeHTTPSConnection.bodies[-1] == FakeHTTPSConnection.bodies[-2]
+    assert status == (200 if case == "restored" else 403)
+    assert [(verb, url) for verb, url, _ in FakeHTTPSConnection.requests] == expected
+
+
+@pytest.mark.parametrize("capability", ["NET_ADMIN", "SYS_ADMIN", "ALL"])
+@pytest.mark.parametrize("patch_format", ["strategic-merge-patch", "json-patch"])
+def test_fault_isolation_rejects_network_admin_debug_containers(proxy, capability, patch_format):
+    FakeHTTPSConnection.response = FakeResponse(json.dumps(pod("frontend-abcde")).encode())
+    container = {"name": "debug", "securityContext": {"capabilities": {"add": [capability]}}}
+    patch = (
+        [{"op": "add", "path": "/spec/ephemeralContainers", "value": [container]}]
+        if patch_format == "json-patch"
+        else {"spec": {"ephemeralContainers": [container]}}
+    )
+    status, _, _ = request(
+        proxy,
+        f"{VISIBLE_POD_PATH}/ephemeralcontainers",
+        method="PATCH",
+        headers={"Content-Type": f"application/{patch_format}+json"},
+        body=json.dumps(patch).encode(),
+    )
+    assert status == 403
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", VISIBLE_POD_PATH)]
+
+
+@pytest.mark.parametrize(("method", "template"), REACH_IN_REQUESTS)
+def test_fault_isolation_keeps_ordinary_pod_diagnostics_available(proxy, method, template):
+    FakeHTTPSConnection.response = FakeResponse(json.dumps(pod("frontend-abcde")).encode())
+    assert reach_in(proxy, method, template, VISIBLE_POD_PATH)[0] == 200
+
+
+def test_fault_isolation_keeps_infrastructure_logs_hidden(proxy):
+    status, _, _ = request(proxy, "/api/v1/namespaces/chaos-mesh/pods/controller/log")
+    assert status == 404
+    assert not FakeHTTPSConnection.requests
+
+
+def test_fault_isolation_allows_normal_security_contexts(proxy):
+    manifest = pod("ordinary")
+    manifest["spec"]["containers"][0]["securityContext"] = {
+        "capabilities": {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]}
+    }
+    status, _, _ = request(
+        proxy,
+        "/api/v1/namespaces/astronomy-shop/pods",
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        body=json.dumps(manifest).encode(),
+    )
+    assert status == 200
+
+
+@pytest.mark.parametrize("subresource", ["exec", "attach", "portforward", "ephemeralcontainers", "proxy"])
+def test_fault_isolation_blocks_access_through_existing_privileged_pods(proxy, subresource):
+    FakeHTTPSConnection.response = FakeResponse(json.dumps({"spec": {"hostPID": True}}).encode())
+    method = "PATCH" if subresource == "ephemeralcontainers" else "POST"
+    assert reach_in(proxy, method, "{pod}/" + subresource, VISIBLE_POD_PATH)[0] == 403
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", VISIBLE_POD_PATH)]
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_fault_isolation_allows_normal_rollouts_and_protects_privileged_templates(proxy, host):
+    current = {"spec": {"template": {"spec": {"hostNetwork": host}}}}
+    FakeHTTPSConnection.response = FakeResponse(json.dumps(current).encode())
+    status, _, _ = request(
+        proxy,
+        "/apis/apps/v1/namespaces/astronomy-shop/deployments/recommendation",
+        method="PATCH",
+        headers={"Content-Type": "application/strategic-merge-patch+json"},
+        body=b'{"spec":{"template":{"spec":{"containers":[{"name":"api","image":"api:v2"}]}}}}',
+    )
+    assert status == (403 if host else 200)
+    assert any(m == "PATCH" for m, _, _ in FakeHTTPSConnection.requests) is not host
 
 
 @pytest.mark.parametrize("restricted", [False, True])

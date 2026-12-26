@@ -46,6 +46,7 @@ from sregym.service.cluster_state import ClusterStateManager
 from sregym.service.internet_policy import InternetPolicy
 from sregym.service.k8s_proxy import KubernetesAPIProxy
 from sregym.service.kubectl import WAIT_FOR_POD_READY_TIMEOUT, KubeCtl
+from sregym.service.kubernetes_access_policy import KUBE_PROXY_PATH, daemon_set_baseline
 from sregym.service.mcp_server import MCPServer
 from sregym.service.rollout import deployment_rollout_complete
 from sregym.service.telemetry.loki import Loki
@@ -1682,6 +1683,16 @@ class Conductor:
             self.logger.info("[DEPLOY] Skipping Loki deployment (external harness mode)")
 
         self.logger.info("[DEPLOY] Deploying MCP server…")
+        # The two imbalance tasks replace the kube-proxy image. Permit restoring
+        # only its original pod template, without granting general node access.
+        # A native campaign shares the proxy across successive problems.
+        baseline = ""
+        if getattr(problem, "faulty_daemon_set", None) == ("kube-system", "kube-proxy"):
+            # Compare the same API representation used by the proxy's dry run.
+            original = self.kubectl.exec_command_checked(f"kubectl get --raw {KUBE_PROXY_PATH}", timeout=30)
+            baseline = daemon_set_baseline(json.loads(original))
+        self.k8s_proxy.kube_proxy_baseline = baseline
+        self.mcp_server.kube_proxy_baseline = baseline
         self.mcp_server.deploy()
 
         self.logger.info("[ENV] Set up necessary components: metrics-server, OpenEBS, Prometheus, Jaeger, Loki")

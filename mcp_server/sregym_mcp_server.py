@@ -17,6 +17,7 @@ from mcp_server.loki_server import mcp as loki_mcp
 from mcp_server.prometheus_server import mcp as prometheus_mcp
 from mcp_server.submit_server import mcp as submit_mcp
 from sregym.service.k8s_proxy import KubernetesAPIProxy
+from sregym.service.kubernetes_access_policy import pod_policy_id
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -28,7 +29,10 @@ async def healthz(_request: Request) -> PlainTextResponse:
     The SSE mounts answer 200 and then stream forever, so a probe cannot
     use them. This route returns at once and ends the response.
     """
-    return PlainTextResponse("ok")
+    response = PlainTextResponse("ok")
+    if proxy := getattr(app.state, "proxy", None):
+        response.headers["X-Pod-Policy"] = pod_policy_id(proxy.restrict_network_access, proxy.kube_proxy_baseline)
+    return response
 
 
 routes = [
@@ -64,7 +68,9 @@ if __name__ == "__main__":
             os.environ.get("RESTRICT_NETWORK_ACCESS", os.environ.get("BLOCK_WORKLOAD_CREATION", "false"))
         ),
     )
+    proxy.kube_proxy_baseline = os.environ.get("KUBE_PROXY_BASELINE", "")
     proxy.start()
+    app.state.proxy = proxy
     kubeconfig_path = proxy.generate_agent_kubeconfig()
     os.environ["KUBECONFIG"] = kubeconfig_path
     logger.info(f"Kubernetes API proxy started on port {proxy_port}, KUBECONFIG={kubeconfig_path}")

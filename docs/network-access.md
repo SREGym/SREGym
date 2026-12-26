@@ -19,6 +19,33 @@ The option accepts multiple occurrences. It has no effect with `--internet-acces
 
 Use `--internet-access open` for unrestricted internet access.
 
+## Pod privileges
+
+Opening internet access leaves the agent's Kubernetes permissions unchanged
+for pod creation, workload updates and interactive access to pods. The same
+checks run in the native and Harbor environments, including through MCP.
+
+Agents can read application logs, use ordinary debug containers and roll out
+application changes. The proxy rejects privileged containers, host namespaces,
+host filesystem mounts and the `NET_ADMIN`, `SYS_ADMIN` and `ALL` capabilities.
+It also restricts changes to existing workloads with those privileges and
+interactive access to their pods. Egress policy changes still depend on
+the internet mode.
+
+Two workload imbalance tasks need to restore the original `kube-proxy` image.
+Before fault injection the conductor fingerprints the DaemonSet UID and pod
+template. For these tasks the proxy asks Kubernetes for a dry run of the
+proposed repair. It permits the privileged update only if the resulting UID
+and template match the original. A failed preview cannot authorize a repair.
+The conductor clears the exception when it sets up any other task.
+
+The pinned MCP image predates these checks. On deployment the conductor
+mounts the MCP entry point, proxy and policy module read-only from an immutable
+ConfigMap. The container checks the file digests before startup. The conductor
+verifies that the forwarded MCP endpoint reports the expected policy before
+the agent starts, including when a cluster is reused. Rebuild Harbor task
+images to pick up a revised conductor and proxy.
+
 ## Cluster maintenance
 
 Filtered mode requires Calico 3.29 or later with policy tiers. The [kind setup script](../kind/setup_kind_cluster.sh) installs Calico 3.29.3.
