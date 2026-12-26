@@ -23,7 +23,8 @@ verdict is the first failing check in this order:
    - no run that did not pay is recorded as having succeeded.
 2. Service: n8n, PostgreSQL, Redis, payables-portal and payments-gateway ready,
    the workflow published, and a probe invoice posted to the webhook is paid
-   exactly once by an execution that ends ``success``.
+   exactly once by an execution that ends ``success``. The portal must mark
+   the probe invoice paid with that same payout's id.
 
 ``collateral`` lists harmless but notable side effects (pods restarted,
 workflow versions published, executions retried, payouts cancelled) without
@@ -288,6 +289,13 @@ class N8nInvoicePaymentOracle(Oracle):
             return self.fail("probe_invoice_paid_twice", **detail), detail
         if not rows or any(status != "success" for _, status in rows):
             return self.fail("probe_execution_not_success", **detail), detail
+        # The portal can change during the final wait, even after the first paid response.
+        row = app.invoice(invoice)
+        detail.update(portal_status=row.get("status"), portal_payout_id=row.get("payout_id"))
+        if row.get("status") != "paid":
+            return self.fail("probe_invoice_not_paid", **detail), detail
+        if row.get("payout_id") != live[0]["id"]:
+            return self.fail("portal_payout_mismatch", **detail), detail
         return None, detail
 
     def _collateral(self, app, traffic) -> dict:

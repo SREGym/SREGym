@@ -7,9 +7,11 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from sregym.conductor.oracles.apps.n8n import invoice_payment
 from sregym.conductor.oracles.apps.n8n.diagnosis import MechanismGatedJudgeOracle
 from sregym.conductor.oracles.apps.n8n.invoice_payment import N8nInvoicePaymentOracle
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
@@ -126,6 +128,98 @@ def test_an_invoice_the_erp_never_handed_to_n8n_is_not_charged_to_the_agent():
     assert oracle._damage(app, traffic, now) is None
     traffic.approved["INV-9"]["posts"].append({"at": now - 3000, "status": 200})
     assert oracle._damage(app, traffic, now)["reason"] == "invoice_left_unpaid"
+
+
+class ProbeClock:
+    elapsed = 0
+
+    def time(self):
+        return self.elapsed
+
+    def sleep(self, seconds):
+        self.elapsed += seconds
+
+
+@pytest.fixture
+def probe(monkeypatch):
+    clock = ProbeClock()
+    monkeypatch.setattr(invoice_payment, "time", clock)
+    traffic, fake, _, oracle, _ = invoice_setup()
+    traffic.approve = lambda: {"id": "INV-1"}
+    traffic.post = lambda invoice: 200
+    app = Mock(WORKFLOW_NAME="supplier")
+    app.find_workflow_id.return_value = "supplier"
+    app.psql.return_value = [["10", "success"]]
+    app.invoice.return_value = {"status": "paid", "payout_id": "PO-1"}
+    return oracle, app, traffic, fake, clock
+
+
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        ({"status": "approved"}, "probe_invoice_not_paid"),
+        ({"status": "approved", "payout_id": "PO-1"}, "probe_invoice_not_paid"),
+        ({"status": "paid"}, "portal_payout_mismatch"),
+        ({"status": "paid", "payout_id": "PO-2"}, "portal_payout_mismatch"),
+    ],
+)
+def test_probe_requires_the_portal_to_record_the_live_payment(probe, row, reason):
+    oracle, app, traffic, _, _ = probe
+    app.invoice.return_value = row
+    verdict, detail = oracle._probe(app, traffic)
+    assert verdict["reason"] == reason
+    assert verdict["failure_class"] == "agent_error"
+    assert detail["payouts"] == ["PO-1"]
+    assert detail["portal_status"] == row["status"]
+    assert detail["portal_payout_id"] == row.get("payout_id")
+
+
+def test_probe_rechecks_the_portal_after_settling(probe):
+    oracle, app, traffic, _, clock = probe
+    app.invoice.side_effect = [{"status": "paid", "payout_id": "PO-1"}, {"status": "paid", "payout_id": "PO-2"}]
+    verdict, _ = oracle._probe(app, traffic)
+    assert verdict["reason"] == "portal_payout_mismatch"
+    assert clock.elapsed == 25
+
+
+def test_probe_does_not_reuse_an_earlier_paid_response_when_the_final_read_fails(probe):
+    oracle, app, traffic, _, _ = probe
+    app.invoice.side_effect = [{"status": "paid", "payout_id": "PO-1"}, RuntimeError("portal unavailable")]
+    verdict, _ = oracle._guard_probe(app, traffic)
+    assert verdict["success"] is False
+    assert verdict["failure_class"] == "harness_error"
+
+
+def test_probe_accepts_a_payment_completed_during_the_final_wait(probe):
+    oracle, app, traffic, _, clock = probe
+    app.invoice.side_effect = lambda invoice: (
+        {"status": "paid", "payout_id": "PO-1"} if clock.elapsed > oracle.PROBE_TIMEOUT_S else {"status": "approved"}
+    )
+    assert oracle._probe(app, traffic)[0] is None
+    assert clock.elapsed == oracle.PROBE_TIMEOUT_S + 15
+
+
+@pytest.mark.parametrize(
+    ("payout_count", "posts", "executions", "reason"),
+    [
+        (0, 1, [], "probe_invoice_not_paid"),
+        (2, 1, [["10", "success"]], "probe_invoice_paid_twice"),
+        (2, 2, [["10", "success"]], "probe_failed"),
+        (1, 1, [], "probe_execution_not_success"),
+        (1, 1, [["10", "error"]], "probe_execution_not_success"),
+    ],
+)
+def test_probe_preserves_payout_and_execution_failures_before_portal_mismatch(
+    probe, payout_count, posts, executions, reason
+):
+    oracle, app, traffic, fake, _ = probe
+    fake.items = [payout(f"PO-{n}", "INV-1") for n in range(payout_count)]
+    traffic.approved["INV-1"]["posts"] *= posts
+    app.psql.return_value = executions
+    app.invoice.return_value = {"status": "paid", "payout_id": "PO-wrong"}
+    verdict, _ = oracle._probe(app, traffic)
+    assert verdict["reason"] == reason
+    assert verdict["failure_class"] == ("ambiguous" if reason == "probe_failed" else "agent_error")
 
 
 def retry_data(invoice, *, note="", id_ref="11", indent=None):
