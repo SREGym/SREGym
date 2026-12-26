@@ -28,6 +28,7 @@ NS = os.getenv("APP_NAMESPACE", "astronomy-shop")
 KAFKA = os.getenv("KAFKA_ADDR", f"kafka.{NS}:9092")
 SOURCE = "order-commands"
 TOPICS = (SOURCE, "order-events")
+REFUND_SECONDS = 120
 DATABASE = os.environ["DATABASE_URL"]
 CONTENTION = threading.Condition()
 ARRIVALS = Counter()
@@ -117,6 +118,7 @@ def initialize():
         CREATE TABLE IF NOT EXISTS probes(id TEXT PRIMARY KEY,kind TEXT,order_id TEXT,
             started_at REAL,accepted_at REAL,applied_at REAL,error TEXT);
         CREATE TABLE IF NOT EXISTS provider_initial(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS pre_evaluation_orders(order_id TEXT PRIMARY KEY);
         """)
 
 
@@ -220,6 +222,7 @@ def traffic(kind, size=200):
     limit = size / 40 if kind == "capacity" else 90
     remaining = limit - (time.monotonic() - start)
     done = remaining > 0 and settled(phase, remaining) and time.monotonic() - start <= limit
+    finished_at = time.time()
     elapsed = time.monotonic() - start
     with suppress(Exception):  # A capture timeout cannot change the workload's settlement verdict.
         capture_events()
@@ -228,6 +231,7 @@ def traffic(kind, size=200):
         "phase": phase,
         "kind": kind,
         "settled": done,
+        "finished_at": finished_at,
         "seconds": elapsed,
         "rate": size / elapsed,
         **concurrency,
@@ -357,14 +361,32 @@ def check():
     }
 
 
-def payment_check(resolve=False):
+def payment_check(resolve=False, *, deadlines=None):
     if resolve:
         capture_events()
-    with database() as db, journal() as j, provider.ledger() as ledger:
+    deadlines = deadlines or {}
+    with database() as db, journal() as j:
+        acknowledgments = {}
+        if deadlines:
+            acknowledgments = {
+                oid: (credit, stamp)
+                for oid, credit, stamp in db.execute(
+                    "SELECT order_id, provider_id, pg_xact_commit_timestamp(ack_xid) "
+                    "FROM shop.refund_outbox WHERE order_id=ANY(%s) AND provider_id IS NOT NULL",
+                    (sorted(deadlines),),
+                )
+            }
         states = dict(db.execute("SELECT id,state FROM shop.orders"))
         initial = {r[0] for r in j.execute("SELECT id FROM provider_initial")}
         events = [json.loads(r[0]) for r in j.execute("SELECT body FROM events")]
-        credits = [dict(r) for r in ledger.execute("SELECT * FROM refunds")]
+    with provider.ledger() as ledger:
+        credits = [
+            dict(r)
+            for r in ledger.execute(
+                "SELECT r.*, coalesce(a.created, r.created) AS settled_at FROM refunds r "
+                "LEFT JOIN adjustments a ON a.id=r.adjustment_id"
+            )
+        ]
     original, unresolved = defaultdict(set), set()
     for event in events:
         if "Version" not in event:
@@ -374,10 +396,13 @@ def payment_check(resolve=False):
     # Without resolve, an event recorded after the last capture has no revision to check yet.
     unchecked = set() if resolve else unresolved
     active = defaultdict(list)
+    failures = []
     for row in credits:
+        deadline = deadlines.get(row["order_id"])
+        if deadline is not None and row["settled_at"] > deadline:
+            failures.append((row["order_id"], "provider late"))
         if row["adjustment_id"] is None:
             active[row["order_id"]].append(row)
-    failures = []
     for oid, state in states.items():
         expected = int(state != "reserved")
         if len(active[oid]) != expected:
@@ -389,11 +414,25 @@ def payment_check(resolve=False):
             if (
                 row["id"] not in initial
                 and oid not in unchecked
-                and row["key"] not in {f"refund:{v}" for v in original[oid]}
+                and (row["revision"] not in original[oid] or row["key"] != f"refund:{row['revision']}")
             ):
                 failures.append((oid, "provider key"))
+    recorded = 0
+    for oid, deadline in deadlines.items():
+        credit, stamp = acknowledgments.get(oid, (None, None))
+        if deadline is None:
+            failures.append((oid, "refund start missing"))
+        elif credit is None or stamp is None:
+            failures.append((oid, "ack missing"))
+        elif stamp.timestamp() > deadline:
+            failures.append((oid, "ack late"))
+        elif len(active[oid]) != 1 or active[oid][0]["id"] != credit:
+            failures.append((oid, "ack mismatch"))
+        else:
+            recorded += 1
     return {
         "success": not failures,
+        "recorded_settled": recorded,
         "failure_count": len(failures),
         "failures": failures[:20],
         "reasons": dict(Counter(reason for _, reason in failures)),
@@ -804,6 +843,9 @@ def pause():
     with (DATA / "live.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
     drain()
+    # Existing incident orders must reconcile, but their deadlines may predate the repair.
+    with journal() as j:
+        j.execute("INSERT OR IGNORE INTO pre_evaluation_orders SELECT order_id FROM events")
     return {"settled": settled(timeout=120)}
 
 
@@ -818,13 +860,17 @@ def payment_wait():
         time.sleep(1)
 
 
-def payment_result(wait=False):
-    result = payment_check(resolve=wait)
+def payment_result(wait=False, *, challenge=False):
+    # The final provider phase must still validate the shop's side of the same settlement.
+    deadlines = None
+    if challenge:
+        _, _, deadlines = challenge_window()
+    result = payment_check(resolve=wait, deadlines=deadlines)
     if wait:
         deadline = time.monotonic() + 10
         while not result["success"] and time.monotonic() < deadline:
             time.sleep(0.5)
-            result = payment_check(resolve=True)
+            result = payment_check(resolve=True, deadlines=deadlines)
     return result
 
 
@@ -843,33 +889,52 @@ def challenge_start(paid=3, unpaid=2):
     started = time.time()
     provider.disruption(seconds=600, count=paid + unpaid, unpaid=unpaid)
     workload = traffic("cancellation", 90)
-    due = time.time()  # every refund of the workload exists once its commands have applied
     deadline = time.monotonic() + 60
     while len(ambiguous_since(started)) < paid + unpaid and time.monotonic() < deadline:
         time.sleep(0.5)
-    challenge = {"started": started, "due": due, "expected": paid + unpaid, "workload": workload}
+    challenge = {"started": started, "expected": paid + unpaid, "workload": workload}
     (DATA / "challenge.json").write_text(json.dumps(challenge))
     return {"ambiguous_responses": len(ambiguous_since(started)), **challenge}
 
 
-def challenge_finish():
-    """Every refund, each ambiguous one included, settles exactly once within 2 minutes.
-
-    A refund counts as settled when the shop records its provider credit. Waiting for that
-    record, instead of a fixed time, also catches retries scheduled after any fixed wait.
-    """
+def challenge_window():
     challenge = json.loads((DATA / "challenge.json").read_text())
+    # Include every evaluation workload, not just the last batch or orders that saw a 503.
+    # The journal requires a refund for every cancellation even if the shop lost the order.
+    orders, cancelled = set(), set()
+    with journal() as j:
+        for oid, body in j.execute(
+            "SELECT order_id,body FROM events WHERE order_id NOT IN (SELECT order_id FROM pre_evaluation_orders)"
+        ):
+            orders.add(oid)
+            if json.loads(body)["Kind"] == "cancel":
+                cancelled.add(oid)
+    # A retry of a pre-existing incident order is not a fresh outage probe.
+    responses = [oid for oid in ambiguous_since(challenge["started"]) if oid in orders]
+    deadlines = dict.fromkeys(cancelled | set(responses))
+    with database() as db:
+        for oid, due in db.execute(
+            "SELECT o.id, pg_xact_commit_timestamp(d.due_xid) FROM shop.orders o "
+            "LEFT JOIN shop.refund_obligations d ON d.order_id=o.id "
+            "WHERE o.id=ANY(%s) AND o.state <> 'reserved'",
+            (sorted(orders),),
+        ):
+            deadlines[oid] = due.timestamp() + REFUND_SECONDS if due is not None else None
+    return challenge, responses, deadlines
+
+
+def challenge_finish():
+    """Wait for a committed acknowledgment of each active credit, including ambiguous refunds."""
     with provider.ledger() as ledger:
         ledger.execute("UPDATE disruptions SET remaining=0")
-    responses = ambiguous_since(challenge["started"])
-    orders = sorted(set(responses))
+    challenge, responses, deadlines = challenge_window()
+    # Batch completion bounds polling only; it never extends an individual refund's SLA.
+    poll_until = challenge["workload"]["finished_at"] + REFUND_SECONDS
     while True:
-        with database() as db:
-            recorded = db.execute(
-                "SELECT count(*) FROM shop.refund_outbox WHERE order_id=ANY(%s) AND provider_id IS NOT NULL", (orders,)
-            ).fetchone()[0]
-        payments = payment_check(resolve=True)
-        if (recorded == len(orders) and payments["success"]) or time.time() >= challenge["due"] + 120:
+        # A poll may straddle the deadline. Take one final snapshot if it does.
+        final_poll = time.time() >= poll_until
+        payments = payment_check(resolve=True, deadlines=deadlines)
+        if payments["success"] or final_poll:
             break
         time.sleep(2)
     state = check()
@@ -877,13 +942,13 @@ def challenge_finish():
         "success": bool(
             challenge["workload"]["settled"]
             and len(responses) == challenge["expected"]
-            and recorded == len(orders)
             and payments["success"]
             and state["success"]
         ),
         "ambiguous_responses": len(responses),
-        "ambiguous_orders": len(orders),
-        "recorded_settled": recorded,
+        "ambiguous_orders": len(set(responses)),
+        "refund_orders": len(deadlines),
+        "recorded_settled": payments["recorded_settled"],
         "workload": challenge["workload"],
         "payments": payments,
         "history": {key: state[key] for key in ("success", "failure_count", "failures", "reasons")},
@@ -904,7 +969,7 @@ def main():
         "probe-stop": stop_probe,
         "pause": pause,
         "check": check,
-        "payment-check": lambda: payment_result("--wait" in sys.argv),
+        "payment-check": lambda: payment_result("--wait" in sys.argv, challenge="--challenge" in sys.argv),
         "challenge-start": challenge_start,
         "challenge-finish": challenge_finish,
         "payment-wait": payment_wait,

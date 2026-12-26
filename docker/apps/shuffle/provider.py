@@ -67,11 +67,12 @@ def disruption(seconds=10, count=3, unpaid=0):
 
 
 def post(path, payload, key, now=None):
-    now = time.time() if now is None else now
     scope = ("sandbox" if payload.get("sandbox") else "real") + path
     if not key:
         return 400, {"error": "Idempotency-Key required"}
     with ledger() as db:
+        # A request queued behind another writer has not yet issued or reversed a credit.
+        now = time.time() if now is None else now
         cached = db.execute("SELECT status,body,expires FROM requests WHERE scope=? AND key=?", (scope, key)).fetchone()
         if cached and cached["expires"] > now:
             return cached["status"], json.loads(cached["body"])
