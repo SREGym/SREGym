@@ -56,6 +56,10 @@ def _replace_loopback_host(url: str) -> str:
     return urlunsplit(parsed._replace(netloc=netloc))
 
 
+def _codex_auth_path() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
+
+
 def _codex_subscription_auth_available(auth_path: Path) -> bool:
     """Inspect the mounted credential format without exposing its contents."""
     if auth_path.is_symlink() or not auth_path.is_file() or not os.access(auth_path, os.R_OK):
@@ -356,7 +360,7 @@ class ContainerRunner:
                 codex_subscription_auth=(
                     self.config.internet_policy.is_filtered
                     and (self.config.internet_policy.agent_name or "").casefold() == "codex"
-                    and _codex_subscription_auth_available(Path.home() / ".codex" / "auth.json")
+                    and _codex_subscription_auth_available(_codex_auth_path())
                 ),
             )
         )
@@ -432,7 +436,7 @@ class ContainerRunner:
         """Copy auth read-only for agents; share only the auth file for judge refreshes."""
         if self.config.codex_auth == "none":
             return
-        auth_src = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
+        auth_src = _codex_auth_path()
         # Reject symlinks + check readability (files may be root-owned from container writes).
         if auth_src.is_symlink() or not auth_src.is_file() or not os.access(auth_src, os.R_OK):
             return
