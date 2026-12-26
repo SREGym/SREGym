@@ -47,13 +47,14 @@ CREATE INDEX ON shop.orders (sku) WHERE state='reserved';
 CREATE TABLE shop.refunds (order_id text PRIMARY KEY, cents integer NOT NULL CHECK (cents > 0));
 CREATE TABLE shop.refund_outbox (order_id text PRIMARY KEY, cents integer NOT NULL,
     revision bigint NOT NULL, key text NOT NULL, attempts integer NOT NULL DEFAULT 0,
-    next_attempt timestamptz NOT NULL DEFAULT now(), provider_id text, recorded_at timestamptz);
+    next_attempt timestamptz NOT NULL DEFAULT now(), provider_id text, ack_xid xid);
 CREATE FUNCTION shop.stamp_refund_ack() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    NEW.recorded_at := CASE
+    -- Preserve the original acknowledgment across unrelated outbox updates.
+    NEW.ack_xid := CASE
         WHEN NEW.provider_id IS NULL THEN NULL
-        WHEN TG_OP = 'UPDATE' AND NEW.provider_id = OLD.provider_id THEN OLD.recorded_at
-        ELSE clock_timestamp()
+        WHEN TG_OP = 'UPDATE' AND NEW.order_id = OLD.order_id AND NEW.provider_id = OLD.provider_id THEN OLD.ack_xid
+        ELSE pg_current_xact_id()::xid
     END;
     RETURN NEW;
 END;
@@ -204,6 +205,9 @@ class OrderShop(AstronomyShop):
                 {"name": "KAFKA_HEAP_OPTS", "value": "-Xms400M -Xmx400M"},
             ]
             container["resources"] = {"requests": {"memory": "600Mi"}, "limits": {"memory": "2Gi"}}
+        elif name == "postgresql":
+            # A refund is recorded only when the transaction becomes visible, not when its trigger fires.
+            container["args"] = ["postgres", "-c", "track_commit_timestamp=on"]
         patch = {
             "spec": {
                 "strategy": {"type": "Recreate", "rollingUpdate": None},
@@ -487,7 +491,7 @@ class ShuffleMitigation(MitigationOracle):
             return {**app.helper("challenge-finish"), "challenge": started}
 
         grade("provider_retry", provider_retry)
-        grade("provider", lambda: app.helper("payment-check", "--wait"))
+        grade("provider", lambda: app.helper("payment-check", "--wait", "--challenge"))
         # Do not charge incomplete measurements or phase execution errors to
         # the agent. Only a completed business check can establish a failure.
         required = {"live_slo", "drain", "history", "traffic", "replay", "persistence", "provider_retry", "provider"}

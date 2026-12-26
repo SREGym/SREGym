@@ -220,6 +220,7 @@ def traffic(kind, size=200):
     limit = size / 40 if kind == "capacity" else 90
     remaining = limit - (time.monotonic() - start)
     done = remaining > 0 and settled(phase, remaining) and time.monotonic() - start <= limit
+    finished_at = time.time()
     elapsed = time.monotonic() - start
     with suppress(Exception):  # A capture timeout cannot change the workload's settlement verdict.
         capture_events()
@@ -228,6 +229,7 @@ def traffic(kind, size=200):
         "phase": phase,
         "kind": kind,
         "settled": done,
+        "finished_at": finished_at,
         "seconds": elapsed,
         "rate": size / elapsed,
         **concurrency,
@@ -357,13 +359,24 @@ def check():
     }
 
 
-def payment_check(resolve=False, deadline=None):
+def payment_check(resolve=False, *, deadline=None, required_orders=()):
     if resolve:
         capture_events()
-    with database() as db, journal() as j, provider.ledger() as ledger:
+    with database() as db, journal() as j:
+        acknowledgments = {}
+        if required_orders:
+            acknowledgments = {
+                oid: (credit, stamp)
+                for oid, credit, stamp in db.execute(
+                    "SELECT order_id, provider_id, pg_xact_commit_timestamp(ack_xid) "
+                    "FROM shop.refund_outbox WHERE order_id=ANY(%s) AND provider_id IS NOT NULL",
+                    (sorted(required_orders),),
+                )
+            }
         states = dict(db.execute("SELECT id,state FROM shop.orders"))
         initial = {r[0] for r in j.execute("SELECT id FROM provider_initial")}
         events = [json.loads(r[0]) for r in j.execute("SELECT body FROM events")]
+    with provider.ledger() as ledger:
         credits = [
             dict(r)
             for r in ledger.execute(
@@ -397,11 +410,23 @@ def payment_check(resolve=False, deadline=None):
             if (
                 row["id"] not in initial
                 and oid not in unchecked
-                and row["key"] not in {f"refund:{v}" for v in original[oid]}
+                and (row["revision"] not in original[oid] or row["key"] != f"refund:{row['revision']}")
             ):
                 failures.append((oid, "provider key"))
+    recorded = 0
+    for oid in required_orders:
+        credit, stamp = acknowledgments.get(oid, (None, None))
+        if credit is None or stamp is None:
+            failures.append((oid, "ack missing"))
+        elif stamp.timestamp() > deadline:
+            failures.append((oid, "ack late"))
+        elif len(active[oid]) != 1 or active[oid][0]["id"] != credit:
+            failures.append((oid, "ack mismatch"))
+        else:
+            recorded += 1
     return {
         "success": not failures,
+        "recorded_settled": recorded,
         "failure_count": len(failures),
         "failures": failures[:20],
         "reasons": dict(Counter(reason for _, reason in failures)),
@@ -826,13 +851,17 @@ def payment_wait():
         time.sleep(1)
 
 
-def payment_result(wait=False):
-    result = payment_check(resolve=wait)
+def payment_result(wait=False, *, challenge=False):
+    # The final provider phase must still validate the shop's side of the same settlement.
+    window = {}
+    if challenge:
+        _, _, window = challenge_window()
+    result = payment_check(resolve=wait, **window)
     if wait:
         deadline = time.monotonic() + 10
         while not result["success"] and time.monotonic() < deadline:
             time.sleep(0.5)
-            result = payment_check(resolve=True)
+            result = payment_check(resolve=True, **window)
     return result
 
 
@@ -851,7 +880,8 @@ def challenge_start(paid=3, unpaid=2):
     started = time.time()
     provider.disruption(seconds=600, count=paid + unpaid, unpaid=unpaid)
     workload = traffic("cancellation", 90)
-    due = time.time()  # every refund of the workload exists once its commands have applied
+    # All cancellations are due when the workload drains, before the Kafka audit and restart.
+    due = workload["finished_at"]
     deadline = time.monotonic() + 60
     while len(ambiguous_since(started)) < paid + unpaid and time.monotonic() < deadline:
         time.sleep(0.5)
@@ -860,29 +890,31 @@ def challenge_start(paid=3, unpaid=2):
     return {"ambiguous_responses": len(ambiguous_since(started)), **challenge}
 
 
-def challenge_finish():
-    """Every refund, each ambiguous one included, settles exactly once within 2 minutes.
-
-    A refund counts as settled when the shop records its provider credit. Waiting for that
-    record, instead of a fixed time, also catches retries scheduled after any fixed wait.
-    """
+def challenge_window():
     challenge = json.loads((DATA / "challenge.json").read_text())
+    responses = ambiguous_since(challenge["started"])
+    # The journal, not the worker's outbox, determines which cancellations require a refund.
+    with journal() as j:
+        orders = set(responses) | {
+            oid
+            for oid, body in j.execute(
+                "SELECT order_id,body FROM events WHERE phase=?", (challenge["workload"]["phase"],)
+            )
+            if json.loads(body)["Kind"] == "cancel"
+        }
+    return challenge, responses, {"deadline": challenge["due"] + 120, "required_orders": orders}
+
+
+def challenge_finish():
+    """Wait for a committed acknowledgment of each active credit, including ambiguous refunds."""
     with provider.ledger() as ledger:
         ledger.execute("UPDATE disruptions SET remaining=0")
-    responses = ambiguous_since(challenge["started"])
-    orders = sorted(set(responses))
-    deadline = challenge["due"] + 120
+    challenge, responses, window = challenge_window()
     while True:
         # A poll may straddle the deadline. Take one final snapshot if it does.
-        final_poll = time.time() >= deadline
-        with database() as db:
-            acknowledgments = db.execute(
-                "SELECT recorded_at FROM shop.refund_outbox WHERE order_id=ANY(%s) AND provider_id IS NOT NULL",
-                (orders,),
-            )
-            recorded = sum(stamp is not None and stamp.timestamp() <= deadline for (stamp,) in acknowledgments)
-        payments = payment_check(resolve=True, deadline=deadline)
-        if (recorded == len(orders) and payments["success"]) or final_poll:
+        final_poll = time.time() >= window["deadline"]
+        payments = payment_check(resolve=True, **window)
+        if payments["success"] or final_poll:
             break
         time.sleep(2)
     state = check()
@@ -890,13 +922,13 @@ def challenge_finish():
         "success": bool(
             challenge["workload"]["settled"]
             and len(responses) == challenge["expected"]
-            and recorded == len(orders)
             and payments["success"]
             and state["success"]
         ),
         "ambiguous_responses": len(responses),
-        "ambiguous_orders": len(orders),
-        "recorded_settled": recorded,
+        "ambiguous_orders": len(set(responses)),
+        "refund_orders": len(window["required_orders"]),
+        "recorded_settled": payments["recorded_settled"],
         "workload": challenge["workload"],
         "payments": payments,
         "history": {key: state[key] for key in ("success", "failure_count", "failures", "reasons")},
@@ -917,7 +949,7 @@ def main():
         "probe-stop": stop_probe,
         "pause": pause,
         "check": check,
-        "payment-check": lambda: payment_result("--wait" in sys.argv),
+        "payment-check": lambda: payment_result("--wait" in sys.argv, challenge="--challenge" in sys.argv),
         "challenge-start": challenge_start,
         "challenge-finish": challenge_finish,
         "payment-wait": payment_wait,
