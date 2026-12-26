@@ -9,7 +9,6 @@ from sregym.conductor.conductor import Conductor
 from sregym.generators.workload.trainticket_locust import TrainTicketLocustWorkloadManager
 from sregym.observer.ingress_nginx import IngressNginx
 from sregym.observer.otel_collector.otel_collector import OtelCollector
-from sregym.service.mcp_server import MCPServer
 
 
 def response(total=1, updated=1):
@@ -49,8 +48,9 @@ def test_observer_waits_for_the_current_rollout(monkeypatch, klass):
     ],
 )
 def test_reused_infrastructure_requires_a_complete_deployment(data, expected):
+    # MCP reconciles pending deployments too. Its rollout and lookup failure
+    # cases exercise deploy() directly in test_mcp_server.py.
     for klass, method in [
-        (MCPServer, "_is_running"),
         (TrainTicketLocustWorkloadManager, "_is_locust_ready"),
         (Conductor, "_openebs_ready"),
     ]:

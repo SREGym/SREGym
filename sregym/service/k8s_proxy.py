@@ -60,9 +60,11 @@ from sregym.service.kubernetes_access_policy import (
     CALICO_POLICY_RESOURCES,
     EGRESS_POLICY_NAME,
     EGRESS_POLICY_TIER,
+    KUBE_PROXY_PATH,
     PROTECTED_EGRESS_CRDS,
     PROTECTED_EGRESS_RESOURCES,
     apply_json_patch,
+    daemon_set_baseline,
     merge_object,
     policy_tier,
     workload_adds_network_access,
@@ -296,7 +298,6 @@ def _inspect_workload_request(
     content_type: str,
     *,
     current: dict | None = None,
-    restrict_network_access: bool = True,
 ) -> str | None:
     """Inspect workload mutations for protected data and network escapes.
 
@@ -315,14 +316,49 @@ def _inspect_workload_request(
 
     if _contains_helm_release_secret_name(data):
         return "forbidden"
-    if restrict_network_access:
-        try:
-            proposed = apply_json_patch(current or {}, data) if isinstance(data, list) else data
-        except (JsonPatchException, JsonPointerException, TypeError, KeyError):
-            return "invalid"
-        if workload_adds_network_access(resource, proposed, current):
+    media_type = content_type.partition(";")[0].strip().lower()
+    try:
+        if isinstance(data, list):
+            proposed = apply_json_patch(current or {}, data)
+        elif method == "PATCH" and media_type == "application/merge-patch+json":
+            proposed = merge_object(current or {}, data)
+        else:
+            proposed = data
+    except (JsonPatchException, JsonPointerException, TypeError, KeyError):
+        return "invalid"
+    # Internet access never grants host access. Code changes to an existing
+    # privileged workload inherit its permissions even on a partial patch.
+    if workload_adds_network_access(resource, proposed, current):
+        return "network_escape"
+    if current and proposed != current and workload_network_settings(resource, current):
+        # Only a full replacement or a resolved patch can prove that the
+        # resulting pod no longer has any of the restricted permissions.
+        complete = method == "PUT" or media_type in {"application/json-patch+json", "application/merge-patch+json"}
+        if not complete or _object_subresource(path) or workload_network_settings(resource, proposed):
             return "network_escape"
     return None
+
+
+def _repair_preview_path(path: str, content_type: str) -> str:
+    """Preview the same field ownership and validation decisions without persisting a write."""
+    query = parse_qs(urlsplit(path).query, keep_blank_values=True)
+    options = {"dryRun": "All"}
+    apply = content_type.partition(";")[0].strip().lower() == "application/apply-patch+yaml"
+    for name in ("fieldManager", "force", "fieldValidation"):
+        if name not in query:
+            continue
+        values = query[name]
+        if len(values) != 1 or not values[0]:
+            raise ValueError(f"Expected one non-empty {name}")
+        options[name] = values[0]
+    if "force" in options and (not apply or options["force"] not in {"true", "false"}):
+        raise ValueError("Invalid server-side apply force option")
+    if "fieldValidation" in options and options["fieldValidation"] not in {"Strict", "Warn", "Ignore"}:
+        raise ValueError("Invalid field validation option")
+    if apply and "fieldManager" not in options:
+        raise ValueError("Server-side apply requires a field manager")
+    options.setdefault("fieldManager", "sregym")
+    return KUBE_PROXY_PATH + "?" + urlencode(options)
 
 
 def _object_path(path: str) -> str:
@@ -378,12 +414,6 @@ def _is_credential_request(path: str, method: str, body: bytes | None, content_t
                 or "kubernetes.io/service-account.name" in annotations
             )
     return False
-
-
-def _is_exec_or_attach_request(path: str) -> bool:
-    """Return whether a request opens an exec/attach stream into a pod."""
-    resource, _ = _resource_request(path)
-    return resource == "pods" and _object_subresource(path) in {"exec", "attach"}
 
 
 # Subresources that reach inside a running object instead of reading or
@@ -581,6 +611,8 @@ class KubernetesAPIProxy:
     # Name agents use to reach a non-loopback listener, such as a Compose
     # service name. None uses Docker's host alias for SREGym's own agents.
     advertise_host: str | None = None
+    # Empty unless this trial replaces the kube-proxy DaemonSet.
+    kube_proxy_baseline: str = ""
 
     def __init__(
         self,
@@ -754,6 +786,7 @@ class KubernetesAPIProxy:
         bearer_token = self._bearer_token
         agent_token = self._agent_token
         restrict_network_access = self.restrict_network_access
+        proxy = self
         # Keep UID-based visibility after a workload is deleted. Never infer it
         # from a name prefix, which can also belong to a normal diagnostic pod.
         reference_visibility: OrderedDict[str, bool] = OrderedDict()
@@ -895,22 +928,43 @@ class KubernetesAPIProxy:
                             reference_visibility.popitem(last=False)
                 return hidden
 
+            def _restores_kube_proxy(self, path, method, body, content_type, baseline):
+                """Let Kubernetes resolve strategic merges, server-side apply and rollback."""
+                preview = _repair_preview_path(path, content_type)
+                headers = {"Accept": "application/json", "Content-Type": content_type}
+                if bearer_token:
+                    headers["Authorization"] = f"Bearer {bearer_token}"
+                conn = self._get_upstream_connection(timeout=10)
+                try:
+                    conn.request(method, preview, body=body, headers=headers)
+                    response = conn.getresponse()
+                    output = response.read()
+                    return response.status == 200 and daemon_set_baseline(json.loads(output)) == baseline
+                finally:
+                    conn.close()
+
             def _validate_mutation(self, path, method, body, content_type):
                 resource, name = _resource_request(path)
                 if method not in MUTATING_METHODS:
                     return None
                 if resource in WORKLOAD_RESOURCES and method != "DELETE" and body:
+                    if content_type.partition(";")[0].strip().lower() not in STRUCTURED_KUBERNETES_CONTENT_TYPES:
+                        return "unsupported"
                     current = None
-                    if restrict_network_access and name and method in {"PUT", "PATCH"}:
+                    if name and method in {"PUT", "PATCH"}:
                         current = self._request_target(path)
-                    return _inspect_workload_request(
-                        path,
-                        method,
-                        body,
-                        content_type,
-                        current=current,
-                        restrict_network_access=restrict_network_access,
-                    )
+                    result = _inspect_workload_request(path, method, body, content_type, current=current)
+                    baseline = proxy.kube_proxy_baseline
+                    if (
+                        result == "network_escape"
+                        and baseline
+                        and current
+                        and method in {"PUT", "PATCH"}
+                        and urlsplit(path).path == KUBE_PROXY_PATH
+                        and self._restores_kube_proxy(path, method, body, content_type, baseline)
+                    ):
+                        return None
+                    return result
                 if not (
                     restrict_network_access
                     and _request_api_group(path) == "crd.projectcalico.org"
@@ -984,12 +1038,12 @@ class KubernetesAPIProxy:
                         return
                     target = self._request_target(path)
                     if (
-                        restrict_network_access
-                        and _is_exec_or_attach_request(path)
+                        _resource_request(path)[0] == "pods"
+                        and _object_subresource(path) != "log"
                         and target
-                        and workload_network_settings("pods", target).get("hostNetwork")
+                        and workload_network_settings("pods", target)
                     ):
-                        self.send_error(403, "Forbidden: Cannot exec into a host-network pod")
+                        self.send_error(403, "Forbidden: Cannot access a pod with host or network privileges")
                         return
 
                 # A Helm release Secret is benchmark source data, not runtime
@@ -1064,8 +1118,8 @@ class KubernetesAPIProxy:
                 if workload_inspection == "forbidden":
                     self.send_error(403, "Forbidden: Workloads cannot reference this Secret")
                     return
-                if restrict_network_access and workload_inspection == "network_escape":
-                    self.send_error(403, "Forbidden: Workloads cannot escape pod network isolation")
+                if workload_inspection == "network_escape":
+                    self.send_error(403, "Forbidden: Cannot grant or reuse host or network privileges")
                     return
                 if workload_inspection == "network_policy":
                     self.send_error(403, "Forbidden: Policy must remain after the cluster outbound boundary")

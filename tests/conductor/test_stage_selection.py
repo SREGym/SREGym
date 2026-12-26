@@ -12,6 +12,8 @@ from unittest.mock import Mock
 import pytest
 
 from sregym.conductor.conductor import ALL_STAGES, ConductorConfig
+from sregym.conductor.problems.node_clock_drift import NodeClockDriftHotelReservation
+from sregym.service.internet_policy import InternetPolicy
 
 
 class FakeProblem:
@@ -80,6 +82,23 @@ def test_both_stages_explicitly(conductor_factory):
     c.get_problem_stages()
     c._build_stage_sequence()
     assert _stage_names(c) == ["diagnosis", "mitigation"]
+
+
+@pytest.mark.parametrize("mode", ["open", "filtered"])
+@pytest.mark.parametrize("stages", [None, ("mitigation",), ("diagnosis",), ("diagnosis", "mitigation")])
+def test_fault_isolation_preflights_node_clock_repair(conductor_factory, mode, stages):
+    problem = object.__new__(NodeClockDriftHotelReservation)
+    problem.diagnosis_oracle = object()
+    problem.mitigation_oracle = object()
+    c = conductor_factory(stages=stages, problem=problem, problem_id="node_clock_drift_hotel_reservation")
+    c.config.internet_policy = InternetPolicy.from_mode(mode)
+    c.get_problem_stages()
+    if stages is None or stages == ("diagnosis",):
+        c._build_stage_sequence()
+        assert _stage_names(c) == ["diagnosis"]
+    else:
+        with pytest.raises(ValueError, match="node_clock_drift.*node access.*--stages diagnosis"):
+            c._build_stage_sequence()
 
 
 def test_out_of_order_stages_are_rejected(conductor_factory):

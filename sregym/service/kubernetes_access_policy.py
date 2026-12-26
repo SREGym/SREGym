@@ -1,9 +1,12 @@
 """Shared Kubernetes restrictions, independent of proxy HTTP handling."""
 
+import hashlib
+import json
 from copy import deepcopy
 
 import jsonpatch
 
+KUBE_PROXY_PATH = "/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy"
 EGRESS_POLICY_TIER = "adminnetworkpolicy"
 EGRESS_POLICY_NAME = f"{EGRESS_POLICY_TIER}.external-egress-boundary"
 CALICO_POLICY_RESOURCES = {"globalnetworkpolicies", "networkpolicies"}
@@ -38,6 +41,20 @@ def restricted_cluster_role(role: dict) -> dict:
     return result
 
 
+def daemon_set_baseline(daemon_set: dict) -> str:
+    """Identify the original pod template on this specific DaemonSet without exporting its contents."""
+    uid = daemon_set["metadata"]["uid"]
+    template = daemon_set["spec"]["template"]
+    if not uid or not template.get("spec", {}).get("containers"):
+        raise ValueError("Incomplete DaemonSet baseline")
+    return hashlib.sha256(json.dumps([uid, template], sort_keys=True).encode()).hexdigest()
+
+
+def pod_policy_id(filtered: bool, baseline: str) -> str:
+    """Confirm the active policy without describing the repair on the health route."""
+    return hashlib.sha256(f"pod-policy-v2:{filtered}:{baseline}".encode()).hexdigest()
+
+
 def workload_network_settings(resource: str, value: dict) -> dict:
     """Extract restricted PodSpec fields, ignoring similarly named user data.
 
@@ -59,8 +76,15 @@ def workload_network_settings(resource: str, value: dict) -> dict:
     settings = {key: True for key in ("hostNetwork", "hostPID", "hostIPC") if spec.get(key) is True}
     for category in ("containers", "initContainers", "ephemeralContainers"):
         for container in spec.get(category) or []:
-            if (container.get("securityContext") or {}).get("privileged") is True:
+            context = container.get("securityContext") or {}
+            if context.get("privileged") is True:
                 settings[f"{category}/{container.get('name')}/privileged"] = True
+            added = (context.get("capabilities") or {}).get("add") or []
+            if not isinstance(added, list) or not all(isinstance(item, str) for item in added):
+                raise ValueError("Invalid container capability list")
+            for capability in added:
+                if capability.upper().removeprefix("CAP_") in {"ALL", "NET_ADMIN", "SYS_ADMIN"}:
+                    settings[f"{category}/{container.get('name')}/{capability}"] = True
     for volume in spec.get("volumes") or []:
         if volume.get("hostPath") is not None:
             settings[f"volumes/{volume.get('name')}/hostPath"] = volume["hostPath"]

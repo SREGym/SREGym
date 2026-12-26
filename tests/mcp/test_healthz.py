@@ -5,10 +5,13 @@ as a liveness check. These tests pin /healthz as an immediate,
 non-streaming response.
 """
 
+from types import SimpleNamespace
+
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from mcp_server.sregym_mcp_server import app
+from sregym.service.kubernetes_access_policy import pod_policy_id
 
 
 def test_healthz_returns_200():
@@ -18,6 +21,19 @@ def test_healthz_returns_200():
 
     assert resp.status_code == 200
     assert resp.text == "ok"
+    assert "X-Pod-Policy" not in resp.headers
+
+
+def test_healthz_reports_the_active_proxy_policy(monkeypatch):
+    client = TestClient(app)
+    proxy = SimpleNamespace(restrict_network_access=False, kube_proxy_baseline="")
+    monkeypatch.setattr(app.state, "proxy", proxy, raising=False)
+    assert client.get("/healthz").headers["X-Pod-Policy"] == pod_policy_id(False, "")
+    proxy.restrict_network_access = True
+    proxy.kube_proxy_baseline = "a" * 64
+    signal = client.get("/healthz").headers["X-Pod-Policy"]
+    assert signal == pod_policy_id(True, proxy.kube_proxy_baseline)
+    assert proxy.kube_proxy_baseline not in signal
 
 
 def test_healthz_is_a_route_not_a_mount():
