@@ -29,8 +29,8 @@ logger = logging.getLogger("all.sregym.container_runner")
 
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 DEFAULT_AGENT_IMAGE = (
-    "ghcr.io/sregym/agent-base:stratus-hotel-alerts-44fe9c559d86"
-    "@sha256:74fd3e09f4c8d2aaa3fac5abf530f3edb31e5d7da8979f7f5b758ce88e703688"
+    "ghcr.io/sregym/agent-base:stratus-submit-4a6326a1ee74"
+    "@sha256:44b2bf712ae736f9f70763f694dc19c411be52599eb36feac6b2f3e3d1a55d6d"
 )
 LOCAL_AGENT_IMAGE = "sregym-agent-base:latest"
 HARDENING_FLAGS = (
