@@ -5,7 +5,7 @@ import pytest
 
 from sregym.service.container_runner import ContainerConfig, ContainerRunner
 from sregym.service.internet_policy import EndpointRule, InternetPolicy
-from sregym.service.provider_endpoints import PROVIDERS, provider_endpoint_rules
+from sregym.service.provider_endpoints import LITELLM_PROVIDERS, PROVIDERS, provider_endpoint_rules
 
 
 def test_codex_subscription_allows_only_runtime_and_refresh_hosts():
@@ -45,6 +45,7 @@ def test_codex_api_key_allows_openai_api_only():
     ],
 )
 def test_codex_runner_uses_stored_auth_type(monkeypatch, tmp_path, auth, subscription):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     auth_file = tmp_path / ".codex" / "auth.json"
     auth_file.parent.mkdir()
     original = json.dumps(auth)
@@ -63,6 +64,7 @@ def test_codex_runner_uses_stored_auth_type(monkeypatch, tmp_path, auth, subscri
 
 @pytest.mark.parametrize("state", ["missing", "invalid-json", "symlink", "unreadable"])
 def test_codex_runner_does_not_infer_subscription_from_unusable_file(monkeypatch, tmp_path, state):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     auth_file = tmp_path / ".codex" / "auth.json"
     auth_file.parent.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -197,7 +199,10 @@ def test_vertex_allowlist_matches_the_client_destination(location):
     assert EndpointRule.host_from_url(get_vertex_base_url(location)) in rules
 
 
-@pytest.mark.parametrize("provider,definition", [(name, item) for name, item in PROVIDERS.items() if item.default_url])
+@pytest.mark.parametrize(
+    "provider,definition",
+    [(prefix, PROVIDERS[name]) for prefix, name in LITELLM_PROVIDERS.items() if PROVIDERS[name].default_url],
+)
 def test_provider_definition_keeps_default_and_overrides_together(provider, definition):
     policy = InternetPolicy.from_mode("filtered", agent_name="stratus", model_id=f"{provider}/model")
     assert provider_endpoint_rules(policy, {}) == (EndpointRule.host_from_url(definition.default_url),)
