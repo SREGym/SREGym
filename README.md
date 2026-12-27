@@ -328,7 +328,21 @@ Set the required environment variable for your provider before running:
 | AWS Bedrock | `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `AWS_PROFILE`, `AWS_DEFAULT_REGION` |
 | Azure | `azure/gpt-4o` | `AZURE_API_KEY`, `AZURE_API_BASE`, `AZURE_API_VERSION` |
 
-SREGym forwards only the environment variables of the provider that the agent uses into the agent container. To pass another one, set it in the agent's `kickoff_env` in `agents.yaml`. A Codex login in `~/.codex/auth.json` is still mounted for every agent.
+SREGym selects host credentials for the agent's provider. For example, a Claude Code agent using OAuth does not receive the host's Anthropic API key. Only a native Codex agent gets a read-only copy of the Codex login; custom endpoints and Bedrock do not. An unknown provider does not get other providers' keys. Explicit `kickoff_env` values are passed to the agent, so do not put secrets in a checked-in `agents.yaml`.
+
+#### Hosted models and custom APIs
+
+For an OpenAI-compatible chat API, use `openai/<served-model>` with Stratus or mini-sre. The prefix selects the API format, **not** the vendor. The served model does not need to be listed in SREGym.
+
+```bash
+export AGENT_API_BASE="https://inference.example.com/tenant/v1"
+export AGENT_API_KEY="$MY_HOSTED_MODEL_KEY"
+uv run main.py --agent mini-sre --model openai/lab/experimental-v42
+```
+
+This sends `lab/experimental-v42` to the configured server. Filtered mode allows that host and port automatically. A custom base does not borrow `OPENAI_API_KEY` or another provider's key. Set `AGENT_API_KEY` explicitly if the server requires authentication.
+
+Use the matching adapter for other protocols: for example, `anthropic/<served-model>` for an Anthropic Messages API, or `local/<served-model>` with OpenCode for an OpenAI-compatible server. Codex requires the Responses API. A proprietary protocol needs a compatible adapter or gateway. By default the API judge reuses the agent model and endpoint; use `--judge-model` and separate judge credentials to evaluate with a different model.
 
 #### Local LLMs
 
