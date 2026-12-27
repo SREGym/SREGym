@@ -289,12 +289,13 @@ class BaseAgent:
         logger.info(f"Saved trajectory to {trajectory_file}")
         return trajectory_file
 
-    async def arun(self, starting_prompts):
+    async def arun(self, starting_prompts, *, on_event=None):
         """
         Run the agent asynchronously.
 
         Args:
             starting_prompts (list[SystemMessage | HumanMessage]): Initial conversation prompts.
+            on_event: Optional checkpoint callback for each cumulative graph state.
 
         Returns:
             (last_state, graph_events): Final StateSnapshot and list of all graph state events.
@@ -331,6 +332,8 @@ class BaseAgent:
                 elif isinstance(msg, ToolMessage):
                     self.logger.info(f"[Tool Output] {msg.content}")
             graph_events.append(event)
+            if on_event is not None:
+                on_event(event)
 
         last_state = self.graph.get_state(config={"configurable": {"thread_id": "1"}})
         return last_state, graph_events

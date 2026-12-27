@@ -98,9 +98,9 @@ def build_default_diagnosis_agent():
     return agent, prompt_path, max_step
 
 
-async def single_run_with_predefined_prompts(init_prompts):
+async def single_run_with_predefined_prompts(init_prompts, *, on_event=None):
     agent, prompt_path, max_step = build_default_diagnosis_agent()
-    last_state, graph_events = await agent.arun(init_prompts)
+    last_state, graph_events = await agent.arun(init_prompts, on_event=on_event)
     logger.info("Clearing agent's memory")
     agent.clear_memory()
     return agent, last_state, graph_events
