@@ -120,6 +120,45 @@ def test_frappe_exporter_readiness_does_not_scrape_redis(offline_cluster, tmp_pa
         assert service["spec"]["ports"][0]["port"] == 9121
 
 
+@pytest.mark.parametrize("message_hold_ms", [0, 125])
+def test_slack_sequencer_setting_without_scenario_hints(offline_port_cluster, tmp_path, message_hold_ms):
+    from sregym.conductor.problems.apps.slack_spine.resources import WorkloadImbalanceSlack
+    from sregym.service.apps.slack_spine.application import APP_ROLES
+
+    problem = WorkloadImbalanceSlack()
+    if message_hold_ms:
+        problem.app.configure({"app": {"roles": {"message": {"db": {"seq_lock_hold_ms": message_hold_ms}}}}})
+    docs = _render(problem, tmp_path)
+    config = next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "app-config")
+    # Agents see the embedded YAML as text, including comments discarded by the parser.
+    raw = config["data"]["app.yaml"]
+    assert "03-S1" not in raw
+    assert "serialize hot-channel writes" not in raw
+    roles = yaml.safe_load(raw)["roles"]
+    for role in APP_ROLES:
+        assert roles[role]["db"]["seq_lock_hold_ms"] == (message_hold_ms if role == "message" else 0)
+
+
+@pytest.mark.parametrize("controller_enabled, db_enabled", [(False, True), (True, True), (True, False), (False, False)])
+def test_slack_toolbox_advertises_only_deployed_maintenance_api(
+    offline_port_cluster, tmp_path, controller_enabled, db_enabled
+):
+    from sregym.conductor.problems.apps.slack_spine.resources import WorkloadImbalanceSlack
+
+    problem = WorkloadImbalanceSlack()
+    problem.app.configure(
+        {"components": {"maintenanceController": {"enabled": controller_enabled}, "db": {"enabled": db_enabled}}}
+    )
+    docs = _render(problem, tmp_path)
+    has_service = any(d["kind"] == "Service" and d["metadata"]["name"] == "db-maintenance" for d in docs)
+    assert has_service == (controller_enabled and db_enabled)
+
+    toolbox = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "ops-toolbox")
+    container = next(c for c in toolbox["spec"]["template"]["spec"]["containers"] if c["name"] == "toolbox")
+    urls = [e.get("value") for e in container["env"] if e["name"] == "MAINTENANCE_API_URL"]
+    assert urls == ([problem.app.MAINTENANCE_URL] if has_service else [])
+
+
 def test_frappe_queue_broker_deploys_healthy_flags(offline_cluster, tmp_path):
     from sregym.conductor.problems.apps.frappe.writes_and_queue_oom import FrappeWritesAndQueueOOM
 

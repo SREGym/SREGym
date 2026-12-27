@@ -29,6 +29,11 @@ def test_coredns_metadata_does_not_change_the_application_namespace(offline_port
     assert problem.diagnosis_oracle.expected == problem.root_cause
 
 
+def test_slack_port_description_does_not_advertise_a_missing_service(offline_port_cluster):
+    problem = PORTED_PROBLEMS["workload_imbalance_slack_spine"]()
+    assert "db-maintenance" not in problem.app.description
+
+
 @pytest.mark.parametrize("app_name", ["frappe", "saleor", "slack_spine"])
 def test_profile_setup_uses_the_existing_application_registry(monkeypatch, app_name):
     app = Mock()
