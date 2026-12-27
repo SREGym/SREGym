@@ -22,9 +22,9 @@ _BUFFER_SECONDS = 30
 # applied.
 _RESOLVE_GRACE_SECONDS = 300
 _SUBMISSION_RESERVE_SECONDS = 30
-# Normal Hotel Reservation load is far above this alert's 50 req/s threshold, so
-# it keeps firing after a correct fix.
-_DEFAULT_EXCLUDE_ALERTS = ("HighRequestRate",)
+# Normal load in both Hotel Reservation variants can exceed 50 req/s even after a correct fix.
+_HOTEL_NAMESPACES = {"hotel-reservation", "blueprint-hotel-reservation"}
+_HOTEL_EXCLUDE_ALERTS = ("HighRequestRate",)
 
 
 def get_validation_deadline() -> float | None:
@@ -61,7 +61,8 @@ def _get_benchmark_status() -> str:
 class AlertOracle(BaseOracle):
     """Weak oracle that passes when no Prometheus alerts are firing in the namespace.
 
-    Alerts named in ``exclude_alerts`` are ignored. Pass an empty list to ignore none.
+    By default, ``HighRequestRate`` is ignored only in ``hotel-reservation`` and ``blueprint-hotel-reservation``.
+    An explicit ``exclude_alerts`` iterable replaces the default; pass an empty list to ignore none.
     """
 
     def __init__(
@@ -73,7 +74,7 @@ class AlertOracle(BaseOracle):
         resolve_grace_seconds: int = _RESOLVE_GRACE_SECONDS,
         *,
         deadline: float | None = None,
-        exclude_alerts: Iterable[str] = _DEFAULT_EXCLUDE_ALERTS,
+        exclude_alerts: Iterable[str] | None = None,
     ):
         self.namespace = namespace
         self.sustained_silence_seconds = sustained_silence_seconds
@@ -81,6 +82,8 @@ class AlertOracle(BaseOracle):
         self.buffer_seconds = buffer_seconds
         self.resolve_grace_seconds = resolve_grace_seconds
         self.deadline = deadline
+        if exclude_alerts is None:
+            exclude_alerts = _HOTEL_EXCLUDE_ALERTS if namespace in _HOTEL_NAMESPACES else ()
         self.exclude_alerts = set(exclude_alerts)
 
     def _wait(self, seconds: float) -> bool:
