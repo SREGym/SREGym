@@ -1,5 +1,4 @@
 import contextlib
-import json
 import logging
 import os
 import platform
@@ -16,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 import yaml
 
 from clients.harness.bedrock import is_bedrock_model
+from sregym.codex_auth import codex_auth_path, read_codex_auth
 from sregym.service.docker_egress import DEFAULT_EGRESS_PROXY_IMAGE, DockerEgress
 from sregym.service.internet_policy import EndpointRule, InternetPolicy
 from sregym.service.provider_endpoints import provider_endpoint_rules
@@ -54,25 +54,6 @@ def _replace_loopback_host(url: str) -> str:
     if parsed.port is not None:
         netloc += f":{parsed.port}"
     return urlunsplit(parsed._replace(netloc=netloc))
-
-
-def _codex_subscription_auth_available(auth_path: Path) -> bool:
-    """Inspect the mounted credential format without exposing its contents."""
-    if auth_path.is_symlink() or not auth_path.is_file() or not os.access(auth_path, os.R_OK):
-        return False
-    try:
-        auth = json.loads(auth_path.read_text())
-    except (OSError, ValueError):
-        return False
-    if not isinstance(auth, dict):
-        return False
-
-    # Codex honors an explicit mode first. Legacy files infer API-key auth
-    # from OPENAI_API_KEY, even when tokens are also present.
-    mode = auth.get("auth_mode")
-    if mode is not None:
-        return mode in ("chatgpt", "chatgptAuthTokens")
-    return auth.get("OPENAI_API_KEY") is None and isinstance(auth.get("tokens"), dict)
 
 
 def get_container_host_bind_address() -> str:
@@ -356,7 +337,8 @@ class ContainerRunner:
                 codex_subscription_auth=(
                     self.config.internet_policy.is_filtered
                     and (self.config.internet_policy.agent_name or "").casefold() == "codex"
-                    and _codex_subscription_auth_available(Path.home() / ".codex" / "auth.json")
+                    and self.config.codex_auth != "none"
+                    and read_codex_auth(os.environ).uses_subscription
                 ),
             )
         )
@@ -432,9 +414,8 @@ class ContainerRunner:
         """Copy auth read-only for agents; share only the auth file for judge refreshes."""
         if self.config.codex_auth == "none":
             return
-        auth_src = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
-        # Reject symlinks + check readability (files may be root-owned from container writes).
-        if auth_src.is_symlink() or not auth_src.is_file() or not os.access(auth_src, os.R_OK):
+        auth_src = codex_auth_path(os.environ)
+        if auth_src is None:
             return
 
         if self.config.codex_auth == "shared":
