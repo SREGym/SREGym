@@ -65,6 +65,19 @@ SREGym is used by researchers and engineers at organizations including:
 </p>
 
 <p align="center">
+  <a href="https://www.paloaltonetworks.com/#gh-light-mode-only"><img src="assets/who-uses/light/palo-alto-networks.png" alt="Palo Alto Networks" height="29"></a><a href="https://www.paloaltonetworks.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/palo-alto-networks.png" alt="Palo Alto Networks" height="29"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://stackgen.com/#gh-light-mode-only"><img src="assets/who-uses/light/stackgen.png" alt="StackGen" height="30"></a><a href="https://stackgen.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/stackgen.png" alt="StackGen" height="30"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.redhat.com/en#gh-light-mode-only"><img src="assets/who-uses/light/redhat.png" alt="Red Hat" height="33"></a><a href="https://www.redhat.com/en#gh-dark-mode-only"><img src="assets/who-uses/dark/redhat.png" alt="Red Hat" height="33"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://talkops.ai/#gh-light-mode-only"><img src="assets/who-uses/light/talkops.png" alt="TalkOps" height="42"></a><a href="https://talkops.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/talkops.png" alt="TalkOps" height="42"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://seylo.in/#gh-light-mode-only"><img src="assets/who-uses/light/seylo.png" alt="Seylo" height="40"></a><a href="https://seylo.in/#gh-dark-mode-only"><img src="assets/who-uses/dark/seylo.png" alt="Seylo" height="40"></a>
+</p>
+
+<p align="center">
+  <a href="https://efresur.cn/#gh-light-mode-only"><img src="assets/who-uses/light/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a><a href="https://efresur.cn/#gh-dark-mode-only"><img src="assets/who-uses/dark/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.splunk.com/#gh-light-mode-only"><img src="assets/who-uses/light/splunk.png" alt="Splunk" height="40"></a><a href="https://www.splunk.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/splunk.png" alt="Splunk" height="40"></a>
+</p>
+
+<p align="center">
   <a href="https://illinois.edu/#gh-light-mode-only"><img src="assets/who-uses/light/illinois.png" alt="University of Illinois Urbana-Champaign" height="38"></a><a href="https://illinois.edu/#gh-dark-mode-only"><img src="assets/who-uses/dark/illinois.png" alt="University of Illinois Urbana-Champaign" height="38"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.washington.edu/#gh-light-mode-only"><img src="assets/who-uses/light/washington_light.png" alt="University of Washington" height="52"></a><a href="https://www.washington.edu/#gh-dark-mode-only"><img src="assets/who-uses/dark/washington_dark.png" alt="University of Washington" height="52"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.utoronto.ca/#gh-light-mode-only"><img src="assets/who-uses/light/toronto.png" alt="University of Toronto" height="45"></a><a href="https://www.utoronto.ca/#gh-dark-mode-only"><img src="assets/who-uses/dark/toronto.png" alt="University of Toronto" height="45"></a>&nbsp;&nbsp;&nbsp;&nbsp;
@@ -321,6 +334,22 @@ Set the required environment variable for your provider before running:
 | AWS Bedrock | `bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0` | `AWS_PROFILE`, `AWS_DEFAULT_REGION` |
 | Azure | `azure/gpt-4o` | `AZURE_API_KEY`, `AZURE_API_BASE`, `AZURE_API_VERSION` |
 
+SREGym selects host credentials for the agent's provider. For example, a Claude Code agent using OAuth does not receive the host's Anthropic API key. Only a native Codex agent gets a read-only copy of the Codex login; custom endpoints and Bedrock do not. An unknown provider does not get other providers' keys. Explicit `kickoff_env` values are passed to the agent, so do not put secrets in a checked-in `agents.yaml`.
+
+#### Hosted models and custom APIs
+
+For an OpenAI-compatible chat API, use `openai/<served-model>` with Stratus or mini-sre. The prefix selects the API format, **not** the vendor. The served model does not need to be listed in SREGym.
+
+```bash
+export AGENT_API_BASE="https://inference.example.com/tenant/v1"
+export AGENT_API_KEY="$MY_HOSTED_MODEL_KEY"
+uv run main.py --agent mini-sre --model openai/lab/experimental-v42
+```
+
+This sends `lab/experimental-v42` to the configured server. Filtered mode allows that host and port automatically. A custom base does not borrow `OPENAI_API_KEY` or another provider's key. Set `AGENT_API_KEY` explicitly if the server requires authentication.
+
+Use the matching adapter for other protocols: for example, `anthropic/<served-model>` for an Anthropic Messages API, or `local/<served-model>` with OpenCode for an OpenAI-compatible server. Codex requires the Responses API. A proprietary protocol needs a compatible adapter or gateway. By default the API judge reuses the agent model and endpoint; use `--judge-model` and separate judge credentials to evaluate with a different model.
+
 #### Local LLMs
 
 SREGym supports local models through Ollama and OpenAI-compatible servers such as vLLM and LM Studio. The examples below use Ollama.
@@ -379,12 +408,14 @@ uv run main.py --agent cursor --model auto --judge-backend codex --judge-model g
 
 | Judge backend | Credentials |
 | --- | --- |
-| `codex` | Subscription login in `$CODEX_HOME/auth.json`, default `~/.codex/auth.json` |
+| `codex` | Subscription login in `$CODEX_HOME/auth.json`; defaults to `~/.codex/auth.json` only when `CODEX_HOME` is unset |
 | `claudecode` | `CLAUDE_CODE_OAUTH_TOKEN` |
 | `copilot` | `COPILOT_GITHUB_TOKEN` |
 | `cursor` | `CURSOR_API_KEY` |
 
 Set `--judge-model` to a model supported by the selected CLI.
+
+The Codex agent and judge use the same host profile. A blank `CODEX_HOME` or an empty profile directory disables the saved login. The agent can then use `OPENAI_API_KEY`, but `--judge-backend codex` still requires a subscription login.
 
 For Copilot, use `export COPILOT_GITHUB_TOKEN="$(gh auth token)"` to reuse an existing GitHub CLI OAuth login.
 
