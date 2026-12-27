@@ -183,8 +183,6 @@ exclude = [
     ".venv",
     "build",
     "*.egg-info",
-    # Vendored verbatim from Harbor (see atif_converter/atif/UPSTREAM.md).
-    "atif_converter/atif",
     # Keep the pinned upstream application and its contract tests unchanged.
     "docker/apps/stripe/backend/vendor",
 ]
@@ -245,7 +243,6 @@ dev = [
 packages = [
     "atif_converter",
     "atif_converter.adapters",
-    "atif_converter.atif",
     "sregym",
     "sregym.traces",
     "sregym.viewer",
@@ -256,6 +253,5 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-atif_converter = ["README.md"]
-"atif_converter.atif" = ["UPSTREAM.md"]
+atif_converter = ["README.md", "UPSTREAM.md"]
 "sregym.viewer" = ["templates/*.html", "static/*.css"]

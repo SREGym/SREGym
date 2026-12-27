@@ -3,11 +3,13 @@
 from functools import partial
 from pathlib import Path
 
-from atif.v1 import ContentPart, Trajectory
+from atif.v2 import ContentPart, Step
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+
+from sregym.traces.atif_v2 import root_entry
 
 from .browse import attempt_order, campaign_groups, fault_groups, filter_runs, grade_counts
 from .catalog import Catalog, Record, Run
@@ -18,6 +20,7 @@ from .reader import (
     TRACE_FILTERS,
     TraceReader,
     content_text,
+    display_steps,
     field_value,
     positive_integer,
     pretty,
@@ -54,20 +57,23 @@ def create_app(source: Path) -> FastAPI:
         except (OSError, ValueError) as exc:
             raise HTTPException(404, str(exc)) from exc
 
-    def load_document(key: str, doc: str = "") -> tuple[Record, Trajectory]:
+    def load_steps(key: str, doc: str = "") -> tuple[Record, list[Step]]:
         record = load_record(key)
-        if not record.trajectory:
+        if not record.document:
             raise HTTPException(422, record.error or "The file is not a supported ATIF trajectory.")
         try:
-            return record, select_document(record.trajectory, doc)
+            entry = select_document(record.document, doc)
+            steps, _ = display_steps(record.document, entry)
+            return record, steps
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
 
-    def selected_field(document: Trajectory, step: int, field: str) -> str | list[ContentPart] | None:
-        if step < 1 or step > len(document.steps):
+    def selected_field(steps: list[Step], step: int, field: str) -> str | list[ContentPart] | None:
+        selected_step = next((entry for entry in steps if entry.step_id == step), None)
+        if selected_step is None:
             raise HTTPException(404, "The step does not exist.")
         try:
-            return field_value(document.steps[step - 1], field)
+            return field_value(selected_step, field)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
 
@@ -84,8 +90,8 @@ def create_app(source: Path) -> FastAPI:
 
     @app.get("/text")
     def full_text(request: Request, run: str, doc: str = "", step: int = 1, field: str = "message"):
-        _, document = load_document(run, doc)
-        value = selected_field(document, step, field)
+        _, steps = load_steps(run, doc)
+        value = selected_field(steps, step, field)
         back_query = {key: value for key, value in request.query_params.items() if key not in ("step", "field")}
         return templates.TemplateResponse(
             request=request,
@@ -100,12 +106,14 @@ def create_app(source: Path) -> FastAPI:
 
     @app.get("/image")
     def image_file(run: str, doc: str, step: int, field: str, part: int):
-        record, document = load_document(run, doc)
-        value = selected_field(document, step, field)
+        record, steps = load_steps(run, doc)
+        value = selected_field(steps, step, field)
         if not isinstance(value, list) or part < 0 or part >= len(value) or value[part].type != "image":
             raise HTTPException(404, "The image reference does not exist.")
         image = value[part].source
-        path = (record.path.parent / image.path).resolve()
+        if image is None or not image.uri or "://" in image.uri:
+            raise HTTPException(404, "The image reference does not exist.")
+        path = (record.path.parent / image.uri).resolve()
         if not path.is_relative_to(catalog.root) or not path.is_file():
             raise HTTPException(404, "The image is outside the selected directory or no longer exists.")
         if path.stat().st_size > 16 * 1024 * 1024:
@@ -187,19 +195,20 @@ def create_app(source: Path) -> FastAPI:
             )
         try:
             record = catalog.load(key)
-            if selected is None and record.trajectory:
+            if selected is None and record.document:
                 # A referenced file has no right to borrow its parent's evaluation.
+                agent = root_entry(record.document).trajectory.agent
                 context["selected"] = Run(
                     key,
                     record.path.name,
-                    record.trajectory.agent.name,
-                    record.trajectory.agent.model_name or "Unknown",
+                    (agent.name if agent else None) or "Unknown",
+                    (agent.model.name if agent and agent.model else None) or "Unknown",
                     campaign=query.get("campaign", "."),
                 )
             context["error"] = record.error
             context["raw"] = pretty(record.data)[:PREVIEW_SIZE] if record.data else None
-            if record.trajectory:
-                context.update(TraceReader(record.trajectory, record.path, catalog, query).context())
+            if record.document:
+                context.update(TraceReader(record.document, record.path, catalog, query).context())
         except (OSError, ValueError) as exc:
             context["error"] = str(exc)
         return templates.TemplateResponse(request=request, name="viewer.html", context=context)

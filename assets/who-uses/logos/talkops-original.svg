@@ -1,0 +1,67 @@
+<svg
+  xmlns="http://www.w3.org/2000/svg"
+  viewBox="0 0 720 180"
+  fill="none"
+>
+  <!-- Icon -->
+  <g transform="translate(0,0)">
+    <path
+      d="M110 12
+         C58 12 16 46 16 88
+         c0 26 15 48 38 62
+         v26
+         l28-18
+         c9 2 18 3 28 3
+         c52 0 94-34 94-76
+         S162 12 110 12Z"
+      stroke="#1F7ACB"
+      stroke-width="10"
+      stroke-linejoin="round"
+      fill="none"
+    />
+
+    <path
+      d="M68 92
+         C68 66 98 66 110 92
+         C122 118 152 118 152 92"
+      stroke="#1F7ACB"
+      stroke-width="12"
+      stroke-linecap="round"
+      fill="none"
+    />
+
+    <path
+      d="M68 92
+         C68 118 98 118 110 92
+         C122 66 152 66 152 92"
+      stroke="#7AC143"
+      stroke-width="12"
+      stroke-linecap="round"
+      fill="none"
+    />
+  </g>
+
+  <!-- Wordmark -->
+  <text
+    x="240"
+    y="85"
+    font-family="Inter, system-ui, sans-serif"
+    font-size="60"
+    font-weight="700"
+    fill="#FFFFFF"
+  >
+    TalkOps.ai
+  </text>
+
+  <!-- Tagline -->
+  <text
+    x="240"
+    y="135"
+    font-family="Inter, system-ui, sans-serif"
+    font-size="30"
+    font-weight="500"
+    fill="#F3F4F6"
+  >
+    DevOps on Demand
+  </text>
+</svg>

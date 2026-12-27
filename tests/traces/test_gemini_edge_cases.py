@@ -1,10 +1,19 @@
-"""Edge-case coverage for the Gemini CLI -> ATIF adapter."""
+"""Edge-case coverage for the Gemini CLI -> ATIF v2 adapter."""
 
 import json
 from pathlib import Path
 
-from atif_converter import Trajectory
+import atif
+
 from atif_converter.adapters import gemini
+
+
+def _steps(doc):
+    return doc.trajectories[0].steps
+
+
+def _texts(steps):
+    return [c.text for s in steps for c in s.content if c.type == "text"]
 
 
 def _run_dir(tmp_path: Path) -> Path:
@@ -59,12 +68,10 @@ def test_tool_call_with_no_result(tmp_path):
             ],
         },
     )
-    t = gemini.convert_file(_session_file(run_dir))
-    step = t.steps[1]
-    assert step.tool_calls[0].tool_call_id == "c1"
-    # observation result exists but content is None (no result yet)
-    assert step.observation.results[0].content is None
-    assert step.observation.results[0].source_call_id == "c1"
+    action = _steps(gemini.convert_file(_session_file(run_dir)))[1].actions[0]
+    assert action.action_id == "c1"
+    # The action exists but has no output yet.
+    assert action.output == []
 
 
 def test_gemini_message_without_tokens(tmp_path):
@@ -73,9 +80,9 @@ def test_gemini_message_without_tokens(tmp_path):
         run_dir,
         {"sessionId": "x", "messages": [{"type": "gemini", "content": "hi"}]},
     )
-    t = gemini.convert_file(_session_file(run_dir))
-    assert t.steps[0].metrics is None
-    assert t.final_metrics.total_prompt_tokens is None
+    doc = gemini.convert_file(_session_file(run_dir))
+    assert _steps(doc)[0].metrics is None
+    assert doc.trajectories[0].trajectory.final_metrics.total_input_tokens is None
 
 
 def test_content_as_parts_list(tmp_path):
@@ -90,8 +97,7 @@ def test_content_as_parts_list(tmp_path):
         },
     )
     # user-only session -> at least one user step
-    t = gemini.convert_file(_session_file(run_dir))
-    assert t.steps[0].message == "line1\nline2"
+    assert _texts(_steps(gemini.convert_file(_session_file(run_dir)))) == ["line1\nline2"]
 
 
 def test_image_part_folds_to_placeholder(tmp_path):
@@ -124,9 +130,8 @@ def test_image_part_folds_to_placeholder(tmp_path):
             ],
         },
     )
-    t = gemini.convert_file(_session_file(run_dir))
-    content = t.steps[1].observation.results[0].content
-    assert content == "done\n[image]"
+    action = _steps(gemini.convert_file(_session_file(run_dir)))[1].actions[0]
+    assert action.output[0].text == "done\n[image]"
 
 
 def test_jsonl_rewind_drops_rewound_messages(tmp_path):
@@ -141,8 +146,7 @@ def test_jsonl_rewind_drops_rewound_messages(tmp_path):
             {"type": "gemini", "id": "m3", "content": "good path"},
         ],
     )
-    t = gemini.convert_file(_session_file(run_dir))
-    msgs = [s.message for s in t.steps]
+    msgs = _texts(_steps(gemini.convert_file(_session_file(run_dir))))
     assert "bad path" not in msgs
     assert "good path" in msgs
     assert "first" in msgs
@@ -155,16 +159,15 @@ def test_malformed_jsonl_line_skipped(tmp_path):
         json.dumps({"$set": {"sessionId": "s"}}) + "\n"
         "this is not json {\n" + json.dumps({"type": "user", "id": "m1", "content": "hi"}) + "\n"
     )
-    t = gemini.convert_file(_session_file(run_dir))
-    assert t is not None
-    assert t.steps[0].message == "hi"
+    doc = gemini.convert_file(_session_file(run_dir))
+    assert doc is not None
+    assert _texts(_steps(doc)) == ["hi"]
 
 
 def test_standalone_extra_unset(tmp_path):
     run_dir = _run_dir(tmp_path)
     _write_session(run_dir, {"sessionId": "x", "messages": [{"type": "user", "content": "hi"}]})
-    t = gemini.convert_file(_session_file(run_dir))
-    assert t.extra is None
+    assert gemini.convert_file(_session_file(run_dir)).trajectories[0].trajectory.extensions is None
 
 
 def test_roundtrip_with_tool_and_reasoning(tmp_path):
@@ -192,8 +195,14 @@ def test_roundtrip_with_tool_and_reasoning(tmp_path):
             ],
         },
     )
-    t = gemini.convert_file(_session_file(run_dir))
-    Trajectory.model_validate(json.loads(json.dumps(t.to_json_dict())))
+    doc = gemini.convert_file(_session_file(run_dir))
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    agent = _steps(doc)[1]
+    assert agent.metrics.reasoning_tokens == 2
+    assert agent.extensions[gemini.GEMINI_EXTENSION] == {"tool_tokens": 1}
+    path = tmp_path / "out.atif.jsonl"
+    atif.dump(doc, path)
+    assert atif.dumps(atif.load(path)) == atif.dumps(doc)
 
 
 def test_jsonl_message_update_applied(tmp_path):
@@ -220,10 +229,21 @@ def test_jsonl_message_update_applied(tmp_path):
             },
         ],
     )
-    t = gemini.convert_file(_session_file(run_dir))
-    agent = next(s for s in t.steps if s.source == "agent")
-    assert agent.tool_calls is not None and agent.tool_calls[0].tool_call_id == "c1"
-    assert agent.observation.results[0].content == "patched"
-    # completion = output + thoughts + tool = 20 + 10 + 0
-    assert agent.metrics.completion_tokens == 30
-    assert agent.metrics.prompt_tokens == 800
+    agent = next(s for s in _steps(gemini.convert_file(_session_file(run_dir))) if s.source == "agent")
+    assert agent.actions[0].action_id == "c1"
+    assert agent.actions[0].output[0].text == "patched"
+    # output = output + thoughts = 20 + 10; input = input + tool = 800 + 0
+    assert agent.metrics.output_tokens == 30
+    assert agent.metrics.reasoning_tokens == 10
+    assert agent.metrics.input_tokens == 800
+
+
+def test_missing_and_repeated_tool_ids_become_unique(tmp_path):
+    """v2 needs non-empty action ids, unique across the trajectory."""
+    run_dir = _run_dir(tmp_path)
+    call = {"type": "gemini", "content": "", "toolCalls": [{"id": "c1", "name": "t"}, {"name": "t"}]}
+    _write_session(run_dir, {"sessionId": "x", "messages": [call, call]})
+    doc = gemini.convert_file(_session_file(run_dir))
+    ids = [a.action_id for s in _steps(doc) for a in s.actions]
+    assert len(ids) == 4 and len(set(ids)) == 4 and all(ids)
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]

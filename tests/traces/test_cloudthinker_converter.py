@@ -4,9 +4,13 @@ import json
 import shutil
 from pathlib import Path
 
-from atif_converter import Trajectory, detect_agent
-from atif_converter import convert as convert_session
+import atif
+from atif.v2.documents import AtifTrajectoriesDocument
+
+from atif_converter import detect_agent
+from atif_converter.adapters import cloudthinker
 from sregym.traces import convert
+from sregym.traces.atif_v2 import root_entry, sregym_meta
 
 FIXTURE = Path(__file__).parent / "fixtures" / "cloudthinker_run" / "cloudthinker_session.json"
 
@@ -28,41 +32,51 @@ def test_detect_agent_reads_the_session_schema():
 
 
 def test_convert_file_builds_sequential_steps():
-    traj = convert_session(FIXTURE, agent="cloudthinker")
-    assert isinstance(traj, Trajectory)
-    assert traj.agent.name == "cloudthinker"
-    assert traj.session_id == "service_port_conflict_hotel_reservation"
-    assert [s.step_id for s in traj.steps] == [1, 2, 3, 4]
-    assert [s.source for s in traj.steps] == ["user", "agent", "user", "agent"]
-    assert traj.final_metrics.total_steps == 4
-    # Validates (round-trips through the model).
-    Trajectory.model_validate(traj.to_json_dict())
+    doc = cloudthinker.convert_file(FIXTURE)
+    assert isinstance(doc, AtifTrajectoriesDocument)
+    assert not [f for f in atif.validate_document(doc) if f.severity == atif.Severity.ERROR]
+    root = root_entry(doc)
+    assert root.trajectory.agent.name == "cloudthinker"
+    assert root.trajectory.agent.model.name == "model:bedrock/global.anthropic.claude-opus-5"
+    assert root.session_id == "service_port_conflict_hotel_reservation"
+    assert [s.step_id for s in root.steps] == [1, 2, 3, 4]
+    assert [s.source for s in root.steps] == ["user", "agent", "user", "agent"]
+    assert root.trajectory.final_metrics.total_steps == 4
+    assert root.steps[0].start_time == "2026-09-17T16:58:12.633256Z"
 
 
 def test_agent_step_carries_reasoning_and_attached_tool_results():
-    traj = convert_session(FIXTURE, agent="cloudthinker")
-    step = traj.steps[1]
-    assert step.reasoning_content
-    assert [call.function_name for call in step.tool_calls] == [
-        "computer_cli_read",
-        "computer_cli_read",
-    ]
-    assert isinstance(step.tool_calls[0].arguments, dict)
-    assert step.tool_calls[0].arguments
-    results = step.observation.results
-    assert len(results) == 2
-    assert results[0].source_call_id == step.tool_calls[0].tool_call_id
-    assert results[0].content
-    assert results[0].extra["tool_name"] == "computer_cli_read"
+    step = root_entry(cloudthinker.convert_file(FIXTURE)).steps[1]
+    assert [c.type for c in step.content][:2] == ["reasoning", "text"]
+    assert step.content[0].reasoning.text
+    assert [a.name for a in step.actions] == ["computer_cli_read", "computer_cli_read"]
+    assert [c.action_id for c in step.content if c.type == "action"] == [a.action_id for a in step.actions]
+    action = step.actions[0]
+    assert isinstance(action.arguments, dict) and action.arguments
+    assert len(action.output) == 1 and action.output[0].text
+    details = action.extensions[cloudthinker.CLOUDTHINKER_EXTENSION]
+    assert details["reasoning"] == "Listing pods in the hotel reservation namespace"
+    assert details["runtime_s"] == 0.0
+
+
+def test_stage_metadata_is_in_its_own_extension_without_v1_compat(tmp_path):
+    doc = cloudthinker.convert_file(FIXTURE)
+    meta = root_entry(doc).trajectory.extensions[cloudthinker.CLOUDTHINKER_EXTENSION]
+    assert [s["stage"] for s in meta["stages"]] == ["diagnosis", "mitigation"]
+    assert meta["diagnosis_submitted_step"] == 2
+    assert b"com.harborframework.v1" not in atif.dumps(doc)
+    path = tmp_path / "trajectory.atif.jsonl"
+    atif.dump(doc, path)
+    assert atif.dumps(atif.load(path)) == atif.dumps(doc)
 
 
 def test_convert_run_dispatches_the_lane_name(tmp_path):
     traj = convert.convert_run(_canonical_run_dir(tmp_path))
     assert traj is not None
-    assert traj.agent.name == "cloudthinker"
-    assert traj.trajectory_id.endswith("cloudthinker_rca/service_port_conflict_hotel_reservation/run_1")
+    assert root_entry(traj).trajectory.agent.name == "cloudthinker"
+    assert root_entry(traj).trajectory_id.endswith("cloudthinker_rca/service_port_conflict_hotel_reservation/run_1")
 
-    sregym = traj.extra["sregym"]
+    sregym = sregym_meta(traj)
     assert sregym["application"] == "Hotel Reservation"
     stages = sregym["stages"]
     assert [stage["stage"] for stage in stages] == ["diagnosis", "mitigation"]
@@ -84,8 +98,8 @@ def test_single_stage_session_has_no_diagnosis_boundary(tmp_path):
 
     traj = convert.convert_run(run_dir)
     assert traj is not None
-    assert len(traj.steps) == 2
-    assert "diagnosis_submitted_step" not in traj.extra["sregym"]
+    assert len(root_entry(traj).steps) == 2
+    assert "diagnosis_submitted_step" not in sregym_meta(traj)
 
 
 def test_missing_or_empty_session_is_non_fatal(tmp_path):

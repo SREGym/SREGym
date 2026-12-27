@@ -4,7 +4,7 @@ import shutil
 from pathlib import Path
 
 from sregym.traces import postprocess
-from sregym.traces.atif_v2 import load_v1
+from sregym.traces.atif_v2 import load_v2, root_entry, sregym_meta
 
 FIXTURE_RUN = Path(__file__).parent / "fixtures" / "claudecode_run"
 
@@ -24,7 +24,7 @@ def test_postprocess_tree_writes_atif_v2(tmp_path):
     assert len(written) == 2
     for out in written:
         assert out.name == "trajectory.atif.jsonl"
-        assert load_v1(out).extra["sregym"]["problem_id"] == "service_port_conflict_hotel_reservation"
+        assert sregym_meta(load_v2(out))["problem_id"] == "service_port_conflict_hotel_reservation"
 
 
 def test_postprocess_is_idempotent(tmp_path):
@@ -57,7 +57,7 @@ def test_write_trajectory_single_published_dir(tmp_path):
     assert out == run_dir / "trajectory.atif.jsonl"
     assert out.exists()
     assert not (run_dir / "trajectory.json").exists()
-    assert load_v1(out).steps
+    assert root_entry(load_v2(out)).steps
 
 
 def test_write_trajectory_survives_value_error(tmp_path):

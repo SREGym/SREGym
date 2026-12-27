@@ -188,6 +188,57 @@ def build(theme):
             HEIGHT,
             centered_logo("coreweave.svg", 210, 49, replacements=(("currentColor", ink),)),
         ),
+        "meldhq": (HEIGHT, centered_logo(f"meldhq-{theme}.svg", 160, 55)),
+        "palo-alto-networks": (
+            HEIGHT,
+            centered_logo(
+                "palo-alto-networks.svg",
+                210,
+                40,
+                replacements=(("#141414", "#f0f6fc"),) if dark else (),
+            ),
+        ),
+        "stackgen": (
+            HEIGHT,
+            centered_logo(
+                "stackgen.svg",
+                205,
+                42,
+                replacements=()
+                if dark
+                else (("#F1EAE0", ink), ('fill="white"', f'fill="{ink}"')),
+            ),
+        ),
+        "redhat": (HEIGHT, centered_logo(f"redhat-{theme}.svg", 190, 50)),
+        "talkops": (
+            HEIGHT,
+            centered_logo(
+                "talkops.svg",
+                210,
+                55,
+                replacements=()
+                if dark
+                else (("#FFFFFF", ink), ("#F3F4F6", muted)),
+            ),
+        ),
+        "seylo": (HEIGHT, centered_logo(f"seylo-{theme}.svg", 150, 49)),
+        "enterpriseflow": (
+            HEIGHT,
+            centered_logo(
+                "enterpriseflow.svg",
+                205,
+                40,
+                replacements=()
+                if dark
+                else (("#f8fafc", ink), ("#ffffff", ink)),
+            ),
+        ),
+        "splunk": (
+            HEIGHT,
+            centered_logo(
+                "splunk.svg", 170, 62, replacements=(("<svg ", f'<svg fill="{ink}" '),)
+            ),
+        ),
         "washington": (HEIGHT, washington_logo(dark, ink, muted)),
         "illinois": (
             HEIGHT,
@@ -219,6 +270,7 @@ def build(theme):
         ),
         "brac": (HEIGHT, brac_logo(dark)),
         "lums": (HEIGHT, centered_logo(f"lums-{'white' if dark else 'color'}.png", 180, 67)),
+        "soongsil": (HEIGHT, centered_logo(f"soongsil-{theme}.png", 210, 44)),
     }
     output = ROOT / theme
     output.mkdir(exist_ok=True)

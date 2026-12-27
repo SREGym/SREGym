@@ -1,7 +1,8 @@
-"""Conversion dispatch: raw run dir -> validated ATIF ``Trajectory``.
+"""Conversion dispatch: raw run dir -> ATIF v2 document.
 
 Detects the tool from the canonical results path, calls the matching adapter,
-derives SREGym metadata (``extra.sregym``), and returns a validated trajectory.
+derives SREGym metadata (the root trajectory's ``org.sregym`` extension), and
+returns a v2 document.
 
 Canonical run path layout (post-finalization, host-side):
 
@@ -17,9 +18,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from atif_converter import SUPPORTED_AGENTS, AtifConverterError, Trajectory
+from atif.v2.documents import AtifTrajectoriesDocument
+
+from atif_converter import SUPPORTED_AGENTS, AtifConverterError
 from atif_converter import convert as convert_session
-from atif_converter.adapters import claudecode, cloudthinker
+from atif_converter.adapters import claudecode, cloudthinker, stratus
+from sregym.traces.atif_v2 import SREGYM_EXTENSION, RunOutcome, root_entry, set_outcome
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +162,7 @@ def _find_session_file(run_dir: Path, tool: str) -> Path | None:
     return None
 
 
-def _convert_native_run(run_dir: Path, tool: str) -> Trajectory | None:
+def _convert_native_run(run_dir: Path, tool: str, trajectory_id: str) -> AtifTrajectoriesDocument | None:
     """Convert the native artifact selected from one canonical SREGym run."""
     try:
         if tool == "claudecode":
@@ -168,14 +172,20 @@ def _convert_native_run(run_dir: Path, tool: str) -> Trajectory | None:
             return claudecode.convert_files(
                 session_files,
                 total_cost_usd=_claudecode_total_cost_usd(run_dir),
+                trajectory_id=trajectory_id,
             )
 
         session_file = _find_session_file(run_dir, tool)
         if session_file is None:
             return None
         if tool == "copilot":
-            return convert_session(session_file, agent=tool, telemetry_files=sorted((run_dir / "otel").glob("*.jsonl")))
-        return convert_session(session_file, agent=tool)
+            return convert_session(
+                session_file,
+                agent=tool,
+                telemetry_files=sorted((run_dir / "otel").glob("*.jsonl")),
+                trajectory_id=trajectory_id,
+            )
+        return convert_session(session_file, agent=tool, trajectory_id=trajectory_id)
     except AtifConverterError as exc:
         logger.debug("Could not convert %s run %s: %s", tool, run_dir, exc)
         return None
@@ -253,6 +263,10 @@ def _read_result_json(run_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+def _is_submission_object(value: Any) -> bool:
+    return isinstance(value, dict) and any(value.get(key) == _SUBMISSION_MARKER for key in _SUBMISSION_RESPONSE_KEYS)
+
+
 def _is_submission_response(text: str) -> bool:
     """True if ``text`` contains a conductor submit-success response object.
 
@@ -269,41 +283,30 @@ def _is_submission_response(text: str) -> bool:
             obj = json.loads(match.group(0))
         except json.JSONDecodeError:
             continue
-        if not isinstance(obj, dict):
-            continue
-        if any(obj.get(key) == _SUBMISSION_MARKER for key in _SUBMISSION_RESPONSE_KEYS):
+        if _is_submission_object(obj):
             return True
     return False
 
 
-def _result_text(content: Any) -> str:
-    """Flatten observation-result content to a single searchable string."""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return json.dumps([getattr(p, "text", p) for p in content], default=str)
-    return ""
-
-
-def _find_diagnosis_submitted_step(trajectory: Trajectory) -> int | None:
-    """Step id of the first step whose observation reports a successful submit.
+def _find_diagnosis_submitted_step(doc: AtifTrajectoriesDocument) -> int | None:
+    """
+    Step id of the first root step whose tool output reports a successful submit.
 
     The conductor responds to a successful submit (MCP ``submit`` tool or
     ``POST /submit``) with a structured ``{"status": "200", "message":
-    "Submission received"}`` envelope. The first such observation marks the
+    "Submission received"}`` envelope. The first such output marks the
     diagnosis -> mitigation boundary.
     """
-    for step in trajectory.steps:
-        if not step.observation:
-            continue
-        for result in step.observation.results:
-            if _is_submission_response(_result_text(result.content)):
-                return step.step_id
+    for step in root_entry(doc).steps:
+        for action in step.actions or []:
+            for part in action.output or []:
+                if _is_submission_object(part.data) or (part.text and _is_submission_response(part.text)):
+                    return step.step_id
     return None
 
 
 def build_sregym_meta(run_dir: Path, info: RunPathInfo) -> dict[str, Any]:
-    """Assemble the ``extra.sregym`` payload from the path + result JSON."""
+    """Assemble SREGym's run metadata from the path + result JSON."""
     meta: dict[str, Any] = {
         "problem_id": info.problem_id,
         "run": info.run,
@@ -320,9 +323,11 @@ def build_sregym_meta(run_dir: Path, info: RunPathInfo) -> dict[str, Any]:
     return meta
 
 
-def convert_run(run_dir: Path | str) -> Trajectory | None:
-    """Convert one canonical run directory into a validated ATIF trajectory.
+def convert_run(run_dir: Path | str, *, outcome: RunOutcome | None = None) -> AtifTrajectoriesDocument | None:
+    """
+    Convert one canonical run directory into an ATIF v2 document.
 
+    ``outcome`` is the run's published result, recorded as the root status.
     Returns ``None`` if the tool is unknown or no convertible session exists.
     """
     run_dir = Path(run_dir)
@@ -340,42 +345,27 @@ def convert_run(run_dir: Path | str) -> Trajectory | None:
 
     sregym_meta = build_sregym_meta(run_dir, info)
 
-    trajectory = _convert_native_run(run_dir, info.tool)
-    if trajectory is None:
+    # Per-document unique id. Use the canonical path so it's deterministic and stable.
+    doc = _convert_native_run(run_dir, info.tool, info.results_path)
+    if doc is None:
         return None
+    root = root_entry(doc).trajectory
 
-    # Boundary detection runs on the assembled trajectory; add it only when a
-    # submission is found. Always (re)attach the assembled metadata so a run
-    # with no submission still carries a complete, single-source extra.sregym.
-    boundary = _find_diagnosis_submitted_step(trajectory)
+    # Stratus and CloudThinker keep their stage metadata in their own extension.
+    # SREGym owns the run's metadata, so fold it into SREGym's extension here;
+    # the convert-level meta (path, application, result-JSON submitted) wins.
+    extensions = dict(root.extensions or {})
+    for adapter_extension in (stratus.STRATUS_EXTENSION, cloudthinker.CLOUDTHINKER_EXTENSION):
+        adapter_meta = extensions.pop(adapter_extension, None)
+        if isinstance(adapter_meta, dict):
+            sregym_meta = {**adapter_meta, **sregym_meta}
+
+    # Boundary detection runs on the assembled trajectory and wins over an
+    # adapter's own boundary when a submission is found.
+    boundary = _find_diagnosis_submitted_step(doc)
     if boundary is not None:
         sregym_meta["diagnosis_submitted_step"] = boundary
-    # Merge rather than overwrite so an adapter that enriches ``extra.sregym``
-    # (e.g. stratus adds per-stage ``stages``) is not silently wiped. The
-    # convert-level meta (path, application, result-JSON submitted) wins on key
-    # collisions, but adapter-only keys are preserved.
-    other_extra = dict(trajectory.extra or {})
-    adapter_sregym = other_extra.pop("sregym", {})
-    if isinstance(adapter_sregym, dict):
-        sregym_meta = {**adapter_sregym, **sregym_meta}
 
-    # The standalone Stratus adapter exposes neutral stage metadata. SREGym
-    # owns the domain-specific namespace, so fold it into extra.sregym here.
-    stratus_meta = other_extra.pop("stratus", None)
-    if isinstance(stratus_meta, dict):
-        sregym_meta = {**stratus_meta, **sregym_meta}
-
-    # Same for CloudThinker: `stages`, `selection` and the diagnosis boundary
-    # belong to this run's SREGym metadata, not to a second namespace.
-    cloudthinker_meta = other_extra.pop("cloudthinker", None)
-    if isinstance(cloudthinker_meta, dict):
-        sregym_meta = {**cloudthinker_meta, **sregym_meta}
-    merged = {**other_extra, "sregym": sregym_meta}
-    trajectory.extra = merged or None
-
-    # Per-document unique id (ATIF v1.7: optional on root but recommended for
-    # deduplication). Use the canonical path so it's deterministic and stable.
-    if not trajectory.trajectory_id:
-        trajectory.trajectory_id = info.results_path
-
-    return trajectory
+    root.extensions = {**extensions, SREGYM_EXTENSION: sregym_meta}
+    set_outcome(doc, outcome)
+    return doc
