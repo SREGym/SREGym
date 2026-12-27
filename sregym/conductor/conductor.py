@@ -46,6 +46,7 @@ from sregym.service.k8s_proxy import KubernetesAPIProxy
 from sregym.service.kubectl import WAIT_FOR_POD_READY_TIMEOUT, KubeCtl
 from sregym.service.mcp_server import MCPServer
 from sregym.service.rollout import deployment_rollout_complete
+from sregym.service.telemetry.alert_baseline import OBSERVATION_SECONDS, capture_alert_baseline
 from sregym.service.telemetry.loki import Loki
 from sregym.service.telemetry.prometheus import Prometheus
 
@@ -70,6 +71,7 @@ class ConductorConfig:
     stages: tuple[str, ...] | None = None
     baseline_override_s: int | None = None  # overrides per-problem baseline_duration_s when set
     propagation_override_s: int | None = None  # overrides per-problem propagation_duration_s when set
+    alert_baseline: bool = False
 
     @property
     def restrict_network_access(self) -> bool:
@@ -119,6 +121,7 @@ class Conductor:
         self.problem_id: str | None = None
         self.problem = None
         self.app = None
+        self.alert_baseline: dict | None = None
         self.detection_oracle = None
         self.execution_start_time: float = 0.0
         self.agent_timeout_seconds: float | None = None
@@ -275,6 +278,7 @@ class Conductor:
         self._accepting_submissions = False
         self.fault_injected = False
         self.fault_spec = None
+        self.alert_baseline = None
 
         if not self.tasklist:
             self.logger.warning("Empty tasklist; no stages configured for this problem.")
@@ -464,6 +468,17 @@ class Conductor:
                 self.logger.exception(f"[HOOK] {name} failed")
                 raise AttemptHookError(f"{name} failed: {exc}") from exc
 
+    def _needs_alert_baseline(self) -> bool:
+        return self.config.alert_baseline and any(stage["name"] == "mitigation" for stage in self.stage_sequence)
+
+    def _baseline_seconds(self) -> int:
+        if self.config.baseline_override_s is not None:
+            return self.config.baseline_override_s
+        duration = self.problem.baseline_duration_s
+        if self._needs_alert_baseline() and self.problem.run_default_workload:
+            return max(duration, OBSERVATION_SECONDS)
+        return duration
+
     async def _advance_to_next_stage(self, start_index: int = 0):
         """
         Advance to the next stage starting from start_index.
@@ -481,6 +496,11 @@ class Conductor:
         # Inject the fault once before the first stage.
         if start_index == 0 and not self.fault_injected:
             await self._run_hook("before_fault_injection")
+            # Separate from the grader: its exclusions and even the existence
+            # of a particular grading oracle are not agent-visible signals.
+            if self._needs_alert_baseline() and self._baseline_seconds() >= OBSERVATION_SECONDS:
+                with self._phase("alert_baseline"):
+                    self.alert_baseline = await asyncio.to_thread(capture_alert_baseline, self.app.namespace)
             with self._phase("inject_fault"):
                 self._inject_fault()
             injected_at = self.fault_spec["fault_injected_at"]
@@ -773,11 +793,7 @@ class Conductor:
             self.deploy_app()
         self.logger.info("App deployed.")
 
-        baseline = (
-            self.config.baseline_override_s
-            if self.config.baseline_override_s is not None
-            else self.problem.baseline_duration_s
-        )
+        baseline = self._baseline_seconds()
         if baseline > 0:
             self.logger.info(f"[BASELINE] Running steady-state for {baseline}s before fault injection...")
             with self._phase("baseline", seconds=baseline):

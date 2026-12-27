@@ -43,6 +43,8 @@ class AgentRegistration:
     # "module:attribute" of an object with before_fault_injection and/or
     # after_fault_injection; see sregym.conductor.hooks. Imported by main.py.
     hooks: str | None = None
+    # Opt in to pre-incident Prometheus observations for mitigation validation.
+    alert_baseline: bool = False
 
 
 def _ensure_file(path: Path):
@@ -65,6 +67,7 @@ def list_agents(path: Path = DEFAULT_REG_PATH) -> dict[str, AgentRegistration]:
             container_isolation=a.get("container_isolation", True),
             cluster_access=a.get("cluster_access", True),
             hooks=a.get("hooks"),
+            alert_baseline=a.get("alert_baseline") is True,
         )
     return out
 

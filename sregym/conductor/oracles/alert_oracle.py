@@ -2,6 +2,7 @@ import json
 import subprocess
 import time
 
+from sregym.alerts import alert_instance_key
 from sregym.conductor.oracles.base import Oracle
 from sregym.conductor.oracles.failure import FailureClass
 
@@ -132,7 +133,7 @@ class AlertOracle(Oracle):
         here (rather than just ``alertname``) ensures a pre-existing alert on
         one pod doesn't mask a newly firing alert with the same name elsewhere.
         """
-        return tuple(sorted(alert.get("labels", {}).items()))
+        return alert_instance_key(alert.get("labels", {}))
 
     def capture_baseline(self) -> None:
         """Snapshot alerts already firing in the namespace before fault injection.

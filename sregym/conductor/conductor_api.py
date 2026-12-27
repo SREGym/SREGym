@@ -265,6 +265,13 @@ async def get_app():
         # Lets agents tailor their workflow, e.g. to mitigation-only problems.
         "stages": [stage["name"] for stage in getattr(_conductor, "stage_sequence", None) or []],
     }
+    baseline = getattr(_conductor, "alert_baseline", None)
+    if (
+        baseline is not None
+        and _conductor.submission_stage == "mitigation"
+        and baseline["namespace"] == app_inst.namespace
+    ):
+        info["alert_baseline"] = baseline
     return info
 
 

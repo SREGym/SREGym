@@ -1079,6 +1079,7 @@ def _run_benchmark(args, *, judge_backend: str = "api", agent_image: str | None 
         block_workload_creation=internet_policy.is_filtered,
         stages=tuple(args.stages) if args.stages else None,
         baseline_override_s=getattr(args, "baseline", None),
+        alert_baseline=bool(agent_reg and agent_reg.cluster_access and agent_reg.alert_baseline),
         propagation_override_s=getattr(args, "propagation", None),
     )
     LAUNCHER.set_internet_policy(conductor_config.internet_policy)
