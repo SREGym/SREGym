@@ -166,10 +166,10 @@ def test_codex_explicit_home_never_falls_back_to_default_or_cwd(tmp_path, monkey
     assert "api.openai.com" in hosts
     assert "chatgpt.com" not in hosts
     assert "auth.openai.com" not in hosts
-    args = []
+    monkeypatch.setattr(runner._egress, "docker_args", lambda: [])
     try:
-        runner._mount_codex_credentials(args)
-        assert not args
+        args = runner._build_base_docker_args()
+        assert not any(":/root/.codex/" in arg for arg in args)
     finally:
         runner.cleanup_credential_tmps()
 
@@ -185,10 +185,11 @@ def test_codex_network_and_mount_use_the_same_profile(tmp_path, monkeypatch, cus
     assert "chatgpt.com" in hosts
     assert "auth.openai.com" in hosts
     assert "api.openai.com" not in hosts
-    args = []
+    monkeypatch.setattr(runner._egress, "docker_args", lambda: [])
     try:
-        runner._mount_codex_credentials(args)
-        source, target, mode = args[1].split(":")
+        args = runner._build_base_docker_args()
+        (mount,) = [arg for arg in args if ":/root/.codex/" in arg]
+        source, target, mode = mount.split(":")
         assert (target, mode) == ("/root/.codex/auth.json", "ro")
         assert Path(source).read_bytes() == (profile / "auth.json").read_bytes()
     finally:

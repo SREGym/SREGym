@@ -301,13 +301,12 @@ def test_codex_auth_mount_does_not_expose_writable_host_directory(monkeypatch, t
     monkeypatch.delenv("CODEX_HOME", raising=False)
     codex_dir = tmp_path / ".codex"
     codex_dir.mkdir()
-    (codex_dir / "auth.json").write_text('{"tokens": {}}')
+    (codex_dir / "auth.json").write_text('{"tokens": {"access_token": "fixture"}}')
     monkeypatch.setenv("HOME", str(tmp_path))
-    runner = ContainerRunner()
-    args: list[str] = []
+    runner = ContainerRunner(ContainerConfig(internet_policy=InternetPolicy.from_mode("open", agent_name="codex")))
 
     try:
-        runner._mount_codex_credentials(args)
+        args = runner._build_base_docker_args()
 
         mount = args[args.index("-v") + 1]
         host_path, container_path, mode = mount.split(":")
