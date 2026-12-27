@@ -386,6 +386,7 @@ class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
     """A balanced frontend must retain the orders observed during the attempt."""
 
     ORDER_SAMPLE_SECONDS = 15
+    ORDER_RETRY_SECONDS = 1
 
     FAILURE_CLASSES = {
         # The database has ephemeral storage. An OOM restart can lose the
@@ -397,6 +398,7 @@ class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
     def __init__(self, problem):
         super().__init__(problem)
         self.observed_orders: set[str] | None = None
+        self._missed_samples = 0
         self._orders_lock = threading.Lock()
         self._stop = threading.Event()
         self._sampler: threading.Thread | None = None
@@ -413,6 +415,8 @@ class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
         # The surge runs through propagation. Start observing at handover, even
         # when the first checkout has yet to arrive. A failed read stops setup.
         self.stop_sampling()
+        self.observed_orders = None
+        self._missed_samples = 0
         self.observed_orders = self._order_ids()
         self._stop.clear()
         self._sampler = threading.Thread(target=self._sample_orders, name="shop-orders", daemon=True)
@@ -420,20 +424,30 @@ class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
 
     def _sample_orders(self) -> None:
         while not self._stop.wait(self.ORDER_SAMPLE_SECONDS):
-            try:
-                current = self._order_ids()
-            except Exception as exc:
-                # A rollout can temporarily have no unique serving endpoint.
-                # Never replace earlier evidence with an empty snapshot.
-                logging.getLogger(__name__).warning("Order sample unavailable: %s", exc)
-                continue
+            current = self._sample_with_retry()
             with self._orders_lock:
-                self.observed_orders.update(current)
+                if current is None:
+                    # A later read cannot reveal orders lost during this gap.
+                    self._missed_samples += 1
+                else:
+                    self.observed_orders.update(current)
+
+    def _sample_with_retry(self) -> set[str] | None:
+        for attempt in range(2):
+            try:
+                return self._order_ids()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Order sample unavailable: %s", exc)
+                if attempt == 0:
+                    # Shutdown skips the backoff, but finishes this interval.
+                    self._stop.wait(self.ORDER_RETRY_SECONDS)
+        return None
 
     def stop_sampling(self) -> None:
         self._stop.set()
         if self._sampler is not None:
-            self._sampler.join(timeout=45)
+            # Allow both reads, each with four API calls and a 20s psql limit.
+            self._sampler.join(timeout=125)
             if self._sampler.is_alive():
                 raise RuntimeError("Order sampling did not finish")
             self._sampler = None
@@ -447,6 +461,7 @@ class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
         try:
             with self._orders_lock:
                 observed = self.observed_orders.copy()
+                missed_samples = self._missed_samples
             missing = observed - self._order_ids()
         except ValueError as exc:
             return self.fail("order_history_unavailable", error=str(exc))
@@ -454,4 +469,6 @@ class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
             return self.fail_from_exception(exc)
         if missing:
             return self.fail("order_history_lost", observed=len(observed), missing=len(missing))
+        if missed_samples:
+            return self.fail("order_history_unavailable", missed_samples=missed_samples)
         return verdict

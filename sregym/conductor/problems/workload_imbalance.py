@@ -74,6 +74,19 @@ class WorkloadImbalance(Problem):
     def end_attempt(self):
         self.mitigation_oracle.stop_sampling()
 
+    @mark_fault_injected(strict=True)
+    def recover_for_grading(self):
+        """Repair routing under the same load and capacity the agent faces.
+
+        The frontend and load generator live in the application namespace
+        and are removed during teardown. Only kube-proxy outlives that namespace.
+        """
+        try:
+            if not self.injector.recover_daemon_set_image_replacement(daemon_set_name="kube-proxy"):
+                raise RuntimeError("The saved kube-proxy image is missing")
+        finally:
+            self.end_attempt()
+
     @mark_fault_injected
     def recover_fault(self):
         try:

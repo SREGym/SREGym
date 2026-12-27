@@ -11,7 +11,7 @@ Interfaces (see ``sregym.harbor.protocol``):
 
 - ``SHARED_DIR``: ``state``, ``status.json`` and the agent ``kubeconfig``.
 - ``0.0.0.0:API_PORT``: ``GET /status``; ``POST /oracle/recover`` runs the
-  problem's ``recover_fault()`` for Harbor's oracle agent, then waits until the
+  problem's reference repair for Harbor's oracle agent, then waits until the
   mitigation oracle passes. It runs only when Harbor's oracle agent has copied
   the task's solution into the container as root (``ORACLE_SOLUTION_PATH``),
   which other agents never get and the agent user cannot create.
@@ -289,7 +289,8 @@ class ConductorSession:
 
     def recover(self) -> None:
         problem = self.conductor.problem
-        problem.recover_fault()
+        # Some tasks must keep their surge running until the verifier grades.
+        getattr(problem, "recover_for_grading", problem.recover_fault)()
         namespaces = getattr(problem.app, "namespaces", None) or [problem.namespace]
         for namespace in namespaces:
             try:
