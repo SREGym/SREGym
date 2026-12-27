@@ -28,9 +28,9 @@ from sregym.service.kubectl import KubeCtl
 HERE = Path(__file__).parent
 COMPANY = HERE / "company"
 HIDDEN = "khaos"
-OLD_IMAGE = "postgres:17.4"
-NEW_IMAGE = "postgres:17.6"
-CUSTOMER_IMAGE = "postgres:17.6-bookworm"
+# The publisher patch reuses PGDATA, so keep glibc's collation version stable across the upgrade.
+OLD_IMAGE = "postgres:17.4-bookworm"
+NEW_IMAGE = "postgres:17.6-bookworm"
 STORAGE_CLASS = "openebs-hostpath"
 CATALOG_CHANGE_TIMEOUT = 300
 PRICES = {"api_calls": "0.002", "tokens_k": "0.0150", "storage_gb_h": "0.0400"}
@@ -447,7 +447,7 @@ class MeteringApplication(KubernetesCommands, Application):
     def subscribers_statefulset(self):
         return self.postgres_statefulset(
             SUBSCRIBERS,
-            CUSTOMER_IMAGE,
+            NEW_IMAGE,
             [
                 "postgres",
                 "-c",
@@ -482,7 +482,7 @@ class MeteringApplication(KubernetesCommands, Application):
                             "containers": [
                                 {
                                     "name": "postgres",
-                                    "image": CUSTOMER_IMAGE,
+                                    "image": NEW_IMAGE,
                                     "imagePullPolicy": "IfNotPresent",
                                     "command": ["bash", "/opt/gateway/gateway.sh"],
                                     "env": self.client_env(f"core.{self.namespace}.svc", "meter", "gateway", "gateway")
