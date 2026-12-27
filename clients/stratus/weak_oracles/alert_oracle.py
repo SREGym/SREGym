@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 import requests
 
+from clients.stratus.stratus_utils.budget import get_agent_deadline
 from clients.stratus.weak_oracles.base_oracle import BaseOracle, OracleResult
 
 logger = logging.getLogger("all.stratus.alert_oracle")
@@ -31,13 +32,9 @@ def get_validation_deadline() -> float | None:
     """Convert the runner's remaining budget to this process's monotonic clock."""
     start = time.monotonic()
     try:
-        api_hostname = os.getenv("API_HOSTNAME", "localhost")
-        api_port = os.getenv("API_PORT", "8000")
-        response = requests.get(f"http://{api_hostname}:{api_port}/status", timeout=5)
-        response.raise_for_status()
-        remaining = response.json().get("agent_remaining_seconds")
-        if isinstance(remaining, (int, float)) and not isinstance(remaining, bool):
-            return start + max(0.0, remaining - _SUBMISSION_RESERVE_SECONDS)
+        deadline = get_agent_deadline()
+        if deadline is not None:
+            return max(start, deadline - _SUBMISSION_RESERVE_SECONDS)
     except (requests.RequestException, ValueError, TypeError):
         logger.warning("Could not read the benchmark's remaining agent budget")
         # An unavailable budget must not start a long optional check. Submit the
