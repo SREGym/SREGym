@@ -7,6 +7,7 @@ from sregym.service.internet_policy import InternetPolicy
 
 def make_runner(**kwargs):
     kwargs.setdefault("internet_policy", InternetPolicy.from_mode("open"))
+    kwargs.setdefault("codex_auth", "none")
     return ContainerRunner(ContainerConfig(**kwargs))
 
 

@@ -68,7 +68,13 @@ SREGym is used by researchers and engineers at organizations including:
   <a href="https://www.paloaltonetworks.com/#gh-light-mode-only"><img src="assets/who-uses/light/palo-alto-networks.png" alt="Palo Alto Networks" height="29"></a><a href="https://www.paloaltonetworks.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/palo-alto-networks.png" alt="Palo Alto Networks" height="29"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://stackgen.com/#gh-light-mode-only"><img src="assets/who-uses/light/stackgen.png" alt="StackGen" height="30"></a><a href="https://stackgen.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/stackgen.png" alt="StackGen" height="30"></a>&nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://www.redhat.com/en#gh-light-mode-only"><img src="assets/who-uses/light/redhat.png" alt="Red Hat" height="33"></a><a href="https://www.redhat.com/en#gh-dark-mode-only"><img src="assets/who-uses/dark/redhat.png" alt="Red Hat" height="33"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://talkops.ai/#gh-light-mode-only"><img src="assets/who-uses/light/talkops.png" alt="TalkOps" height="42"></a><a href="https://talkops.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/talkops.png" alt="TalkOps" height="42"></a>
+  <a href="https://talkops.ai/#gh-light-mode-only"><img src="assets/who-uses/light/talkops.png" alt="TalkOps" height="42"></a><a href="https://talkops.ai/#gh-dark-mode-only"><img src="assets/who-uses/dark/talkops.png" alt="TalkOps" height="42"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://seylo.in/#gh-light-mode-only"><img src="assets/who-uses/light/seylo.png" alt="Seylo" height="40"></a><a href="https://seylo.in/#gh-dark-mode-only"><img src="assets/who-uses/dark/seylo.png" alt="Seylo" height="40"></a>
+</p>
+
+<p align="center">
+  <a href="https://efresur.cn/#gh-light-mode-only"><img src="assets/who-uses/light/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a><a href="https://efresur.cn/#gh-dark-mode-only"><img src="assets/who-uses/dark/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.splunk.com/#gh-light-mode-only"><img src="assets/who-uses/light/splunk.png" alt="Splunk" height="40"></a><a href="https://www.splunk.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/splunk.png" alt="Splunk" height="40"></a>
 </p>
 
 <p align="center">
@@ -402,12 +408,14 @@ uv run main.py --agent cursor --model auto --judge-backend codex --judge-model g
 
 | Judge backend | Credentials |
 | --- | --- |
-| `codex` | Subscription login in `$CODEX_HOME/auth.json`, default `~/.codex/auth.json` |
+| `codex` | Subscription login in `$CODEX_HOME/auth.json`; defaults to `~/.codex/auth.json` only when `CODEX_HOME` is unset |
 | `claudecode` | `CLAUDE_CODE_OAUTH_TOKEN` |
 | `copilot` | `COPILOT_GITHUB_TOKEN` |
 | `cursor` | `CURSOR_API_KEY` |
 
 Set `--judge-model` to a model supported by the selected CLI.
+
+The Codex agent and judge use the same host profile. A blank `CODEX_HOME` or an empty profile directory disables the saved login. The agent can then use `OPENAI_API_KEY`, but `--judge-backend codex` still requires a subscription login.
 
 For Copilot, use `export COPILOT_GITHUB_TOKEN="$(gh auth token)"` to reuse an existing GitHub CLI OAuth login.
 

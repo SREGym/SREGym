@@ -15,14 +15,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
+from sregym.codex_auth import CodexAuth, read_codex_auth
 from sregym.service.docker_egress import DEFAULT_EGRESS_PROXY_IMAGE, DockerEgress
 from sregym.service.internet_policy import EndpointRule, InternetPolicy
 from sregym.service.provider_endpoints import (
-    CodexAuth,
     agent_credential_vars,
     agent_provider,
     apply_client_aliases,
-    codex_auth,
     provider_endpoint_rules,
 )
 
@@ -30,8 +29,8 @@ logger = logging.getLogger("all.sregym.container_runner")
 
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 DEFAULT_AGENT_IMAGE = (
-    "ghcr.io/sregym/agent-base:sha-302fadbcd14705b061142dc1403c74608253c1b0"
-    "@sha256:dc3dcc0c337671ed6145dcfe0f8695493bed217c8350d30dc3ff85e6b1ff6a72"
+    "ghcr.io/sregym/agent-base:stratus-hotel-alerts-44fe9c559d86"
+    "@sha256:74fd3e09f4c8d2aaa3fac5abf530f3edb31e5d7da8979f7f5b758ce88e703688"
 )
 LOCAL_AGENT_IMAGE = "sregym-agent-base:latest"
 HARDENING_FLAGS = (
@@ -142,7 +141,7 @@ def _host_aws_credentials() -> dict[str, str]:
 class _CredentialPlan:
     provider: str | None
     host_vars: set[str]
-    codex: CodexAuth | None
+    codex: CodexAuth
     mount_aws: bool
     model: str = ""
 
@@ -359,7 +358,7 @@ class ContainerRunner:
             provider_endpoint_rules(
                 policy,
                 env_vars,
-                codex_subscription_auth=plan.codex is not None and plan.codex.subscription,
+                codex_subscription_auth=plan.codex.uses_subscription,
             )
         )
         rules.update(
@@ -447,7 +446,7 @@ class ContainerRunner:
         """Select implicit credentials before adding the caller's explicit overrides."""
         shared = self.config.codex_auth == "shared"
         if not self.config.forward_host_credentials:
-            return _CredentialPlan(None, set(), codex_auth(os.environ) if shared else None, False)
+            return _CredentialPlan(None, set(), read_codex_auth(os.environ) if shared else CodexAuth(), False)
 
         policy = self.config.internet_policy
         agent = (policy.agent_name or "").casefold()
@@ -469,10 +468,11 @@ class ContainerRunner:
 
         names = agent_credential_vars(agent, model, env, provider, self.PROVIDER_VARS)
         names.update(self.RUN_VARS)
-        login = None
+        login = CodexAuth()
         if shared or (self.config.codex_auth == "copy" and agent == "codex" and provider == "openai"):
-            login = codex_auth(os.environ)
-            if login:
+            login = read_codex_auth(os.environ)
+            # An invalid selected profile must not silently switch to a different host account.
+            if login.path is not None:
                 names.difference_update(("OPENAI_API_KEY", "OPENAI_API_BASE", "OPENAI_BASE_URL"))
 
         # An explicit AWS identity also opts into the AWS mount. Legacy standalone
@@ -622,7 +622,7 @@ class ContainerRunner:
         if plan.mount_aws and aws_dir.is_dir():
             args.extend(["-v", f"{aws_dir.resolve()}:/root/.aws:ro"])
 
-        if plan.codex:
+        if plan.codex.has_credentials and plan.codex.path is not None:
             self._mount_codex_credentials(args, plan.codex.path)
 
         for port in self.config.published_ports:

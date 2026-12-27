@@ -37,8 +37,9 @@ from pathlib import Path
 
 from clients.harness.bedrock import is_bedrock_model
 from clients.opencode.opencode_agent import PROVIDER_ENV_VARS
+from sregym.codex_auth import read_codex_auth
 from sregym.profile import SVELTE
-from sregym.service.provider_endpoints import codex_auth, is_bedrock_profile, opencode_provider, uses_agent_api
+from sregym.service.provider_endpoints import is_bedrock_profile, opencode_provider, uses_agent_api
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -442,20 +443,22 @@ class SetupChecker:
         )
         return CheckResult(name, Status.FAIL, f"'{problem}' is not a registered problem", fix)
 
-    def _check_filtered_provider(self, reg) -> CheckResult:
+    def _agent_endpoint_rules(self, reg):
         from sregym.service.internet_policy import InternetPolicy
         from sregym.service.provider_endpoints import provider_endpoint_rules
 
+        policy = InternetPolicy.from_mode("filtered", agent_name=reg.name, model_id=self.options.model)
+        subscription = reg.name == "codex" and read_codex_auth(self.env).uses_subscription
+        return provider_endpoint_rules(policy, self.env, codex_subscription_auth=subscription)
+
+    def _check_filtered_provider(self, reg) -> CheckResult:
         name = "Filtered network allowlist"
         if not reg.container_isolation:
             return CheckResult(
                 name, Status.FAIL, f"'{reg.name}' does not run in a container", "Use --internet-access open"
             )
-        policy = InternetPolicy.from_mode("filtered", agent_name=reg.name, model_id=self.options.model)
         try:
-            rules = provider_endpoint_rules(
-                policy, self.env, codex_subscription_auth=_codex_subscription(reg.name, self.env)
-            )
+            rules = self._agent_endpoint_rules(reg)
         except ValueError as exc:
             return CheckResult(name, Status.FAIL, str(exc), "Set AGENT_API_BASE or use --internet-access open")
         hosts = sorted({_endpoint_label(r.host, r.port) for r in rules})
@@ -507,14 +510,28 @@ class SetupChecker:
             )
         if agent in {"claudecode", "codex"} and is_bedrock_model(model):
             return _aws_credentials(name, model, self.env)
-        if agent == "codex" and (login := codex_auth(self.env)):
-            method = "subscription login" if login.subscription else "stored API key"
-            return CheckResult(name, Status.OK, f"Codex {method} found")
+        if agent == "codex":
+            auth = read_codex_auth(self.env)
+            if auth.has_credentials:
+                kind = "subscription login" if auth.uses_subscription else "stored API key"
+                return CheckResult(name, Status.OK, f"Codex {kind} found")
+            # A selected profile masks the host API key, even when its login is unusable.
+            if auth.path is not None:
+                return CheckResult(
+                    name,
+                    Status.FAIL,
+                    "No usable credentials in the selected Codex auth.json",
+                    "Run codex login for this profile or select an empty CODEX_HOME directory to use OPENAI_API_KEY",
+                )
         if agent in SUBSCRIPTION_CREDENTIALS:
             names = SUBSCRIPTION_CREDENTIALS[agent]
             if any(self.env.get(v) for v in names):
                 return CheckResult(name, Status.OK, f"{next(v for v in names if self.env.get(v))} is set")
-            fix = "codex login" if agent == "codex" else "export " + " or ".join(names)
+            fix = (
+                "Set OPENAI_API_KEY or select a logged-in CODEX_HOME"
+                if agent == "codex"
+                else "export " + " or ".join(names)
+            )
             return CheckResult(name, Status.FAIL, f"no credentials found for '{agent}'", fix)
         key = self.env.get("AGENT_API_KEY") if uses_agent_api(agent, model) else None
         return _litellm_credentials(name, model, self.env, key)
@@ -525,12 +542,11 @@ class SetupChecker:
         if opts.use_external_harness:
             return CheckResult(name, Status.SKIP, "not used with --use-external-harness")
         if opts.judge_backend != "api":
-            # Reuse the run's own credential rule so this check cannot drift from it. It reads
-            # os.environ, which is what a run started from this shell would see.
+            # Reuse the run's credential rule with the environment being checked.
             from sregym.service.judge_runtime import _subscription_environment
 
             try:
-                _subscription_environment(opts.judge_backend)
+                _subscription_environment(opts.judge_backend, self.env)
             except ValueError as exc:
                 return CheckResult(
                     name, Status.FAIL, str(exc), f"Log in to {opts.judge_backend} or use --judge-backend api"
@@ -770,16 +786,10 @@ class SetupChecker:
         reg = self._agent_reg
         if reg is None or self.options.agent in MODEL_FREE_AGENTS or self.options.use_external_harness:
             return hosts
-        from sregym.service.internet_policy import InternetPolicy
-        from sregym.service.provider_endpoints import provider_endpoint_rules
-
         # The filtered-mode allowlist names exactly the model hosts the agent calls; it
         # applies in open mode too, where the agent calls the same API without a filter.
-        policy = InternetPolicy.from_mode("filtered", agent_name=reg.name, model_id=self.options.model)
         try:
-            rules = provider_endpoint_rules(
-                policy, self.env, codex_subscription_auth=_codex_subscription(reg.name, self.env)
-            )
+            rules = self._agent_endpoint_rules(reg)
         except ValueError:
             return hosts  # unknown provider: reported by the allowlist check
         # Keep each rule's port: a custom AGENT_API_BASE such as http://localhost:8080/v1 is not on 443.
@@ -901,11 +911,6 @@ def _satisfies(version: str, specifier: str) -> bool:
         return version in SpecifierSet(specifier)
     except Exception:  # noqa: BLE001 - an unparsable spec should not block the report
         return True
-
-
-def _codex_subscription(agent: str, env: dict[str, str]) -> bool:
-    login = codex_auth(env) if agent == "codex" else None
-    return login is not None and login.subscription
 
 
 # Runs in a child process with the environment being checked, so the lookup never touches this

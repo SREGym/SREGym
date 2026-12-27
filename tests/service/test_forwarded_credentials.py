@@ -318,6 +318,18 @@ def test_codex_login_and_egress_use_the_same_source(login, host):
     assert EndpointRule("chatgpt.com", 443) not in runner._configured_egress_rules(env)
 
 
+@pytest.mark.parametrize("contents", ["bad json", '{"auth_mode":"chatgpt","tokens":{}}'])
+def test_invalid_codex_profile_does_not_forward_file_or_fall_back_to_host_key(login, contents):
+    login.write_text(contents)
+    runner = make_runner("codex", "gpt-5")
+    try:
+        env = runner._build_env_vars()
+        assert "OPENAI_API_KEY" not in env and "AGENT_API_KEY" not in env
+        assert not any(":/root/.codex/" in arg for arg in runner._build_base_docker_args())
+    finally:
+        runner.close()
+
+
 def test_shared_judge_auth_is_explicit(login):
     runner = make_runner("codex", "gpt-5")
     runner.config.forward_host_credentials = False

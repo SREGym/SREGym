@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from importlib.metadata import PackageNotFoundError, distribution
-from pathlib import Path
 
 from clients.harness.bedrock import bedrock_region, is_bedrock_model
 from clients.opencode.opencode_agent import PROVIDER_ENV_VARS
@@ -94,34 +92,6 @@ AGENT_PROVIDERS = {
     "cursor": "cursor",
     "gemini": "gemini",
 }
-
-
-@dataclass(frozen=True)
-class CodexAuth:
-    path: Path
-    subscription: bool
-
-
-def codex_auth(environment: Mapping[str, str]) -> CodexAuth | None:
-    """Identify the selected login for both setup and Docker without retaining the token."""
-    path = Path(environment.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
-    if path.is_symlink() or not path.is_file() or not os.access(path, os.R_OK):
-        return None
-    try:
-        auth = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    if not isinstance(auth, dict):
-        return None
-    # Explicit mode wins; legacy files prefer the API key over subscription tokens.
-    mode = auth.get("auth_mode")
-    if mode in ("chatgpt", "chatgptAuthTokens"):
-        return CodexAuth(path, subscription=True)
-    if auth.get("OPENAI_API_KEY"):
-        return CodexAuth(path, subscription=False)
-    if mode is None and auth.get("OPENAI_API_KEY") is None and isinstance(auth.get("tokens"), dict):
-        return CodexAuth(path, subscription=True)
-    return None
 
 
 def uses_agent_api(agent: str, model: str) -> bool:

@@ -167,6 +167,7 @@ def test_host_ca_bundle_is_available():
 def test_filtered_runner_uses_private_network_and_proxy(tmp_path):
     runner = ContainerRunner(
         ContainerConfig(
+            codex_auth="none",
             internet_policy=InternetPolicy.from_mode("filtered"),
             env_vars={"AGENT_API_BASE": "http://127.0.0.1:8001/v1"},
         )
@@ -268,7 +269,7 @@ def test_additional_endpoint_path_does_not_allow_sibling_paths():
 
 
 def test_open_runner_keeps_existing_host_network():
-    runner = ContainerRunner(ContainerConfig(internet_policy=InternetPolicy.from_mode("open")))
+    runner = ContainerRunner(ContainerConfig(internet_policy=InternetPolicy.from_mode("open"), codex_auth="none"))
 
     try:
         args = runner._build_base_docker_args()
@@ -297,11 +298,11 @@ def test_agent_container_does_not_receive_judge_credentials(monkeypatch):
 
 
 def test_codex_auth_mount_does_not_expose_writable_host_directory(monkeypatch, tmp_path):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     codex_dir = tmp_path / ".codex"
     codex_dir.mkdir()
-    (codex_dir / "auth.json").write_text('{"tokens": {}}')
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    monkeypatch.delenv("CODEX_HOME", raising=False)
+    (codex_dir / "auth.json").write_text('{"tokens": {"access_token": "fixture"}}')
+    monkeypatch.setenv("HOME", str(tmp_path))
     runner = ContainerRunner(ContainerConfig(internet_policy=InternetPolicy.from_mode("open", agent_name="codex")))
 
     try:
@@ -345,6 +346,7 @@ def test_filtered_runner_does_not_mount_unproxied_kubeconfig(tmp_path, monkeypat
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     runner = ContainerRunner(
         ContainerConfig(
+            codex_auth="none",
             internet_policy=InternetPolicy.from_mode("filtered"),
             kubeconfig_path=source,
         )

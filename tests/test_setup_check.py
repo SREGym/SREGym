@@ -47,7 +47,8 @@ def no_real_network(monkeypatch):
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "pyproject.toml").write_text('[tool.uv]\nrequired-version = ">=0.11.8"\n')
     (tmp_path / "SREGym-applications").mkdir()
     (tmp_path / "SREGym-applications" / "README.md").write_text("apps")
@@ -370,6 +371,71 @@ def test_custom_endpoint_is_ignored_for_agents_that_do_not_use_it(repo):
     creds = check._check_agent_credentials()
     assert creds.status == Status.FAIL
     assert "ANTHROPIC_API_KEY" in creds.fix
+
+
+@pytest.mark.parametrize("home", ["", "  "])
+def test_blank_codex_home_disables_saved_login_but_not_api_keys(repo, home):
+    (repo / ".codex").mkdir()
+    (repo / ".codex/auth.json").write_text('{"tokens": {"access_token": "other-profile"}}')
+    check, _ = make(repo, env={"CODEX_HOME": home}, agent="codex", model="gpt-5", internet_access="filtered")
+    _, network, creds = check.check_agent()
+    assert creds.status == Status.FAIL
+    assert "api.openai.com" in network.detail and "chatgpt.com" not in network.detail
+    check.env["OPENAI_API_KEY"] = "test-key"
+    assert check._check_agent_credentials().status == Status.OK
+
+
+@pytest.mark.parametrize("subscription", [False, True])
+def test_setup_codex_hosts_follow_selected_login_type(repo, subscription):
+    auth = {"tokens": {"access_token": "test-token"}} if subscription else {"OPENAI_API_KEY": "test-key"}
+    (repo / "auth.json").write_text(json.dumps(auth))
+    check, _ = make(repo, env={"CODEX_HOME": str(repo)}, agent="codex", model="gpt-5", internet_access="filtered")
+    _, network, creds = check.check_agent()
+    assert creds.status == Status.OK
+    assert ("subscription" in creds.detail) is subscription
+    hosts = dict(check._run_specific_hosts())
+    assert ("api.openai.com" in hosts) is not subscription
+    assert ("chatgpt.com" in hosts) is subscription
+    assert ("chatgpt.com" in network.detail) is subscription
+
+
+@pytest.mark.parametrize(
+    "contents", ["bad json", '{"auth_mode":"chatgpt","tokens":{}}', '{"tokens":{"access_token":" "}}']
+)
+def test_setup_cannot_fall_back_to_an_env_key_masked_by_mounted_auth(repo, contents):
+    (repo / "auth.json").write_text(contents)
+    env = {"CODEX_HOME": str(repo), "OPENAI_API_KEY": "test-key"}
+    check, _ = make(repo, env=env, agent="codex", model="gpt-5")
+    creds = check._check_agent_credentials()
+    assert creds.status == Status.FAIL
+    assert "auth.json" in creds.detail
+
+
+def test_codex_judge_setup_uses_the_environment_being_checked(repo, monkeypatch):
+    (repo / "auth.json").write_text('{"tokens": {"access_token": "test-token"}}')
+    monkeypatch.setenv("CODEX_HOME", str(repo))
+    assert make(repo, env={"CODEX_HOME": ""}, judge_backend="codex")[0].check_judge().status == Status.FAIL
+    monkeypatch.setenv("CODEX_HOME", "")
+    assert make(repo, env={"CODEX_HOME": str(repo)}, judge_backend="codex")[0].check_judge().status == Status.OK
+
+
+def test_codex_setup_uses_checked_home_for_default_profile(repo, monkeypatch):
+    monkeypatch.setenv("HOME", str(repo / "shell"))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    (repo / ".codex").mkdir()
+    (repo / ".codex/auth.json").write_text('{"tokens": {"access_token": "test-token"}}')
+    check, _ = make(repo, env={"HOME": str(repo)}, agent="codex", model="gpt-5", judge_backend="codex")
+    assert check._check_agent_credentials().status == Status.OK
+    assert check.check_judge().status == Status.OK
+
+
+def test_empty_user_home_does_not_select_working_directory_login(repo, monkeypatch):
+    monkeypatch.chdir(repo)
+    (repo / ".codex").mkdir()
+    (repo / ".codex/auth.json").write_text('{"tokens": {"access_token": "cwd-profile"}}')
+    check, _ = make(repo, env={"HOME": ""}, agent="codex", model="gpt-5", judge_backend="codex")
+    assert check._check_agent_credentials().status == Status.FAIL
+    assert check.check_judge().status == Status.FAIL
 
 
 def test_judge_names_the_endpoint_it_will_use(repo):
