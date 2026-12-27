@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from sregym.service.container_runner import ContainerConfig, ContainerRunner, ExecInput
@@ -9,11 +11,16 @@ def make_runner(**env_vars):
     return ContainerRunner(ContainerConfig(env_vars=env_vars, internet_policy=InternetPolicy.from_mode("open")))
 
 
+@pytest.fixture(autouse=True)
+def isolate_codex_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+
 @pytest.fixture
 def fake_home(tmp_path, monkeypatch):
     """A home directory holding ~/.aws, with no AWS state leaking from the host."""
     (tmp_path / ".aws").mkdir()
-    monkeypatch.setattr("sregym.service.container_runner.Path.home", lambda: tmp_path)
     for var in (*ContainerRunner.AWS_CREDENTIAL_VARS, *ContainerRunner.MODEL_ID_VARS):
         monkeypatch.delenv(var, raising=False)
     return tmp_path
@@ -127,8 +134,7 @@ def test_kickoff_env_reaches_the_gate(fake_home):
     assert aws_mounts(cmd) == [f"{fake_home / '.aws'}:/root/.aws:ro"]
 
 
-def test_missing_aws_dir_mounts_nothing(tmp_path, monkeypatch):
-    monkeypatch.setattr("sregym.service.container_runner.Path.home", lambda: tmp_path)
+def test_missing_aws_dir_mounts_nothing(monkeypatch):
     monkeypatch.setenv("AWS_PROFILE", "bedrock")
     runner = make_runner()
 
@@ -148,38 +154,50 @@ def _codex_filtered_runner():
     )
 
 
-def test_codex_network_rules_ignore_home_codex_when_codex_home_is_empty(tmp_path, monkeypatch):
-    home_codex = tmp_path / ".codex"
-    empty_codex = tmp_path / "empty-codex"
-    empty_codex.mkdir()
-    _write_codex_subscription_auth(home_codex)
-    monkeypatch.setattr("sregym.service.container_runner.Path.home", lambda: tmp_path)
-    monkeypatch.setenv("CODEX_HOME", str(empty_codex))
-
-    hosts = {rule.host for rule in _codex_filtered_runner()._configured_egress_rules({})}
+@pytest.mark.parametrize("home", ["", "  ", "empty-codex"])
+def test_codex_explicit_home_never_falls_back_to_default_or_cwd(tmp_path, monkeypatch, home):
+    monkeypatch.chdir(tmp_path)
+    _write_codex_subscription_auth(tmp_path / ".codex")
+    _write_codex_subscription_auth(tmp_path)
+    (tmp_path / "empty-codex").mkdir()
+    monkeypatch.setenv("CODEX_HOME", home)
+    runner = _codex_filtered_runner()
+    hosts = {rule.host for rule in runner._configured_egress_rules({"OPENAI_API_KEY": "test-key"})}
     assert "api.openai.com" in hosts
     assert "chatgpt.com" not in hosts
     assert "auth.openai.com" not in hosts
+    args = []
+    try:
+        runner._mount_codex_credentials(args)
+        assert not args
+    finally:
+        runner.cleanup_credential_tmps()
 
 
-def test_codex_network_rules_use_codex_home_when_set(tmp_path, monkeypatch):
-    custom_codex = tmp_path / "custom-codex"
-    _write_codex_subscription_auth(custom_codex)
-    monkeypatch.setattr("sregym.service.container_runner.Path.home", lambda: tmp_path)
-    monkeypatch.setenv("CODEX_HOME", str(custom_codex))
-
-    hosts = {rule.host for rule in _codex_filtered_runner()._configured_egress_rules({})}
+@pytest.mark.parametrize("custom", [False, True])
+def test_codex_network_and_mount_use_the_same_profile(tmp_path, monkeypatch, custom):
+    profile = tmp_path / ("custom-codex" if custom else ".codex")
+    _write_codex_subscription_auth(profile)
+    if custom:
+        monkeypatch.setenv("CODEX_HOME", str(profile))
+    runner = _codex_filtered_runner()
+    hosts = {rule.host for rule in runner._configured_egress_rules({})}
     assert "chatgpt.com" in hosts
     assert "auth.openai.com" in hosts
     assert "api.openai.com" not in hosts
+    args = []
+    try:
+        runner._mount_codex_credentials(args)
+        source, target, mode = args[1].split(":")
+        assert (target, mode) == ("/root/.codex/auth.json", "ro")
+        assert Path(source).read_bytes() == (profile / "auth.json").read_bytes()
+    finally:
+        runner.cleanup_credential_tmps()
 
 
-def test_codex_network_rules_fall_back_to_home_codex_when_unset(tmp_path, monkeypatch):
+def test_disabled_codex_mount_does_not_select_subscription_routes(tmp_path):
     _write_codex_subscription_auth(tmp_path / ".codex")
-    monkeypatch.setattr("sregym.service.container_runner.Path.home", lambda: tmp_path)
-    monkeypatch.delenv("CODEX_HOME", raising=False)
-
-    hosts = {rule.host for rule in _codex_filtered_runner()._configured_egress_rules({})}
-    assert "chatgpt.com" in hosts
-    assert "auth.openai.com" in hosts
-    assert "api.openai.com" not in hosts
+    runner = _codex_filtered_runner()
+    runner.config.codex_auth = "none"
+    hosts = {rule.host for rule in runner._configured_egress_rules({})}
+    assert "api.openai.com" in hosts and "chatgpt.com" not in hosts

@@ -45,11 +45,12 @@ def test_codex_api_key_allows_openai_api_only():
     ],
 )
 def test_codex_runner_uses_stored_auth_type(monkeypatch, tmp_path, auth, subscription):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     auth_file = tmp_path / ".codex" / "auth.json"
     auth_file.parent.mkdir()
     original = json.dumps(auth)
     auth_file.write_text(original)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     runner = ContainerRunner(ContainerConfig(internet_policy=InternetPolicy.from_mode("filtered", agent_name="codex")))
 
     # A stored login takes precedence over the API key in the environment.
@@ -61,11 +62,12 @@ def test_codex_runner_uses_stored_auth_type(monkeypatch, tmp_path, auth, subscri
     assert auth_file.read_text() == original
 
 
-@pytest.mark.parametrize("state", ["missing", "invalid-json", "symlink", "unreadable"])
+@pytest.mark.parametrize("state", ["missing", "invalid-json", "symlink", "unreadable", "inaccessible-parent"])
 def test_codex_runner_does_not_infer_subscription_from_unusable_file(monkeypatch, tmp_path, state):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
     auth_file = tmp_path / ".codex" / "auth.json"
     auth_file.parent.mkdir()
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     if state == "invalid-json":
         auth_file.write_text("not json")
     elif state == "symlink":
@@ -75,6 +77,15 @@ def test_codex_runner_does_not_infer_subscription_from_unusable_file(monkeypatch
     elif state == "unreadable":
         auth_file.write_text('{"tokens": {}}')
         monkeypatch.setattr("sregym.service.container_runner.os.access", lambda *_: False)
+    elif state == "inaccessible-parent":
+        original = Path.is_symlink
+
+        def probe(path):
+            if path == auth_file:
+                raise PermissionError("cannot search profile directory")
+            return original(path)
+
+        monkeypatch.setattr(Path, "is_symlink", probe)
     runner = ContainerRunner(ContainerConfig(internet_policy=InternetPolicy.from_mode("filtered", agent_name="codex")))
 
     rules = runner._configured_egress_rules({"OPENAI_API_KEY": "test-key"})
