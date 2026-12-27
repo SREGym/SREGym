@@ -3,6 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -97,12 +98,11 @@ def test_alert_query_distinguishes_firing_from_silence(monkeypatch):
 @pytest.mark.parametrize(
     "namespace,firing_names,kwargs,expected_success,expected_issues",
     [
-        pytest.param("hotel-reservation", ["HighRequestRate"], {}, True, [], id="hotel-ignores-request-rate"),
-        pytest.param("blueprint-hotel-reservation", ["HighRequestRate"], {}, True, [], id="blueprint-ignores-rate"),
-        pytest.param("astronomy-shop", ["HighRequestRate"], {}, False, ["Firing alerts: HighRequestRate"], id="astro"),
-        pytest.param("social-network", ["HighRequestRate"], {}, False, ["Firing alerts: HighRequestRate"], id="social"),
         pytest.param(
-            "hotel-reservation-canary", ["HighRequestRate"], {}, False, ["Firing alerts: HighRequestRate"], id="prefix"
+            "hotel-reservation", ["HighRequestRate"], {}, None, ["No reliable request rate baseline"], id="hotel"
+        ),
+        pytest.param(
+            "social-network", ["HighRequestRate"], {}, None, ["No reliable request rate baseline"], id="social"
         ),
         pytest.param(
             "hotel-reservation",
@@ -195,6 +195,16 @@ def _alert_oracle_with_script(monkeypatch, firing_per_poll: list[bool]):
         resolve_grace_seconds=180,
     )
     return oracle, clock, polls
+
+
+def test_unknown_rate_does_not_count_toward_sustained_silence(monkeypatch):
+    oracle, clock, _ = _alert_oracle_with_script(monkeypatch, [False])
+    unknown = {"labels": {"alertname": "HighRequestRate", "service_name": "frontend"}, "value": "390"}
+    start = clock.now + oracle.buffer_seconds
+    monkeypatch.setattr(oracle, "_query_firing_alerts", lambda: [unknown] if clock.now < start + 50 else [])
+
+    assert oracle.validate().success is True
+    assert clock.now == start + 50 + oracle.sustained_silence_seconds
 
 
 def test_alerts_that_clear_within_grace_pass(monkeypatch):
@@ -312,6 +322,47 @@ def test_unavailable_check_does_not_become_a_failed_verdict():
     assert len(issues) == 1
 
 
+@pytest.mark.parametrize("first_rate,rollbacks", [("196", 0), ("801", 1), ("NaN", 0)])
+def test_driver_rolls_back_only_a_verified_spike(monkeypatch, first_rate, rollbacks):
+    """Exercise the default retry loop and real alert verdict without an LLM or a cluster."""
+    from clients.stratus.weak_oracles import alert_oracle
+
+    ns = "hotel-reservation"
+    baseline = {"namespace": ns, "alerts": [], "request_rates": {"frontend": [342, 348, 348]}}
+    info = dict(namespace=ns, app_name="Hotel Reservation", descriptions="hotel", alert_baseline=baseline)
+    monkeypatch.setattr(driver, "get_app_info", lambda: info)
+    monkeypatch.setattr(driver, "get_validation_deadline", lambda: None)
+    monkeypatch.setattr(ClusterStateOracle, "validate", lambda self: OracleResult(True, []))
+    monkeypatch.setattr(alert_oracle, "_get_benchmark_status", lambda: "mitigation")
+    monkeypatch.setattr(alert_oracle, "time", _FakeClock())
+
+    agent = SimpleNamespace(
+        async_tools=[],
+        callback=SimpleNamespace(usage_metadata={"test": dict(input_tokens=1, output_tokens=1, total_tokens=2)}),
+    )
+    state = SimpleNamespace(values=dict(num_steps=1, submitted=True, executed_commands=["a repair"]))
+    attempt = AsyncMock(return_value=(agent, state, []))
+    retry = AsyncMock(return_value=(agent, state, []))
+    undo = AsyncMock(return_value=SimpleNamespace(steps=1, rollback_stack=[]))
+    submit = AsyncMock()
+    monkeypatch.setattr(driver, "mitigation_agent_single_run", attempt)
+    monkeypatch.setattr(driver, "mitigation_agent_retry_run", retry)
+    monkeypatch.setattr(driver, "generate_run_summary", lambda *_: "retry")
+    monkeypatch.setattr(driver, "perform_rollback", undo)
+    monkeypatch.setattr(driver, "manual_submit_tool", submit)
+
+    def firing(namespace, **kwargs):
+        labels = {"namespace": namespace, "alertname": "HighRequestRate", "service_name": "frontend"}
+        return [{"labels": labels, "value": "196" if retry.await_count else first_rate}]
+
+    monkeypatch.setattr(alert_oracle, "firing_alerts", firing)
+    stats, _, _ = asyncio.run(driver.mitigation_task_main("test diagnosis"))
+    attempt.assert_awaited_once()
+    assert undo.await_count == retry.await_count == rollbacks
+    submit.assert_awaited_once_with("", stage="mitigation")
+    assert "Oracle error" not in str(stats["oracle_results"])
+
+
 @pytest.mark.parametrize("outcomes", [(False, None), (None, False)])
 def test_known_failure_takes_precedence_over_unavailable_check(outcomes):
     oracles = [
@@ -348,9 +399,16 @@ def test_inconclusive_or_exhausted_oracle_submits_without_rollback(
         return original_read_text(path, *args, **kwargs)
 
     monkeypatch.setattr(module.Path, "read_text", fake_read_text)
-    monkeypatch.setattr(module, "get_app_info", lambda: {"app_name": "App", "descriptions": "desc", "namespace": "app"})
+    baseline = {"namespace": "app", "alerts": [], "request_rates": {"frontend": [390] * 3}}
+    monkeypatch.setattr(
+        module,
+        "get_app_info",
+        lambda: {"app_name": "App", "descriptions": "desc", "namespace": "app", "alert_baseline": baseline},
+    )
+    observed_rates = []
 
-    def fake_validate(_, **kwargs):
+    def fake_validate(oracles, **kwargs):
+        observed_rates.append(oracles[1].request_rates)
         if oracle_error:
             raise ConnectionError("unavailable")
         if budget_exhausted:
@@ -382,3 +440,4 @@ def test_inconclusive_or_exhausted_oracle_submits_without_rollback(
     monkeypatch.setattr(module, "perform_rollback", fake_rollback)
     asyncio.run(module.mitigation_task_main("diagnosis"))
     assert calls == ["agent", "submit"]
+    assert observed_rates == [baseline["request_rates"]]

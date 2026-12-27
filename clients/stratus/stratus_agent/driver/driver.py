@@ -11,9 +11,6 @@ import asyncio  # noqa: E402
 import contextlib  # noqa: E402
 import json  # noqa: E402
 import time  # noqa: E402
-
-# for parsing return values from benchmark app info as python dict
-from ast import literal_eval  # noqa: E402
 from datetime import datetime  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -246,13 +243,9 @@ def get_app_info():
     ltc = LanggraphToolConfig()
     url = ltc.benchmark_app_info_url
     try:
-        response = requests.get(url)
-        logger.debug(f"Agent gets response: status: {response.status_code}, text: {response.text}")
-        app_info_str = str(response.text)
-        logger.debug(f"App info as str: {app_info_str} ")
-        app_info = literal_eval(app_info_str)
-        logger.debug(f"App info: {app_info}")
-        return app_info
+        response = requests.get(url, timeout=15)
+        response.raise_for_status()
+        return response.json()
     except Exception as e:
         logger.error(f"[get_app_info] HTTP submission failed: {e}")
         return "error"
@@ -477,7 +470,7 @@ async def mitigation_task_main(diagnosis_summary):
 
     logger.info(f"adding alert oracle for namespace [{app_namespace}]")
     validation_deadline = get_validation_deadline()
-    oracles.append(AlertOracle(app_namespace, deadline=validation_deadline))
+    oracles.append(AlertOracle(app_namespace, deadline=validation_deadline, baseline=app_info.get("alert_baseline")))
 
     # defining the first set of messages that all retry mode share
     first_run_initial_messages = [

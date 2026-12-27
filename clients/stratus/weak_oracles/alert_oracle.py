@@ -1,6 +1,7 @@
-import json
 import logging
+import math
 import os
+import statistics
 import subprocess
 import time
 from collections.abc import Iterable
@@ -8,6 +9,7 @@ from collections.abc import Iterable
 import requests
 
 from clients.stratus.weak_oracles.base_oracle import BaseOracle, OracleResult
+from sregym.alerts import alert_instance_key, firing_alerts
 
 logger = logging.getLogger("all.stratus.alert_oracle")
 
@@ -22,9 +24,10 @@ _BUFFER_SECONDS = 30
 # applied.
 _RESOLVE_GRACE_SECONDS = 300
 _SUBMISSION_RESERVE_SECONDS = 30
-# Normal load in both Hotel Reservation variants can exceed 50 req/s even after a correct fix.
-_HOTEL_NAMESPACES = {"hotel-reservation", "blueprint-hotel-reservation"}
-_HOTEL_EXCLUDE_ALERTS = ("HighRequestRate",)
+# The observer alerts above 50 req/s. Only discount that alert for services
+# already above the threshold, allowing headroom for normal workload jitter.
+_REQUEST_RATE_THRESHOLD = 50
+_RATE_HEADROOM = 1.5
 
 
 def get_validation_deadline() -> float | None:
@@ -59,10 +62,9 @@ def _get_benchmark_status() -> str:
 
 
 class AlertOracle(BaseOracle):
-    """Weak oracle that passes when no Prometheus alerts are firing in the namespace.
+    """Check for new alerts and sustained rate spikes relative to healthy traffic.
 
-    By default, ``HighRequestRate`` is ignored only in ``hotel-reservation`` and ``blueprint-hotel-reservation``.
-    An explicit ``exclude_alerts`` iterable replaces the default; pass an empty list to ignore none.
+    Explicit exclusions replace baseline filtering; an empty list ignores nothing.
     """
 
     def __init__(
@@ -75,6 +77,7 @@ class AlertOracle(BaseOracle):
         *,
         deadline: float | None = None,
         exclude_alerts: Iterable[str] | None = None,
+        baseline: dict | None = None,
     ):
         self.namespace = namespace
         self.sustained_silence_seconds = sustained_silence_seconds
@@ -82,9 +85,17 @@ class AlertOracle(BaseOracle):
         self.buffer_seconds = buffer_seconds
         self.resolve_grace_seconds = resolve_grace_seconds
         self.deadline = deadline
-        if exclude_alerts is None:
-            exclude_alerts = _HOTEL_EXCLUDE_ALERTS if namespace in _HOTEL_NAMESPACES else ()
-        self.exclude_alerts = set(exclude_alerts)
+        self.exclude_alerts = set(exclude_alerts) if exclude_alerts is not None else None
+        if not isinstance(baseline, dict) or baseline.get("namespace") != namespace:
+            baseline = {}
+        alerts = baseline.get("alerts")
+        self.baseline_alerts = {
+            alert_instance_key(labels)
+            for labels in (alerts if isinstance(alerts, list) else [])
+            if isinstance(labels, dict) and all(isinstance(v, str) for v in labels.values())
+        }
+        rates = baseline.get("request_rates")
+        self.request_rates = rates if isinstance(rates, dict) else {}
 
     def _wait(self, seconds: float) -> bool:
         """Wait only within the validation budget; leave the submission reserve intact."""
@@ -95,52 +106,45 @@ class AlertOracle(BaseOracle):
 
     def _query_firing_alerts(self) -> list[dict] | None:
         """Return firing alerts, or None when Prometheus cannot be checked."""
-        # The filtered Kubernetes proxy blocks Service proxy subresources. Exec
-        # into Prometheus instead, as the conductor's AlertOracle already does.
-        cmd = [
-            "kubectl",
-            "exec",
-            "-n",
-            "observe",
-            "deploy/prometheus-server",
-            "-c",
-            "prometheus-server",
-            "--",
-            "wget",
-            "-qO-",
-            "http://localhost:9090/api/v1/alerts",
-        ]
-        try:
-            timeout = 15
-            if self.deadline is not None:
-                timeout = min(timeout, self.deadline - time.monotonic())
-                if timeout <= 0:
-                    return None
-            result = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
-            if result.returncode != 0:
-                logger.warning(
-                    "Failed to query Prometheus alerts: exit %s; stderr: %r", result.returncode, result.stderr
-                )
+        timeout = 15
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline - time.monotonic())
+            if timeout <= 0:
                 return None
-            payload = json.loads(result.stdout)
-            alerts = payload["data"]["alerts"]
-            if payload.get("status") != "success" or not isinstance(alerts, list):
-                raise ValueError("Unexpected Prometheus alerts response")
-            firing = []
-            for alert in alerts:
-                labels = alert["labels"]
-                if not isinstance(labels, dict):
-                    raise ValueError("Unexpected Prometheus alert labels")
-                if alert["state"] != "firing" or labels.get("namespace") != self.namespace:
-                    continue
-                if labels.get("alertname") in self.exclude_alerts:
-                    continue
-                firing.append(alert)
-        except (subprocess.TimeoutExpired, json.JSONDecodeError, KeyError, TypeError, ValueError, OSError) as exc:
+        try:
+            return firing_alerts(self.namespace, timeout=timeout)
+        except (subprocess.SubprocessError, KeyError, TypeError, ValueError, OSError) as exc:
             logger.warning("Failed to query Prometheus alerts: %s", exc)
             return None
 
-        return firing
+    def _is_regression(self, alert: dict) -> bool | None:
+        labels = alert["labels"]
+        name = labels.get("alertname")
+        if self.exclude_alerts is not None:
+            return name not in self.exclude_alerts
+        if name != "HighRequestRate":
+            return alert_instance_key(labels) not in self.baseline_alerts
+
+        # The same alert can be firing at both 390 and 5,000 req/s. Its
+        # identity alone cannot tell us whether the incident has cleared.
+        service = labels.get("service_name")
+        if not self.request_rates or not service:
+            return None
+        if service not in self.request_rates:
+            return True
+        samples = self.request_rates[service]
+        if not isinstance(samples, list) or len(samples) < 3:
+            return None
+        if not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in samples):
+            return None
+        healthy = statistics.median(samples)
+        try:
+            current = float(alert["value"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(current) or current < 0:
+            return None
+        return healthy <= _REQUEST_RATE_THRESHOLD or current > healthy * _RATE_HEADROOM
 
     def validate(self) -> OracleResult:
         logger.info(f"Waiting {self.buffer_seconds}s before checking alerts...")
@@ -159,9 +163,11 @@ class AlertOracle(BaseOracle):
                 logger.info(f"[AlertOracle] Benchmark is '{status}', stopping alert polling.")
                 return OracleResult(success=None, issues=[f"Benchmark is {status}; alerts were not fully checked"])
 
-            firing = self._query_firing_alerts()
-            if firing is None:
+            alerts = self._query_firing_alerts()
+            if alerts is None:
                 return OracleResult(success=None, issues=["Could not query Prometheus alerts"])
+            checks = [(alert, self._is_regression(alert)) for alert in alerts]
+            firing = [alert for alert, regressed in checks if regressed]
             now = time.monotonic()
             if self.deadline is not None and now >= self.deadline:
                 return budget_exhausted
@@ -177,17 +183,22 @@ class AlertOracle(BaseOracle):
                     return OracleResult(success=False, issues=[f"Firing alerts: {last_names}"])
                 logger.info(f"Firing alerts in {self.namespace}: {last_names} (waiting for them to resolve)")
                 silence_start = None
+            elif any(regressed is None for _, regressed in checks):
+                # Keep watching for definite failures, but do not treat an
+                # unmeasured interval as evidence of sustained recovery.
+                silence_start = None
+                if now - start >= self.sustained_silence_seconds:
+                    return OracleResult(success=None, issues=["No reliable request rate baseline"])
             else:
                 if silence_start is None:
                     silence_start = now
-                remaining = self.sustained_silence_seconds - (now - silence_start)
-                if remaining <= 0:
+                if now - silence_start >= self.sustained_silence_seconds:
                     break
 
             if not self._wait(self.poll_interval_seconds):
                 return budget_exhausted
 
         logger.info(
-            f"[AlertOracle] PASS — no firing alerts detected in namespace '{self.namespace}' for {self.sustained_silence_seconds}s"
+            f"[AlertOracle] PASS — no new or worsened alerts in namespace '{self.namespace}' for {self.sustained_silence_seconds}s"
         )
         return OracleResult(success=True, issues=[])

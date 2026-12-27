@@ -1,5 +1,6 @@
 agents:
   - name: stratus
+    alert_baseline: true
     kickoff_command: python -m clients.stratus.stratus_agent.driver.driver
     kickoff_workdir: .
     kickoff_env: null

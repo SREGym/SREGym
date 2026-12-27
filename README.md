@@ -231,6 +231,27 @@ phase, so a slow diagnosis otherwise eats into mitigation's share.
 Naming a stage the problem has no oracle for is an error rather than a silent skip, so
 a typo cannot produce a run that reports success having measured nothing.
 
+#### Stratus mitigation checks
+
+Before injecting a fault, SREGym records which alerts are already firing and the
+normal request rate per service. Stratus uses this snapshot to decide whether to
+retry a repair. It ignores unchanged alert instances, but still checks a firing
+`HighRequestRate` if the service was normally below the alert threshold or its
+rate has risen above 1.5 times its healthy median. Missing rate data alone does
+not trigger a rollback. The problem's own oracle still grades the submission.
+
+This adds up to 120 seconds of healthy traffic **before the agent clock starts**
+for runs with a mitigation stage and a default workload. Longer problem baselines
+are reused. An explicit `--baseline` takes precedence; below 120 seconds the
+snapshot is skipped. Diagnosis-only runs are unchanged.
+
+Other agents with cluster access can opt in with `alert_baseline: true` in
+`agents.yaml`. During mitigation, `GET /get_app` then includes an optional
+`alert_baseline` with the namespace, firing alert labels and per-service request
+rate samples in requests/sec. Stratus requires at least three valid samples
+and evidence of traffic in the namespace. An idle or warming-up collector
+does not establish a healthy request rate.
+
 #### Container Isolation
 
 Agents always run in isolated Docker containers, preventing access to SREGym internals like problem definitions and grading logic. The image is built automatically on first run.

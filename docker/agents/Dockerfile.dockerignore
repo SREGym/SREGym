@@ -9,6 +9,7 @@
 !sregym/
 !sregym/__init__.py
 !sregym/paths.py
+!sregym/alerts.py
 !sregym/service/
 !sregym/service/__init__.py
 !sregym/service/kubectl.py
