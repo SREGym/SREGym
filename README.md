@@ -379,12 +379,14 @@ uv run main.py --agent cursor --model auto --judge-backend codex --judge-model g
 
 | Judge backend | Credentials |
 | --- | --- |
-| `codex` | Subscription login in `$CODEX_HOME/auth.json`, default `~/.codex/auth.json` |
+| `codex` | Subscription login in `$CODEX_HOME/auth.json`; defaults to `~/.codex/auth.json` only when `CODEX_HOME` is unset |
 | `claudecode` | `CLAUDE_CODE_OAUTH_TOKEN` |
 | `copilot` | `COPILOT_GITHUB_TOKEN` |
 | `cursor` | `CURSOR_API_KEY` |
 
 Set `--judge-model` to a model supported by the selected CLI.
+
+The Codex agent and judge use the same host profile. A blank `CODEX_HOME` or an empty profile directory disables the saved login. The agent can then use `OPENAI_API_KEY`, but `--judge-backend codex` still requires a subscription login.
 
 For Copilot, use `export COPILOT_GITHUB_TOKEN="$(gh auth token)"` to reuse an existing GitHub CLI OAuth login.
 

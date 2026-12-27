@@ -1,18 +1,18 @@
 """Own the optional CLI judge for one benchmark invocation."""
 
 import contextlib
-import json
 import logging
 import os
 import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from urllib.request import ProxyHandler, build_opener
 
 from sregym.agent_registry import get_agent, registry_path
+from sregym.codex_auth import read_codex_auth
 from sregym.service.container_runner import ContainerConfig, ContainerRunner, ExecInput
 from sregym.service.internet_policy import InternetPolicy
 
@@ -27,20 +27,19 @@ AUTH_VARIABLES = {
 }
 
 
-def _subscription_environment(backend: str) -> dict[str, str]:
+def _subscription_environment(backend: str, env: Mapping[str, str]) -> dict[str, str]:
     if backend == "codex":
-        auth = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
-        try:
-            data = json.loads(auth.read_text()) if not auth.is_symlink() else {}
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict) or not data.get("tokens"):
-            raise ValueError(f"Codex subscription credentials are required at {auth}, as for Codex agent runs")
+        auth = read_codex_auth(env)
+        if not auth.uses_subscription or not auth.has_credentials:
+            raise ValueError(
+                "Codex subscription credentials are required. Set CODEX_HOME to a logged-in profile "
+                "or unset it to use ~/.codex."
+            )
         return {}
     variable = AUTH_VARIABLES[backend]
-    if not os.environ.get(variable):
+    if not env.get(variable):
         raise ValueError(f"{variable} is required for the {backend} judge, as for {backend} agent runs")
-    return {variable: os.environ[variable]}
+    return {variable: env[variable]}
 
 
 def _wait_for_bridge(proc: subprocess.Popen, container: str, log_path: Path) -> str:
@@ -79,7 +78,7 @@ def managed_judge_backend(backend: str = "api", *, force_build: bool = False) ->
     if backend not in JUDGE_BACKENDS:
         raise ValueError(f"Unknown judge backend: {backend}")
 
-    env = _subscription_environment(backend)
+    env = _subscription_environment(backend, os.environ)
     repo_root = Path(__file__).resolve().parents[2]
     registration = get_agent(backend, registry_path(repo_root))
     if registration is None or not registration.install_script:
