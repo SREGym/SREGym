@@ -120,13 +120,19 @@ class NonExistentStorageClassMitigationOracle(Oracle):
         pvc_shows_bad = any(
             pvc.get("storageClassName") == self.BAD_STORAGE_CLASS for pvc in pvc_pd + pvc_tikv
         )
-        any_pending = any(pvc.get("phase") == "Pending" for pvc in pvc_pd + pvc_tikv)
+        all_pvcs = pvc_pd + pvc_tikv
+        any_pending = any(pvc.get("phase") == "Pending" for pvc in all_pvcs)
+        unbound_pvcs = [
+            pvc.get("name") or "<unknown>"
+            for pvc in all_pvcs
+            if pvc.get("phase") != "Bound"
+        ]
         fault_applied = cr_has_bad or pvc_shows_bad
-        success = not fault_applied and not any_pending and pod_readiness["success"]
+        success = not fault_applied and not unbound_pvcs and pod_readiness["success"]
 
         print(
             "Storage recovery state: "
-            f"fault_applied={fault_applied}, any_pvc_pending={any_pending}, "
+            f"fault_applied={fault_applied}, unbound_pvcs={unbound_pvcs}, "
             f"components_ready={pod_readiness['success']}"
         )
         return {
@@ -135,6 +141,7 @@ class NonExistentStorageClassMitigationOracle(Oracle):
             "pvc_pd": pvc_pd,
             "pvc_tikv": pvc_tikv,
             "any_pvc_pending": any_pending,
+            "unbound_pvcs": unbound_pvcs,
             "pod_readiness": pod_readiness,
             "events_tail": events_tail[-2000:],
             "fault_applied": fault_applied,
