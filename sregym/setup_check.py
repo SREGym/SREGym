@@ -36,7 +36,9 @@ from enum import StrEnum
 from pathlib import Path
 
 from clients.harness.bedrock import is_bedrock_model
+from clients.opencode.opencode_agent import PROVIDER_ENV_VARS
 from sregym.profile import SVELTE
+from sregym.service.provider_endpoints import codex_auth, is_bedrock_profile, opencode_provider, uses_agent_api
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -100,8 +102,6 @@ NETWORK_TIMEOUT_S = 5
 # many of them during a deploy, and some will time out.
 SLOW_DNS_S = 1.0
 
-# Agents that send model traffic to AGENT_API_BASE when it is set.
-CUSTOM_ENDPOINT_AGENTS = {"codex", "stratus", "mini-sre"}
 # Agents that need no model at all.
 MODEL_FREE_AGENTS = {"autosubmit", "debug", "demo"}
 
@@ -453,10 +453,12 @@ class SetupChecker:
             )
         policy = InternetPolicy.from_mode("filtered", agent_name=reg.name, model_id=self.options.model)
         try:
-            rules = provider_endpoint_rules(policy, self.env, codex_subscription_auth=_codex_logged_in(self.env))
+            rules = provider_endpoint_rules(
+                policy, self.env, codex_subscription_auth=_codex_subscription(reg.name, self.env)
+            )
         except ValueError as exc:
             return CheckResult(name, Status.FAIL, str(exc), "Set AGENT_API_BASE or use --internet-access open")
-        hosts = sorted({getattr(r, "host", str(r)) for r in rules})
+        hosts = sorted({_endpoint_label(r.host, r.port) for r in rules})
         return CheckResult(name, Status.OK, "agent may reach: " + (", ".join(hosts) or "local services only"))
 
     def _check_agent_credentials(self) -> CheckResult:
@@ -474,23 +476,48 @@ class SetupChecker:
                 f"{model} needs AGENT_API_BASE",
                 "export AGENT_API_BASE=http://localhost:11434/v1 (your local model server)",
             )
-        if self.env.get("AGENT_API_BASE") and _uses_custom_endpoint(agent, model):
-            if self.env.get("AGENT_API_KEY"):
-                return CheckResult(name, Status.OK, f"AGENT_API_KEY set for {self.env['AGENT_API_BASE']}")
+        if agent == "opencode":
+            try:
+                provider = opencode_provider(model)
+            except ValueError as exc:
+                return CheckResult(name, Status.FAIL, str(exc))
+            if provider == "amazon-bedrock":
+                return _aws_credentials(name, model, self.env)
+            keys = PROVIDER_ENV_VARS[provider]
+            if not keys:
+                return CheckResult(name, Status.OK, f"{provider} does not require a key")
+            if provider == "azure" and not self.env.get("AZURE_RESOURCE_NAME"):
+                return CheckResult(name, Status.FAIL, "Azure needs AZURE_RESOURCE_NAME")
+            # Project, region and feature flags are configuration, not credentials.
+            credentials = [key for key in keys if key.endswith(("_KEY", "_TOKEN", "_CREDENTIALS"))]
+            if not any(self.env.get(key, "").strip() for key in credentials):
+                return CheckResult(name, Status.FAIL, f"{model} needs {' or '.join(credentials)}")
+            return CheckResult(name, Status.OK, f"OpenCode credentials found for {provider}")
+        if agent == "copilot" and self.env.get("COPILOT_PROVIDER_BASE_URL", "").strip():
+            if self.env.get("COPILOT_PROVIDER_API_KEY", "").strip():
+                return CheckResult(name, Status.OK, "COPILOT_PROVIDER_API_KEY is set")
+            return CheckResult(name, Status.WARN, "Copilot endpoint configured without a key (local servers only)")
+        if self.env.get("AGENT_API_BASE", "").strip() and uses_agent_api(agent, model):
+            if self.env.get("AGENT_API_KEY", "").strip():
+                return CheckResult(name, Status.OK, "AGENT_API_KEY set for the configured agent endpoint")
+            if agent in {"stratus", "mini-sre"} and model.startswith(("ollama/", "ollama_chat/")):
+                return CheckResult(name, Status.OK, "Ollama endpoint configured (no key needed)")
             return CheckResult(
                 name, Status.FAIL, "AGENT_API_BASE is set but AGENT_API_KEY is not", "export AGENT_API_KEY=..."
             )
         if agent in {"claudecode", "codex"} and is_bedrock_model(model):
             return _aws_credentials(name, model, self.env)
-        if agent == "codex" and _codex_logged_in(self.env):
-            return CheckResult(name, Status.OK, "Codex subscription login found")
+        if agent == "codex" and (login := codex_auth(self.env)):
+            method = "subscription login" if login.subscription else "stored API key"
+            return CheckResult(name, Status.OK, f"Codex {method} found")
         if agent in SUBSCRIPTION_CREDENTIALS:
             names = SUBSCRIPTION_CREDENTIALS[agent]
             if any(self.env.get(v) for v in names):
                 return CheckResult(name, Status.OK, f"{next(v for v in names if self.env.get(v))} is set")
             fix = "codex login" if agent == "codex" else "export " + " or ".join(names)
             return CheckResult(name, Status.FAIL, f"no credentials found for '{agent}'", fix)
-        return _litellm_credentials(name, model, self.env)
+        key = self.env.get("AGENT_API_KEY") if uses_agent_api(agent, model) else None
+        return _litellm_credentials(name, model, self.env, key)
 
     def check_judge(self) -> CheckResult:
         name = "Judge"
@@ -529,13 +556,13 @@ class SetupChecker:
             key = key or "dummy"
             judge_model = f"openai/{judge_model.split('/', 1)[1]}"
         if base:
-            if not key:
+            if not key and not judge_model.startswith(("ollama/", "ollama_chat/")):
                 return CheckResult(
                     name, Status.FAIL, f"judge endpoint {base} has no API key", "export JUDGE_API_KEY=..."
                 )
             source = f"{judge_model} via {base}"
         else:
-            creds = _litellm_credentials(name, judge_model, env)
+            creds = _litellm_credentials(name, judge_model, env, key)
             if creds.status == Status.FAIL:
                 return creds
             source = judge_model
@@ -750,7 +777,9 @@ class SetupChecker:
         # applies in open mode too, where the agent calls the same API without a filter.
         policy = InternetPolicy.from_mode("filtered", agent_name=reg.name, model_id=self.options.model)
         try:
-            rules = provider_endpoint_rules(policy, self.env, codex_subscription_auth=_codex_logged_in(self.env))
+            rules = provider_endpoint_rules(
+                policy, self.env, codex_subscription_auth=_codex_subscription(reg.name, self.env)
+            )
         except ValueError:
             return hosts  # unknown provider: reported by the allowlist check
         # Keep each rule's port: a custom AGENT_API_BASE such as http://localhost:8080/v1 is not on 443.
@@ -806,10 +835,6 @@ def _known_problem_ids() -> list[str]:
 def _is_opencode_local_model(agent: str, model: str) -> bool:
     """Same rule as main._is_opencode_local_model()."""
     return agent == "opencode" and model.startswith("local/")
-
-
-def _uses_custom_endpoint(agent: str, model: str) -> bool:
-    return agent in CUSTOM_ENDPOINT_AGENTS or (agent == "opencode" and model.startswith("local/"))
 
 
 def _first_line(text: str) -> str:
@@ -878,13 +903,9 @@ def _satisfies(version: str, specifier: str) -> bool:
         return True
 
 
-def _codex_logged_in(env: dict[str, str]) -> bool:
-    auth = Path(env.get("CODEX_HOME") or Path.home() / ".codex") / "auth.json"
-    try:
-        data = json.loads(auth.read_text())
-    except (OSError, ValueError):
-        return False
-    return isinstance(data, dict) and bool(data.get("tokens") or data.get("OPENAI_API_KEY"))
+def _codex_subscription(agent: str, env: dict[str, str]) -> bool:
+    login = codex_auth(env) if agent == "codex" else None
+    return login is not None and login.subscription
 
 
 # Runs in a child process with the environment being checked, so the lookup never touches this
@@ -935,9 +956,11 @@ def _aws_credentials(name: str, model: str, env: dict[str, str]) -> CheckResult:
     return CheckResult(name, Status.OK, f"AWS credentials ({found['method']}) for {model} in {region}")
 
 
-def _litellm_credentials(name: str, model: str, env: dict[str, str]) -> CheckResult:
-    if is_bedrock_model(model):
+def _litellm_credentials(name: str, model: str, env: dict[str, str], api_key: str | None = None) -> CheckResult:
+    if is_bedrock_model(model) or is_bedrock_profile(model):
         return _aws_credentials(name, model, env)
+    if api_key and api_key.strip():
+        return CheckResult(name, Status.OK, f"Explicit API key set for {model}")
     try:
         from unittest import mock
 

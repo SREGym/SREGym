@@ -55,6 +55,8 @@ def repo(tmp_path: Path) -> Path:
         "agents:\n"
         "  - name: stratus\n"
         "    kickoff_command: python -m clients.stratus\n"
+        "  - name: mini-sre\n"
+        "    kickoff_command: python -m clients.mini_sre.driver\n"
         "  - name: codex\n"
         "    kickoff_command: python -m clients.codex.driver\n"
         "  - name: claudecode\n"
@@ -234,6 +236,50 @@ def test_custom_base_without_key_is_a_blocker(repo):
     creds = next(r for r in results if r.name == "Agent credentials")
     assert creds.status == Status.FAIL
     assert "AGENT_API_KEY" in creds.fix
+
+
+@pytest.mark.parametrize("agent", ["stratus", "mini-sre"])
+def test_arbitrary_compatible_model_only_needs_agent_endpoint_and_key(repo, agent):
+    env = {"AGENT_API_BASE": "https://lab.example:8443/tenant/v1", "AGENT_API_KEY": "dedicated"}
+    checks = make(repo, env=env, agent=agent, model="openai/lab/experimental-v42")[0].check_agent()
+    by_name = {c.name: c for c in checks}
+    assert by_name["Agent credentials"].status == Status.OK
+    assert "lab.example:8443" in by_name["Filtered network allowlist"].detail
+
+
+def test_keyless_ollama_is_valid_for_agent_and_inherited_judge(repo):
+    env = {"AGENT_API_BASE": "http://127.0.0.1:11434"}
+    check = make(repo, agent="stratus", env=env, model="ollama_chat/qwen3")[0]
+    assert check._check_agent_credentials().status == Status.OK
+    assert check.check_judge().status == Status.OK
+
+
+def test_copilot_custom_endpoint_needs_no_github_login(repo):
+    env = {"COPILOT_PROVIDER_BASE_URL": "https://lab.example", "COPILOT_PROVIDER_API_KEY": "dedicated"}
+    check = make(repo, env=env, agent="copilot", model="experimental-v42")[0]
+    assert check._check_agent_credentials().status == Status.OK
+
+
+def test_codex_bedrock_does_not_check_unused_custom_endpoint(repo):
+    env = {**NO_IMDS, "AWS_REGION": "us-west-2", "AGENT_API_BASE": "https://lab.example", "AGENT_API_KEY": "key"}
+    check = make(repo, env=env, agent="codex", model="bedrock/us.openai.gpt-5")[0]
+    assert check._check_agent_credentials().status == Status.FAIL
+
+
+def test_codex_stored_api_key_is_not_a_subscription(repo, tmp_path):
+    (tmp_path / "auth.json").write_text('{"OPENAI_API_KEY":"stored-key"}')
+    env = {"CODEX_HOME": str(tmp_path)}
+    checks = make(repo, agent="codex", model="gpt-5", env=env)[0].check_agent()
+    by_name = {c.name: c for c in checks}
+    assert by_name["Agent credentials"].status == Status.OK
+    assert "api.openai.com" in by_name["Filtered network allowlist"].detail
+
+
+def test_agent_key_can_replace_the_default_provider_key(repo):
+    env = {"AGENT_API_KEY": "dedicated"}
+    check = make(repo, agent="stratus", model="openai/gpt-5", env=env)[0]
+    assert check._check_agent_credentials().status == Status.OK
+    assert check.check_judge().status == Status.OK
 
 
 def test_judge_inherits_agent_endpoint_like_a_run(repo):
