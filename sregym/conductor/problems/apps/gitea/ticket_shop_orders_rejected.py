@@ -191,6 +191,10 @@ class GiteaTicketShopOrdersRejected(Problem):
 
     def __init__(self):
         super().__init__(app=GiteaShopReleases())
+        self.app.description += (
+            " Restore correct prices and order totals. Routine Gitea maintenance must leave in-flight release"
+            " work able to finish, with dependent jobs and failure handling running only when appropriate."
+        )
         self.kubectl = self.app.kubectl
         self.faulty_service = "gitea"
         self.propagation_duration_s = 1200

@@ -9,7 +9,9 @@ from sregym.service.apps.saleor.application import Saleor
 
 def test_cleanup_runs_support_and_application_cleanup_once():
     application_cleanup = Mock()
-    app = SimpleNamespace(namespace="saleor", cleanup=application_cleanup, create_workload=Mock())
+    app = SimpleNamespace(
+        namespace="saleor", description="Saleor.", cleanup=application_cleanup, create_workload=Mock()
+    )
     module = "sregym.conductor.problems.priority_preemption_cascade"
     with (
         patch("sregym.conductor.problems.apps.saleor.resources.make_app", return_value=app),
@@ -43,7 +45,7 @@ def test_saleor_priority_preemption_sets_liveness_threshold_and_timeout():
 
 
 def test_saleor_priority_preemption_configures_180s_window_and_baseline():
-    app = SimpleNamespace(namespace="saleor", cleanup=Mock(), create_workload=Mock())
+    app = SimpleNamespace(namespace="saleor", description="Saleor.", cleanup=Mock(), create_workload=Mock())
     cascade_mod = "sregym.conductor.problems.priority_preemption_cascade"
     env_mod = "sregym.conductor.problems.environment"
     saleor_mod = "sregym.conductor.problems.apps.saleor.resources"
@@ -63,6 +65,8 @@ def test_saleor_priority_preemption_configures_180s_window_and_baseline():
         problem = PriorityPreemptionCascadeSaleor()
 
     assert problem.baseline_duration_s == 180
+    assert problem.app.description.startswith("Saleor. ")
+    assert "without reducing those requests" in problem.app.description
     assert problem.mitigation_oracle.oracles["app_health"].window_s == 180.0
 
 
@@ -80,7 +84,7 @@ def test_the_ground_truth_does_not_claim_an_outage_the_replica_count_prevents():
     assert values["saleor"]["api"]["replicaCount"] > 1
 
     captured = Mock()
-    app = SimpleNamespace(namespace="saleor", cleanup=Mock(), create_workload=Mock())
+    app = SimpleNamespace(namespace="saleor", description="Saleor.", cleanup=Mock(), create_workload=Mock())
     module = "sregym.conductor.problems.priority_preemption_cascade"
     with (
         patch("sregym.conductor.problems.apps.saleor.resources.make_app", return_value=app),

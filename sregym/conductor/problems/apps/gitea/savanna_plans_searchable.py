@@ -191,6 +191,11 @@ class GiteaSavannaPlansSearchable(Problem):
 
     def __init__(self):
         super().__init__(app=GiteaHelpCenterApplication())
+        self.app.description += (
+            " Search must respect each organization's current visibility, including future changes during busy"
+            " periods. Keep public reports searchable, including new ones, and preserve the restricted records"
+            " and their owners' access settings."
+        )
         self.kubectl = self.app.kubectl
         self.faulty_service = "gitea"
         self.propagation_duration_s = 1200

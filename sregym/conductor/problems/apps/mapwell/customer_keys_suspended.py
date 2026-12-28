@@ -232,6 +232,11 @@ class MapwellCustomerKeysSuspended(Problem):
 
     def __init__(self):
         super().__init__(app=MapwellApplication())
+        self.app.description += (
+            " Enforce each customer's actual quota on the original keys, including after restarts and new signups."
+            " Preserve recorded measurements and reconcile any reconstructed usage with independent request"
+            " records. Keep closed accounts closed and existing plans unchanged."
+        )
         self.propagation_duration_s = self.AGEING_S
         self.incident = None
         self.events = []

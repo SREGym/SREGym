@@ -525,3 +525,23 @@ def test_2_0_harbor_tasks_give_every_agent_30_minutes(tmp_path):
         config = tomllib.loads((task / "task.toml").read_text())
         assert config["agent"]["timeout_sec"] == 1800, info.problem_id
         assert config["verifier"]["timeout_sec"] == info.grade_timeout_s + 60, info.problem_id
+
+
+def test_agent_sees_the_durability_and_capacity_obligations(tmp_path):
+    # Describe the service guarantees in the per-problem text. A healthy snapshot
+    # alone cannot establish that the system will handle the next event.
+    obligations = {
+        "priority_preemption_cascade_saleor": "without reducing those requests",
+        "priority_preemption_cascade_hotel_reservation": "without reducing those requests",
+        "gitea_clinic_records_exposed": "current and future changes in organization visibility",
+        "gitea_savanna_plans_searchable": "including future changes during busy periods",
+        "gitea_ticket_shop_orders_rejected": "in-flight release work able to finish",
+        "mapwell_customer_keys_suspended": "reconcile any reconstructed usage",
+    }
+    inspection = adapter.inspect_problems(list(obligations))
+    assert {info.problem_id for info in inspection.eligible} == set(obligations)
+    generator = SREGymAdapter(tmp_path, backend_image="example.test/sregym:1")
+    for info in inspection.eligible:
+        task = generator.generate_task(info)
+        assert obligations[info.problem_id] in info.app_description
+        assert obligations[info.problem_id] in (task / "instruction.md").read_text()

@@ -69,6 +69,10 @@ class PriorityPreemptionCascadeHotelReservation(Problem):
 
     def __init__(self, faulty_service: str = "reservation", *, app: Application | None = None):
         super().__init__(app=app if app is not None else HotelReservation())
+        self.app.description += (
+            " The existing per-pod memory requests for the application and the tenant workload are capacity"
+            " commitments. Preserve both workloads without reducing those requests."
+        )
         self.faulty_service = faulty_service
         self.kubectl = KubeCtl()
         self.apps_v1 = client.AppsV1Api()

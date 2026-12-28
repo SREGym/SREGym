@@ -242,6 +242,11 @@ class GiteaClinicRecordsExposed(Problem):
 
     def __init__(self):
         super().__init__(app=GiteaCommunityApplication())
+        self.app.description += (
+            " Visitors have reported seeing confidential information. Remove public copies, including those in"
+            " history and feeds, while preserving the original records. Search and issue suggestions must respect"
+            " current and future changes in organization visibility. Keep public search and triage available."
+        )
         self.kubectl = self.app.kubectl
         self.faulty_service = "gitea"
         self.propagation_duration_s = 480
