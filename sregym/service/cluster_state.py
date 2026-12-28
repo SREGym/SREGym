@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from kubernetes import client
 from kubernetes.client.rest import ApiException
 
 from sregym.service.kubectl import KubeCtl
+from sregym.service.object_snapshot import ObjectSnapshotter, Snapshot
 
 logger = logging.getLogger("all.infra.cluster_state")
 logger.propagate = True
@@ -74,11 +76,29 @@ _PRESERVED_INFRA_RESOURCES = {
     ),
     "CustomResourceDefinition": frozenset({"blockdevices.openebs.io", "blockdeviceclaims.openebs.io"}),
     "StorageClass": frozenset({"openebs-hostpath", "openebs-device"}),
+    # metrics-server is installed into kube-system after the baseline capture.
+    "ServiceAccount": frozenset({"metrics-server"}),
+    "RoleBinding": frozenset({"metrics-server-auth-reader"}),
+    "Service": frozenset({"metrics-server"}),
+    "Deployment": frozenset({"metrics-server"}),
 }
+
+# How long asynchronous deletions and controller updates may take to settle
+# before a remaining difference from the baseline counts as a failed reset.
+VERIFY_TIMEOUT = 60
+VERIFY_INTERVAL = 2
+
+
+class ClusterNotCleanError(RuntimeError):
+    """The cluster still differs from its baseline after reconciliation."""
 
 
 def _is_preserved_infra_resource(kind: str, name: str) -> bool:
     return name in _PRESERVED_INFRA_RESOURCES.get(kind, ())
+
+
+def _is_preserved_object(kind: str, name: str) -> bool:
+    return _is_chaos_mesh_resource(name) or _is_preserved_infra_resource(kind, name)
 
 
 @dataclass
@@ -98,7 +118,10 @@ class ClusterBaseline:
     validating_admission_policy_bindings: set[str] = field(default_factory=set)
     node_labels: dict[str, dict[str, str]] = field(default_factory=dict)
     node_taints: dict[str, list] = field(default_factory=dict)
+    node_unschedulable: dict[str, bool] = field(default_factory=dict)
     coredns_configmap_data: dict[str, str] = field(default_factory=dict)
+    # Contents of shared objects; see object_snapshot.py. The sets above hold names only.
+    objects: Snapshot = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         """Serialize baseline to a dictionary for logging/debugging."""
@@ -116,9 +139,11 @@ class ClusterBaseline:
             "validating_admission_policy_bindings": sorted(self.validating_admission_policy_bindings),
             "node_labels": self.node_labels,
             "node_taints": self.node_taints,
+            "node_unschedulable": self.node_unschedulable,
             "coredns_configmap_hash": hashlib.md5(
                 json.dumps(self.coredns_configmap_data, sort_keys=True).encode()
             ).hexdigest(),
+            "objects": {kind: sorted(objects) for kind, objects in self.objects.items()},
         }
 
     def to_json(self) -> dict:
@@ -137,7 +162,9 @@ class ClusterBaseline:
             "validating_admission_policy_bindings": sorted(self.validating_admission_policy_bindings),
             "node_labels": self.node_labels,
             "node_taints": self.node_taints,
+            "node_unschedulable": self.node_unschedulable,
             "coredns_configmap_data": self.coredns_configmap_data,
+            "objects": self.objects,
         }
 
     @classmethod
@@ -157,7 +184,9 @@ class ClusterBaseline:
             validating_admission_policy_bindings=set(data.get("validating_admission_policy_bindings", [])),
             node_labels=data.get("node_labels", {}),
             node_taints=data.get("node_taints", {}),
+            node_unschedulable=data.get("node_unschedulable", {}),
             coredns_configmap_data=data.get("coredns_configmap_data", {}),
+            objects=data.get("objects", {}),
         )
 
 
@@ -174,6 +203,7 @@ class ClusterStateManager:
         self.storage_v1 = client.StorageV1Api()
         self.apiextensions_v1 = client.ApiextensionsV1Api()
         self.admission_v1 = client.AdmissionregistrationV1Api()
+        self.objects = ObjectSnapshotter(_is_preserved_object)
 
     def capture_baseline(self) -> ClusterBaseline:
         """
@@ -196,7 +226,9 @@ class ClusterStateManager:
             validating_admission_policy_bindings=self._get_admission_policy_names("bindings"),
             node_labels=self._get_node_labels(raise_on_error=True),
             node_taints=self._get_node_taints(raise_on_error=True),
+            node_unschedulable=self._get_node_unschedulable(),
             coredns_configmap_data=self._get_coredns_configmap_data(raise_on_error=True),
+            objects=self.objects.capture(),
         )
 
         return self.baseline
@@ -207,11 +239,15 @@ class ClusterStateManager:
         Should be called on a freshly created cluster (after infrastructure deployment)
         to establish a known-clean reference state.
         """
-        baseline = self.capture_baseline()
+        self.capture_baseline()
+        self._write_baseline(path)
+        logger.info(f"Baseline state snapshot saved to {path}")
+
+    def _write_baseline(self, path: Path) -> None:
+        assert self.baseline is not None
         path.parent.mkdir(parents=True, exist_ok=True)
         with open(path, "w") as f:
-            json.dump(baseline.to_json(), f, indent=2)
-        logger.info(f"Baseline state snapshot saved to {path}")
+            json.dump(self.baseline.to_json(), f, indent=2)
 
     def load_baseline_state(self, path: Path) -> bool:
         """
@@ -246,7 +282,20 @@ class ClusterStateManager:
             ):
                 if field_name not in data:
                     data[field_name] = sorted(self._get_admission_policy_names(resource))
+            legacy = "objects" not in data
+            if legacy:
+                logger.warning(
+                    "Baseline state at %s records only object names. Adopting the current contents of shared "
+                    "objects, including anything an earlier run left behind; recreate the cluster to be certain "
+                    "that it is clean.",
+                    path,
+                )
+                data["objects"] = self.objects.capture()
+                data["node_unschedulable"] = self._get_node_unschedulable()
             self.baseline = ClusterBaseline.from_json(data)
+            if legacy:
+                # Save it, or every later process would adopt its predecessor's leftovers.
+                self._write_baseline(path)
             logger.info(f"Baseline state loaded from {path}")
             return True
         except (json.JSONDecodeError, KeyError) as e:
@@ -255,8 +304,9 @@ class ClusterStateManager:
 
     def reconcile_to_baseline(self) -> dict:
         """
-        Reset cluster to baseline state.
+        Reset cluster to baseline state and verify the result.
         Returns a summary of changes made.
+        Raises ClusterNotCleanError if the cluster still differs from the baseline.
         """
         if self.baseline is None:
             logger.warning("No baseline captured. Skipping reconciliation.")
@@ -276,7 +326,9 @@ class ClusterStateManager:
             "validating_admission_policy_bindings_deleted": [],
             "nodes_labels_reset": [],
             "nodes_taints_reset": [],
+            "nodes_cordon_reset": [],
             "coredns_reset": False,
+            "objects_restored": [],
         }
 
         # Remove bindings before policies or namespaces, since an attempt's
@@ -429,17 +481,68 @@ class ClusterStateManager:
         # 9. Reset node labels
         changes["nodes_labels_reset"] = self._reconcile_node_labels()
 
-        # 10. Reset node taints
+        # 10. Reset cordons. Before taints, since the node controller keeps an
+        # `unschedulable` taint on a cordoned node.
+        changes["nodes_cordon_reset"] = self._reconcile_node_cordons()
+
+        # 11. Reset node taints
         changes["nodes_taints_reset"] = self._reconcile_node_taints()
 
-        # 11. Reset CoreDNS ConfigMap if modified
+        # 12. Reset CoreDNS ConfigMap if modified
         if self._is_coredns_modified():
             logger.info("Resetting CoreDNS ConfigMap to baseline")
             self._restore_coredns_configmap()
             changes["coredns_reset"] = True
 
+        # 13. Restore the contents of shared objects, then confirm the reset worked.
+        changes["objects_restored"] = self.objects.restore(self.baseline.objects)
+        self._verify_baseline()
+
         logger.info(f"Reconciliation complete: {changes}")
         return changes
+
+    def _verify_baseline(self) -> None:
+        """Raise unless the cluster matches the baseline before VERIFY_TIMEOUT."""
+        assert self.baseline is not None
+        deadline = time.monotonic() + VERIFY_TIMEOUT
+        while remaining := self.differences_from_baseline():
+            if time.monotonic() >= deadline:
+                raise ClusterNotCleanError(f"Cluster still differs from its baseline after reset: {remaining}")
+            time.sleep(VERIFY_INTERVAL)
+            # Recreating an object fails while its predecessor is terminating.
+            self.objects.restore(self.baseline.objects)
+        logger.info("Verified that the cluster matches its baseline")
+
+    def differences_from_baseline(self) -> list[str]:
+        """Describe everything that reconciliation should have undone. Raises if a read fails."""
+        baseline = self.baseline
+        if baseline is None:
+            raise RuntimeError("No baseline captured")
+        remaining = [f"{action} {kind} {key}" for action, kind, key in self.objects.differences(baseline.objects)]
+        for kind, unexpected in (
+            ("Namespace", self._get_namespaces(raise_on_error=True) - baseline.namespaces - PROTECTED_NAMESPACES),
+            ("PersistentVolume", self._get_persistent_volumes(raise_on_error=True) - baseline.persistent_volumes),
+            ("CustomResourceDefinition", self._get_crds(raise_on_error=True) - baseline.crds),
+        ):
+            remaining += [f"delete {kind} {n}" for n in sorted(unexpected) if not _is_preserved_object(kind, n)]
+        unschedulable = self._get_node_unschedulable()
+        for node, expected in baseline.node_unschedulable.items():
+            if unschedulable.get(node, expected) != expected:
+                remaining.append(f"{'cordon' if expected else 'uncordon'} Node {node}")
+        labels = self._get_node_labels(raise_on_error=True)
+        for node, expected_labels in baseline.node_labels.items():
+            if node in labels and any(self._label_differences(expected_labels, labels[node])):
+                remaining.append(f"reset labels on Node {node}")
+        taints = self._get_node_taints(raise_on_error=True)
+        for node, expected_taints in baseline.node_taints.items():
+            # Kubernetes adds and removes node.kubernetes.io taints to report node conditions.
+            before, now = (
+                {json.dumps(t, sort_keys=True) for t in node_taints if not t["key"].startswith("node.kubernetes.io/")}
+                for node_taints in (expected_taints, taints.get(node, expected_taints))
+            )
+            if before != now:
+                remaining.append(f"reset taints on Node {node}")
+        return remaining
 
     def _get_cluster_uid(self) -> str:
         """Return an identity that changes whenever the Kubernetes cluster is recreated."""
@@ -631,6 +734,10 @@ class ClusterStateManager:
                 raise
             return {}
 
+    def _get_node_unschedulable(self) -> dict[str, bool]:
+        """Get whether each node is cordoned."""
+        return {node.metadata.name: bool(node.spec.unschedulable) for node in self.core_v1.list_node().items}
+
     def _get_coredns_configmap_data(self, raise_on_error: bool = False) -> dict[str, str]:
         """Get CoreDNS ConfigMap data."""
         try:
@@ -671,6 +778,15 @@ class ClusterStateManager:
         except ApiException as e:
             logger.error(f"Failed to restore CoreDNS ConfigMap: {e}")
 
+    @staticmethod
+    def _label_differences(baseline: dict[str, str], current: dict[str, str]) -> tuple[set[str], dict[str, str]]:
+        """Return the labels to remove from a node and the labels to set on it."""
+        # Exclude kubernetes.io labels as they're managed by the system
+        system_prefixes = ("kubernetes.io/", "node.kubernetes.io/", "node-role.kubernetes.io/")
+        to_remove = {k for k in current.keys() - baseline.keys() if not k.startswith(system_prefixes)}
+        to_restore = {k: v for k, v in baseline.items() if k not in current or current[k] != v}
+        return to_remove, to_restore
+
     def _reconcile_node_labels(self) -> list:
         """
         Reconcile node labels to baseline state.
@@ -688,18 +804,7 @@ class ClusterStateManager:
 
             current = current_labels[node_name]
 
-            # Find labels to remove (present now but not in baseline)
-            # Exclude kubernetes.io labels as they're managed by the system
-            labels_to_remove = {
-                k
-                for k in current.keys() - baseline_labels.keys()
-                if not k.startswith("kubernetes.io/")
-                and not k.startswith("node.kubernetes.io/")
-                and not k.startswith("node-role.kubernetes.io/")
-            }
-
-            # Find labels to restore (different value or missing)
-            labels_to_restore = {k: v for k, v in baseline_labels.items() if k not in current or current[k] != v}
+            labels_to_remove, labels_to_restore = self._label_differences(baseline_labels, current)
 
             if labels_to_remove or labels_to_restore:
                 try:
@@ -720,6 +825,20 @@ class ClusterStateManager:
                 except ApiException as e:
                     logger.warning(f"Failed to reconcile labels for node {node_name}: {e}")
 
+        return modified_nodes
+
+    def _reconcile_node_cordons(self) -> list:
+        """Restore each node's cordon state. Returns list of nodes that were modified."""
+        if not self.baseline:
+            return []
+        modified_nodes = []
+        current = self._get_node_unschedulable()
+        for node_name, expected in self.baseline.node_unschedulable.items():
+            if current.get(node_name, expected) == expected:
+                continue
+            self.core_v1.patch_node(name=node_name, body={"spec": {"unschedulable": expected or None}})
+            modified_nodes.append(node_name)
+            logger.info(f"{'Cordoned' if expected else 'Uncordoned'} node {node_name} to match baseline")
         return modified_nodes
 
     def _reconcile_node_taints(self) -> list:
