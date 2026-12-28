@@ -4,6 +4,9 @@ real-world system noise (CI/CD churn, transient network blips, etc.).
 
 No MCP coupling: noise is injected as real Kubernetes CRDs, not by
 intercepting tool responses.
+
+The experiments and their targets are a fixed function of the problem, the
+stage and the injection cycle, so every agent and attempt meets the same noise.
 """
 
 import contextlib
@@ -57,6 +60,9 @@ class NoiseManager:
         self.active_experiments: list[dict[str, str]] = []
         self._background_thread: threading.Thread | None = None
         self._last_injection_time: float = 0
+        self._problem_id = ""
+        self._window = 0  # start() calls for this problem: one per stage
+        self._cycle = 0  # injections since the last start()
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -70,6 +76,8 @@ class NoiseManager:
 
     def set_problem_context(self, context: dict[str, Any]):
         self.target_namespace = context.get("namespace")
+        self._problem_id = context.get("problem_id") or ""
+        self._window = 0
         logger.info(f"Noise target namespace: {self.target_namespace}")
 
     # ── Lifecycle ─────────────────────────────────────────────────────
@@ -82,6 +90,10 @@ class NoiseManager:
             if self._background_thread is not None:
                 raise RuntimeError("Previous noise worker must be stopped before restarting noise")
             self._stop_event.clear()
+            # Count by stage, not by total injections: how long an agent spends on
+            # diagnosis must not change the noise it meets during mitigation.
+            self._window += 1
+            self._cycle = 0
             self._ensure_chaos_mesh_installed()
             if self._stop_event.is_set():
                 return
@@ -133,22 +145,50 @@ class NoiseManager:
         if now - self._last_injection_time < COOLDOWN:
             return
 
+        rng = random.Random(f"{self._problem_id}:{self._window}:{self._cycle}")
         n = min(MAX_CONCURRENT, len(EXPERIMENT_CATALOG))
-        selected = random.sample(EXPERIMENT_CATALOG, n)
+        selected = rng.sample(EXPERIMENT_CATALOG, n)
 
         for template in selected:
             if self._stop_event.is_set():
                 break
-            self._apply_experiment(template)
+            self._apply_experiment(template, self._choose_target_pod(rng))
 
+        self._cycle += 1
         self._last_injection_time = now
+
+    def _choose_target_pod(self, rng: random.Random) -> str | None:
+        """Choose a workload, then its first running pod.
+
+        Chaos Mesh's own `mode: one` picks a random pod. Pod names end in a random
+        suffix, so choose by the name prefix that the workload gives all its pods.
+        """
+        # Draw even if the lookup fails, so that later draws in this cycle do not shift.
+        draw = rng.random()
+        try:
+            output = self.kubectl.exec_command_checked(
+                f"kubectl get pods -n {self.target_namespace} --field-selector=status.phase=Running -o json", timeout=30
+            )
+            workloads: dict[str, list[str]] = {}
+            for pod in json.loads(output)["items"]:
+                metadata = pod["metadata"]
+                if not metadata.get("deletionTimestamp"):
+                    workloads.setdefault(metadata.get("generateName") or metadata["name"], []).append(metadata["name"])
+        except Exception as e:
+            logger.warning(f"Could not list noise targets; Chaos Mesh will pick a random pod: {e}")
+            return None
+        if not workloads:
+            return None
+        return min(workloads[sorted(workloads)[int(draw * len(workloads))]])
 
     # ── Experiment application ────────────────────────────────────────
 
-    def _apply_experiment(self, template: dict):
+    def _apply_experiment(self, template: dict, target_pod: str | None = None):
         spec = copy.deepcopy(template["spec"])
         duration_str = f"{DURATION}s"
         self._format_placeholders(spec, self.target_namespace or "default", duration_str)
+        if target_pod:
+            spec["selector"] = {"pods": {self.target_namespace: [target_pod]}}
 
         timestamp = int(time.time())
         rand_suffix = random.randint(100, 999)
@@ -172,7 +212,7 @@ class NoiseManager:
 
             out = self.kubectl.exec_command(f"kubectl apply -f {tmp_path}")
             os.remove(tmp_path)
-            logger.info(f"Applied noise experiment {name}: {out}")
+            logger.info(f"Applied noise experiment {name} to {target_pod or 'a random pod'}: {out}")
 
             with self._lock:
                 self.active_experiments.append({"name": name, "kind": kind})

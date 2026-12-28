@@ -378,3 +378,69 @@ def test_stop_during_slow_start_prevents_late_worker(noise, monkeypatch):
     assert noise._background_thread is None
     assert not noise.running
     noise.stop()
+
+
+def _pods(*names, suffix="aaaaa"):
+    items = [{"metadata": {"name": f"{name}-7f9-{suffix}", "generateName": f"{name}-7f9-"}} for name in names]
+    return json.dumps({"items": items})
+
+
+def _noise_plan(noise, problem_id, *, first_stage_cycles, suffix="aaaaa"):
+    """Run two stages and return each stage's (experiment, workload) pairs."""
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: _pods(
+        "cart", "frontend", "search", "user", suffix=suffix
+    )
+    applied = []
+
+    def apply(template, target_pod=None):
+        applied.append((template["name"], target_pod.rsplit("-", 1)[0]))
+
+    noise._apply_experiment = apply
+    noise._background_loop = lambda: None
+    noise.set_problem_context({"namespace": "application", "problem_id": problem_id})
+    stages = []
+    for cycles in (first_stage_cycles, 2):
+        noise.start()
+        for _ in range(cycles):
+            noise._last_injection_time = 0
+            noise._maybe_inject()
+        noise.stop()
+        stages.append(applied[:])
+        applied.clear()
+    return stages
+
+
+def test_noise_is_the_same_for_every_run_of_a_problem(noise):
+    first = _noise_plan(noise, "problem", first_stage_cycles=4)
+    # The next attempt has new pod names and spends less time on the first stage.
+    second = _noise_plan(noise, "problem", first_stage_cycles=1, suffix="zzzzz")
+
+    assert second[0] == first[0][:2]
+    assert second[1] == first[1]
+
+
+def test_noise_varies_between_problems_and_cycles(noise):
+    plans = [_noise_plan(noise, f"problem-{i}", first_stage_cycles=4)[0] for i in range(5)]
+
+    assert len({tuple(plan) for plan in plans}) > 1
+    assert len({tuple(plan[i : i + 2]) for plan in plans for i in range(0, 8, 2)}) > 2
+
+
+def test_experiment_targets_the_chosen_pod(noise, monkeypatch):
+    manifests = []
+    monkeypatch.setattr(manager.yaml, "dump", lambda crd, _file: manifests.append(crd))
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+
+    noise._apply_experiment(EXPERIMENT_CATALOG[0], "cart-1")
+    noise._apply_experiment(EXPERIMENT_CATALOG[0], None)
+
+    assert manifests[0]["spec"]["selector"] == {"pods": {"application": ["cart-1"]}}
+    assert manifests[1]["spec"]["selector"] == {"namespaces": ["application"]}
+
+
+def test_noise_still_runs_when_targets_cannot_be_listed(noise):
+    noise.kubectl.exec_command_checked.side_effect = RuntimeError("timed out")
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    noise._maybe_inject()
+
+    assert len(noise.active_experiments) == 2
