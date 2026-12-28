@@ -229,8 +229,8 @@ the cluster uses it directly.
 ## Generate tasks
 
 SREGym 2.0 has 20 problems. `--suite 2.0-harbor` generates the 16 tasks in
-[Harbor revision 6](https://hub.harborframework.com/orgs/sregym/datasets/sregym-2.0/6/tasks)
-(`sregym/sregym-2.0@v2.0.5`). The official evaluation runs three attempts per
+[Harbor revision 7](https://hub.harborframework.com/orgs/sregym/datasets/sregym-2.0/7/tasks)
+(`sregym/sregym-2.0@v2.0.6`). The official evaluation runs three attempts per
 task, with 30 minutes of agent time per attempt. Setup and grading run separately.
 
 Airport Meal Clearing, Metering Corrections Handoff and Shuffle Scale-Out
