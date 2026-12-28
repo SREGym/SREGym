@@ -11,11 +11,14 @@ from sregym.generators.fault.base import FaultInjector
 from sregym.service.kubectl import KubeCtl
 
 RECOVERY_STATE_DIR = Path(tempfile.gettempdir()) / "sregym-operator-faults"
+PD_LOG_CLAIM = "pd-logs-basic-pd-0"
+BAD_STORAGE_CLASS = "nonexistent-storage-class"
 
 
 class K8SOperatorFaultInjector(FaultInjector):
     def __init__(self, namespace: str):
         self.namespace = namespace
+        self.storage_recovery_pending = False
         self.kubectl = KubeCtl()
         self.kubectl.create_namespace_if_not_exist(namespace)
 
@@ -27,13 +30,10 @@ class K8SOperatorFaultInjector(FaultInjector):
             raise RuntimeError("Cannot identify the namespace for TiDB recovery state")
         return RECOVERY_STATE_DIR / f"{uid}__{fault}.json"
 
-    def _read_cluster(self, *, allow_missing: bool = False) -> dict | None:
-        optional = " --ignore-not-found" if allow_missing else ""
+    def _read_cluster(self) -> dict:
         output = self.kubectl.exec_command_checked(
-            f"kubectl get tidbcluster basic -n {shlex.quote(self.namespace)} -o json{optional}"
+            f"kubectl get tidbcluster basic -n {shlex.quote(self.namespace)} -o json"
         )
-        if not output.strip() and allow_missing:
-            return None
         return json.loads(output)
 
     def _save_cluster(self, fault: str, cluster: dict) -> None:
@@ -66,14 +66,16 @@ class K8SOperatorFaultInjector(FaultInjector):
         return path, json.loads(path.read_text())
 
     def _inject_spec(self, fault: str, changes: dict) -> None:
-        cluster = self._read_cluster()
-        self._save_cluster(fault, cluster)
+        self._save_cluster(fault, self._read_cluster())
+        self._patch_spec(changes)
+
+    def _patch_spec(self, changes: dict) -> None:
         patch = shlex.quote(json.dumps({"spec": changes}))
         self.kubectl.exec_command_checked(
             f"kubectl patch tidbcluster basic -n {shlex.quote(self.namespace)} --type=merge -p {patch}"
         )
 
-    def recover_fault(self, fault: str) -> None:
+    def _restore_spec(self, fault: str) -> Path:
         path, saved = self._load_cluster(fault)
         current = self._read_cluster()
         if current["metadata"]["uid"] != saved["uid"]:
@@ -84,7 +86,10 @@ class K8SOperatorFaultInjector(FaultInjector):
         self.kubectl.exec_command_checked(
             f"kubectl patch tidbcluster basic -n {shlex.quote(self.namespace)} --type=json -p {patch}"
         )
-        path.unlink()
+        return path
+
+    def recover_fault(self, fault: str) -> None:
+        self._restore_spec(fault).unlink()
 
     def inject_overload_replicas(self):
         self._inject_spec("overload-tidbcluster", {"tidb": {"replicas": 100000}})
@@ -127,51 +132,68 @@ class K8SOperatorFaultInjector(FaultInjector):
     def recover_wrong_update_strategy(self):
         self.recover_fault("deployment-update-strategy-fault")
 
-    def inject_non_existent_storage(self):
-        self._inject_spec("non-existent-storage-fault", {"pd": {"storageClassName": "nonexistent-storage-class"}})
-        # StatefulSet volumeClaimTemplates are immutable. Recreate PD storage so
-        # the invalid class actually leaves its replacement PVCs Pending.
-        labels = "app.kubernetes.io/instance=basic,app.kubernetes.io/component=pd"
-        namespace = shlex.quote(self.namespace)
-        self.kubectl.exec_command_checked(f"kubectl delete pvc -n {namespace} -l {labels} --wait=false")
+    def _recreate_pd(self):
+        # Claim templates are immutable. Rebuild the controller, not its data PVC:
+        # losing PD's cluster ID would also strand the existing TiKV store.
         self.kubectl.exec_command_checked(
-            f"kubectl delete statefulset basic-pd -n {namespace} --ignore-not-found=true --wait=false"
+            f"kubectl delete statefulset basic-pd -n {shlex.quote(self.namespace)} "
+            "--ignore-not-found=true --cascade=foreground --timeout=120s"
         )
 
-    def recover_non_existent_storage(self):
-        path, saved = self._load_cluster("non-existent-storage-fault")
-        current = self._read_cluster(allow_missing=True)
-        if current is not None and current["metadata"]["uid"] != saved["uid"]:
-            raise RuntimeError("TiDBCluster was recreated; refusing to delete a different cluster")
-        namespace = shlex.quote(self.namespace)
-        component_selectors = [
-            "app.kubernetes.io/instance=basic,app.kubernetes.io/component=pd",
-            "app.kubernetes.io/instance=basic,app.kubernetes.io/component=tikv",
-        ]
-        # PD's data is lost when its PVC is recreated. Keeping TiKV's old
-        # volumes leaves it with the previous cluster ID, so it cannot join
-        # the newly initialized PD cluster. Remove both components' pods and
-        # PVCs before restoring the original TiDBCluster spec.
-        # Background cascade avoids the operator recreating StatefulSets while
-        # the CR is terminating.
-        self.kubectl.exec_command_checked(
-            f"kubectl delete tidbcluster basic -n {namespace} --ignore-not-found=true --cascade=background"
+    def _pd_log_claim(self):
+        raw = self.kubectl.exec_command_checked(
+            f"kubectl get pvc {PD_LOG_CLAIM} -n {shlex.quote(self.namespace)} --ignore-not-found -o json",
+            timeout=10,
         )
-        for selector in component_selectors:
-            pod_list = json.loads(
-                self.kubectl.exec_command_checked(
-                    f"kubectl get pods -n {namespace} -l {selector} -o json"
-                )
+        return json.loads(raw) if raw.strip() else None
+
+    @staticmethod
+    def _pending_logs(pvc):
+        return (
+            pvc is not None
+            and not pvc.get("metadata", {}).get("deletionTimestamp")
+            and pvc["spec"].get("storageClassName") == BAD_STORAGE_CLASS
+            and not pvc["spec"].get("volumeName")
+            and pvc.get("status", {}).get("phase") == "Pending"
+        )
+
+    def inject_non_existent_storage(self):
+        cluster = self._read_cluster()
+        volumes = cluster["spec"]["pd"].get("storageVolumes") or []
+        logs = {
+            "name": "logs",
+            "mountPath": "/var/log/pd",
+            "storageSize": "1Gi",
+            "storageClassName": BAD_STORAGE_CLASS,
+        }
+        if self.storage_recovery_pending and logs in volumes and self._pending_logs(self._pd_log_claim()):
+            return
+        if any(volume["name"] == logs["name"] for volume in volumes) or self._pd_log_claim():
+            raise RuntimeError("PD logs volume already exists; refusing to reuse it")
+        self._save_cluster("non-existent-storage-fault", cluster)
+        self.storage_recovery_pending = True
+        self._patch_spec({"pd": {"storageVolumes": [*volumes, logs]}})
+        self._recreate_pd()
+        for _ in range(30):
+            if self._pending_logs(self._pd_log_claim()):
+                return
+            time.sleep(1)
+        raise RuntimeError(f"{PD_LOG_CLAIM} did not become Pending with the missing storage class")
+
+    def recover_non_existent_storage(self):
+        path = self._restore_spec("non-existent-storage-fault")
+        self._recreate_pd()
+        # StatefulSets retain their claims. Only clean up our unprovisioned
+        # auxiliary claim, never a data volume or an agent's bound replacement.
+        pvc = self._pd_log_claim()
+        if self._pending_logs(pvc):
+            # Refuse a claim that was replaced or bound between inspection and deletion.
+            preconditions = {key: pvc["metadata"][key] for key in ("uid", "resourceVersion")}
+            self.kubectl.core_v1_api.delete_namespaced_persistent_volume_claim(
+                PD_LOG_CLAIM, self.namespace, body={"preconditions": preconditions}, _request_timeout=10
             )
-            if pod_list.get("items"):
-                self.kubectl.exec_command_checked(
-                    f"kubectl wait --for=delete pod -n {namespace} -l {selector} --timeout=300s"
-                )
-            self.kubectl.exec_command_checked(
-                f"kubectl delete pvc -n {namespace} -l {selector} --ignore-not-found=true"
-            )
-        self.kubectl.exec_command_checked(f"kubectl apply -f - -n {namespace}", input_data=json.dumps(saved["cluster"]))
         path.unlink()
+        self.storage_recovery_pending = False
 
     def inject_wrong_operator_image(self):
         """
