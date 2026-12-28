@@ -216,6 +216,7 @@ def noise(monkeypatch):
     noise = manager.NoiseManager()
     monkeypatch.setattr(noise, "_ensure_chaos_mesh_installed", lambda: setattr(noise, "_chaos_mesh_ready", True))
     noise.kubectl.exec_command.return_value = ""
+    noise.kubectl.exec_command_checked.return_value = ""
     return noise
 
 
@@ -224,7 +225,7 @@ def test_stop_finishes_pending_apply_before_cleanup(noise):
     release_apply = threading.Event()
     actions = []
 
-    def execute(command):
+    def execute(command, **_kwargs):
         if command.startswith("kubectl apply "):
             apply_entered.set()
             assert release_apply.wait(3)
@@ -234,6 +235,7 @@ def test_stop_finishes_pending_apply_before_cleanup(noise):
         return ""
 
     noise.kubectl.exec_command.side_effect = execute
+    noise.kubectl.exec_command_checked.side_effect = execute
     noise.set_problem_context({"namespace": "application"})
     noise.start()
     worker = noise._background_thread
@@ -437,10 +439,12 @@ def test_noise_varies_between_problems_and_cycles(noise):
     assert len({tuple(plan[i : i + 2]) for plan in plans for i in range(0, 8, 2)}) > 2
 
 
-def test_experiment_targets_the_chosen_pod(noise, monkeypatch):
+def test_experiment_targets_the_chosen_pod(noise):
     manifests = []
-    monkeypatch.setattr(manager.yaml, "dump", lambda crd, _file: manifests.append(crd))
     noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    noise.kubectl.exec_command_checked.side_effect = lambda _command, input_data, **_k: manifests.append(
+        yaml.safe_load(input_data)
+    )
 
     noise._apply_experiment(EXPERIMENT_CATALOG[0], "cart-1")
     noise._apply_experiment(EXPERIMENT_CATALOG[0], None)
@@ -450,11 +454,16 @@ def test_experiment_targets_the_chosen_pod(noise, monkeypatch):
 
 
 def test_noise_still_runs_when_targets_cannot_be_listed(noise):
-    noise.kubectl.exec_command_checked.side_effect = RuntimeError("timed out")
+    def checked(command, **_kwargs):
+        if command.startswith("kubectl get pods"):
+            raise RuntimeError("timed out")
+        return "created"
+
+    noise.kubectl.exec_command_checked.side_effect = checked
     noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
     noise._maybe_inject()
 
-    assert len(noise.active_experiments) == 2
+    assert noise.experiments_applied == 2
 
 
 def test_target_workload_survives_changes_to_the_application(noise):
@@ -613,3 +622,47 @@ def test_empty_initial_listing_does_not_adopt_later_workloads(noise):
     noise._maybe_inject()
     assert noise._workloads == []
     assert noise.active_experiments == []
+
+
+def test_start_raises_with_the_reason_when_chaos_mesh_cannot_be_installed(installed_noise):
+    noise, *_ = installed_noise
+    noise.kubectl.exec_command.side_effect = lambda command: (
+        "Error: INSTALLATION FAILED: chart unavailable" if command.startswith("helm upgrade") else ""
+    )
+
+    with pytest.raises(manager.NoiseStartError, match="chart unavailable"):
+        noise.start()
+    assert not noise.running
+
+    # Cleanup and a later attempt still work.
+    noise.stop()
+    noise.kubectl.exec_command.side_effect = lambda _command: ""
+    noise._background_loop = lambda: None
+    noise.start()
+    assert noise.running
+    noise.stop()
+
+
+def test_start_raises_when_chaos_mesh_does_not_become_ready(installed_noise):
+    noise, *_ = installed_noise
+    noise.kubectl.exec_command_checked.side_effect = RuntimeError("rollout timed out")
+
+    with pytest.raises(manager.NoiseStartError, match="rollout timed out"):
+        noise.start()
+
+
+def test_rejected_experiment_is_counted_as_failed_and_still_cleaned_up(noise):
+    def checked(command, **_kwargs):
+        if command.startswith("kubectl apply"):
+            raise RuntimeError("admission webhook unavailable")
+        return _pods("cart")
+
+    noise.kubectl.exec_command_checked.side_effect = checked
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    noise._maybe_inject()
+
+    assert (noise.experiments_applied, noise.experiments_failed) == (0, 2)
+    assert len(noise.active_experiments) == 2
+
+    noise.set_problem_context({"namespace": "application", "problem_id": "next"})
+    assert noise.experiments_failed == 0

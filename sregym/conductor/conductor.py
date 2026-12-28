@@ -741,7 +741,7 @@ class Conductor:
             self._evaluating = False
             self.problem = None
             self.app = None
-            self.results = {}
+            self.results = {"noise_requested": self.config.enable_noise}
             self.agent_timeout_seconds = None
             self.agent_deadline_monotonic = None
 
@@ -797,7 +797,9 @@ class Conductor:
                 nm.set_problem_context(context)
                 nm.start()
             except Exception as e:
-                self.logger.warning(f"Failed to update NoiseManager context: {e}")
+                # Fail like any other deploy step: the driver cleans up and retries.
+                self.results["noise_error"] = f"{type(e).__name__}: {e}"
+                raise
 
         # After deployment, advance to the first stage
         await self._advance_to_next_stage(start_index=0)
@@ -884,7 +886,12 @@ class Conductor:
                     if not transition_aborted:
                         nm.set_stage(next_stage_name)
                 except Exception as e:
-                    self.logger.warning(f"Failed to restart NoiseManager: {e}")
+                    # Let the agent finish, but finalize_attempt_status() will
+                    # not report this attempt as a complete run with noise.
+                    self.logger.error(f"Failed to restart NoiseManager: {e}")
+                    with self._submission_lock:
+                        if generation == self._submission_generation:
+                            self.results["noise_error"] = f"{type(e).__name__}: {e}"
 
                 # A slow start/set_stage can finish after the driver abandons
                 # the evaluator and performs its global noise stop. Stop again
@@ -1217,8 +1224,20 @@ class Conductor:
         if agent_return_code is not None:
             self.results["agent_return_code"] = agent_return_code
 
+    def _record_noise_results(self) -> bool:
+        """Add noise counts to the results. Returns True if requested noise did not run."""
+        if not self.config.enable_noise:
+            return False
+        nm = get_noise_manager()
+        self.results["noise_experiments_applied"] = nm.experiments_applied
+        self.results["noise_experiments_failed"] = nm.experiments_failed
+        # Zero applied without a failure is legitimate: the agent can finish before
+        # the first injection, or the chosen workloads can have no running pods.
+        return bool(self.results.get("noise_error")) or (nm.experiments_failed > 0 and nm.experiments_applied == 0)
+
     def finalize_attempt_status(self) -> str:
         """Set an explicit complete or incomplete status before results are written."""
+        noise_missing = self._record_noise_results()
         if self.results.get("run_status") == "incomplete":
             return "incomplete"
         if self.results.get("cleanup_failed"):
@@ -1237,6 +1256,8 @@ class Conductor:
                 self.record_incomplete_attempt("unscored_stage_results")
                 self.results["incomplete_stage"] = unscored[0]
                 self.results["unscored_stages"] = ",".join(unscored)
+            elif noise_missing:
+                self.record_incomplete_attempt("noise_not_injected")
             else:
                 self.results["run_status"] = "complete"
         return self.results["run_status"]
