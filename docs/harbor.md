@@ -83,7 +83,9 @@ The integration targets Harbor 0.23 or newer (task `schema_version = "1.4"`).
    `[agent] user`). It sees the application name, namespaces and description,
    the same information SREGym's own agents get, and works through `kubectl`
    against the proxy. The problem ID, SREGym's code, the cluster's admin
-   credentials and the grading token are root-only.
+   credentials and the grading token are root-only. Harbor manages the
+   sandbox's internet access. SREGym's proxy enforces [pod privilege
+   restrictions](network-access.md#pod-privileges) independently of that setting.
 4. **Grading.** The verifier runs in the same container as root
    (`environment_mode = "shared"`). It kills every process the agent left
    running, then asks the still-running backend to evaluate the problem's

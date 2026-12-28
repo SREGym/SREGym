@@ -28,7 +28,7 @@ from clients.jev.config import configure as configure_jev
 from logger import console, init_logger
 from sregym.agent_launcher import AgentLauncher
 from sregym.agent_registry import get_agent, list_agents, registry_path
-from sregym.conductor.conductor import ALL_STAGES, Conductor, ConductorConfig
+from sregym.conductor.conductor import ALL_STAGES, Conductor, ConductorConfig, StageSelectionError
 from sregym.conductor.conductor_api import check_api_port_available, request_shutdown, run_api
 from sregym.conductor.constants import cleanup_drain_timeout
 from sregym.conductor.hooks import AttemptHookError, load_hooks
@@ -546,6 +546,10 @@ def driver_loop(
                     try:
                         result = await conductor.start_problem()
                         break  # Success — exit retry loop
+                    except StageSelectionError as exc:
+                        # Stage validation runs before deployment: there is nothing to retry or recover.
+                        partial = [{agent_to_run: all_results_for_agent}] if all_results_for_agent else []
+                        raise BenchmarkCampaignAborted(str(exc), partial) from exc
                     except Exception as e:
                         console.log(
                             f"❌ start_problem failed for '{pid}' "

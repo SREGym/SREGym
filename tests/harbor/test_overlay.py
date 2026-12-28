@@ -17,6 +17,8 @@ def repo(tmp_path, monkeypatch):
     (root / "sregym" / "problems").mkdir(parents=True)
     (root / "sregym" / "problems" / "public.py").write_text("PUBLIC = 1\n")
     (root / "sregym" / "problems" / "old.py").write_text("OLD = 1\n")
+    (root / "mcp_server").mkdir()
+    (root / "mcp_server" / "sregym_mcp_server.py").write_text("HEADERS = {}\n")
     (root / "docs").mkdir()
     (root / "docs" / "notes.md").write_text("notes\n")
     (root / "docker").mkdir()
@@ -30,6 +32,8 @@ def repo(tmp_path, monkeypatch):
     (root / "sregym" / "problems" / "private.py").write_text("PRIVATE = 1\n")
     (root / "sregym" / "problems" / "public.py").write_text("PUBLIC = 2\n")
     (root / "sregym" / "problems" / "old.py").unlink()
+    (root / "mcp_server" / "sregym_mcp_server.py").write_text('HEADERS = {"X-Pod-Policy": "restricted"}\n')
+    (root / "mcp_server" / "test_client.py").write_text("CLIENT = 1\n")
     (root / "docs" / "notes.md").write_text("more notes\n")
     (root / "docker" / "images.lock.json").write_text('{"a": "x@sha256:1", "b": "y@sha256:2"}\n')
     (root / "docker" / "Dockerfile").write_text("FROM y\n")
@@ -42,8 +46,12 @@ def repo(tmp_path, monkeypatch):
 def test_overlay_lists_changed_and_deleted_package_files(repo):
     root, base = repo
     changed, deleted = adapter.overlay_changes(base)
-    # Image pins are runtime data; other Docker files are not overlaid.
-    assert sorted(changed) == ["docker/images.lock.json", "sregym/problems/private.py", "sregym/problems/public.py"]
+    assert sorted(changed) == [
+        "docker/images.lock.json",
+        "mcp_server/sregym_mcp_server.py",
+        "sregym/problems/private.py",
+        "sregym/problems/public.py",
+    ]
     assert deleted == ["sregym/problems/old.py"]
 
 
@@ -57,6 +65,8 @@ def test_overlay_is_written_into_the_task_environment(repo, tmp_path):
     overlay = environment / adapter.OVERLAY_DIR
     assert (overlay / "sregym/problems/private.py").read_text() == "PRIVATE = 1\n"
     assert (overlay / "sregym/problems/public.py").read_text() == "PUBLIC = 2\n"
+    assert (overlay / "mcp_server/sregym_mcp_server.py").read_text() == 'HEADERS = {"X-Pod-Policy": "restricted"}\n'
+    assert not (overlay / "mcp_server/test_client.py").exists()
     assert not (overlay / "docs").exists()
     assert (overlay / adapter.OVERLAY_DELETIONS).read_text() == "sregym/problems/old.py\n"
     assert "COPY overlay/ /opt/sregym/" in (environment / "Dockerfile").read_text()

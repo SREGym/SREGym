@@ -24,9 +24,16 @@ from sregym.service.mcp_server import MCPServer
 pytestmark = pytest.mark.integration
 
 
+class _DiagnosticForward(MCPServer):
+    """This read-only check attaches to a campaign whose policy it did not select."""
+
+    def _is_port_forward_healthy(self) -> bool:
+        return bool(self._forwarded_policy_id())
+
+
 @pytest.fixture
 def mcp_forward(monkeypatch):
-    server = MCPServer()
+    server = _DiagnosticForward()
     # Use our own free port, never the active campaign's port-forward.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -41,7 +48,7 @@ def mcp_forward(monkeypatch):
 
 
 @pytest.mark.parametrize("mode", ["open", "filtered"])
-def test_agent_can_query_cluster_and_mcp_tools(mode, monkeypatch, tmp_path, mcp_forward):
+def test_agent_can_query_cluster_and_mcp_tools(mode, mcp_forward):
     proxy = KubernetesAPIProxy(listen_host=get_container_host_bind_address(), listen_port=16443)
     runner = None
     try:
@@ -51,13 +58,14 @@ def test_agent_can_query_cluster_and_mcp_tools(mode, monkeypatch, tmp_path, mcp_
             ContainerConfig(
                 kubeconfig_path=kubeconfig,
                 internet_policy=InternetPolicy.from_mode(mode),
+                # The MCP client and filtered egress rule must use the same ephemeral port.
+                env_vars={"MCP_SERVER_PORT": str(mcp_forward.port)},
+                forward_host_credentials=False,
+                codex_auth="none",
                 memory="1g",
                 cpus=1,
             )
         )
-        # This test needs only the ephemeral proxy token, not provider or CLI credentials.
-        monkeypatch.setattr(runner, "API_KEY_VARS", [])
-        monkeypatch.setattr(Path, "home", lambda: tmp_path)
         result = runner.run_sync(
             ExecInput(
                 command="kubectl --request-timeout=20s get nodes -o json",

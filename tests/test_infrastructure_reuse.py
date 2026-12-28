@@ -12,10 +12,12 @@ import yaml
 from kubernetes.client.rest import ApiException
 
 from sregym.conductor import conductor as conductor_module
-from sregym.conductor.conductor import Conductor
+from sregym.conductor.conductor import Conductor, ConductorConfig
 from sregym.service import helm as helm_module
 from sregym.service.cluster_state import ClusterBaseline, ClusterStateManager
 from sregym.service.helm import Helm
+from sregym.service.internet_policy import InternetPolicy
+from sregym.service.kubernetes_access_policy import daemon_set_baseline
 
 VENDORED_CHART_ROOT = Path(__file__).resolve().parents[1] / "sregym"
 
@@ -130,6 +132,36 @@ def startup(conductor, monkeypatch):
     monkeypatch.setattr(conductor_module, "is_svelte", lambda: False)
     monkeypatch.setattr(conductor_module.time, "sleep", MagicMock())
     return conductor
+
+
+@pytest.mark.parametrize("mode", ["open", "filtered"])
+def test_fault_network_isolation_scopes_the_repair_to_its_own_trial(startup, mode):
+    startup.config = ConductorConfig(internet_policy=InternetPolicy.from_mode(mode))
+    startup.prometheus.deploy.side_effect = None
+    startup.jaeger = startup.otel_collector = startup.loki = MagicMock()
+    startup.k8s_proxy = MagicMock()
+    startup.mcp_server = MagicMock()
+    startup.mcp_server.deploy.side_effect = ObserverSetupReached
+    original = {
+        "metadata": {"uid": "stock"},
+        "spec": {"template": {"spec": {"containers": [{"name": "kube-proxy", "image": "stock"}]}}},
+    }
+    startup.kubectl.exec_command_checked.return_value = json.dumps(original)
+    imbalance = SimpleNamespace(faulty_daemon_set=("kube-system", "kube-proxy"))
+    for problem, expected in [
+        (SimpleNamespace(), ""),
+        (imbalance, daemon_set_baseline(original)),
+        (SimpleNamespace(), ""),
+    ]:
+        startup.problem = problem
+        with pytest.raises(ObserverSetupReached):
+            startup.deploy_app()
+        assert startup.k8s_proxy.kube_proxy_baseline == expected
+        assert startup.mcp_server.kube_proxy_baseline == expected
+        assert startup.config.restrict_network_access is (mode == "filtered")
+    reads = [c for c in startup.kubectl.exec_command_checked.call_args_list if "daemonsets/kube-proxy" in c.args[0]]
+    assert len(reads) == 1
+    assert reads[0].args == ("kubectl get --raw /apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy",)
 
 
 @pytest.mark.parametrize("svelte", [False, True])
