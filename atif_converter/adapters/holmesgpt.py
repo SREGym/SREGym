@@ -44,6 +44,7 @@ HOLMESGPT_EXTENSION = "org.sregym.holmesgpt"
 
 
 def _metrics(usage: Any) -> StepMetrics | None:
+    """Map a model call's token counts to ATIF, or None if it has none."""
     if not isinstance(usage, dict):
         return None
     values = {

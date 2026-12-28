@@ -67,10 +67,12 @@ Find the root cause first. """
 
 
 def api_url() -> str:
+    """Return the base URL of the conductor's API."""
     return f"http://{os.getenv('API_HOSTNAME', 'localhost')}:{os.getenv('API_PORT', '8000')}"
 
 
 def get_status() -> dict:
+    """Return the conductor's status, or an empty dict if it cannot be read."""
     try:
         response = requests.get(f"{api_url()}/status", timeout=10)
         response.raise_for_status()
@@ -81,6 +83,7 @@ def get_status() -> dict:
 
 
 def wait_for_stage(stages: set[str], timeout: float) -> str:
+    """Wait until the conductor reaches one of the stages and return it. Raises TimeoutError."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         stage = get_status().get("stage")
@@ -91,12 +94,14 @@ def wait_for_stage(stages: set[str], timeout: float) -> str:
 
 
 def get_app() -> dict:
+    """Return the application's name, namespaces and description, and the stages of this run."""
     response = requests.get(f"{api_url()}/get_app", timeout=30)
     response.raise_for_status()
     return response.json()
 
 
 def application_text(app: dict) -> str:
+    """Describe the application for the prompt."""
     return APPLICATION.format(
         app_name=app.get("app_name", "unknown"),
         namespaces=", ".join(app.get("namespaces") or [app.get("namespace", "default")]),
@@ -117,6 +122,7 @@ def holmes_env() -> dict[str, str]:
 
 
 def holmes_config() -> dict:
+    """Build HolmesGPT's config: no internet toolset, plus SREGym's metrics, logs and traces servers."""
     config: dict = {"toolsets": {"internet": {"enabled": False}}}
     if api_base := os.environ.get("AGENT_API_BASE"):
         config["api_base"] = api_base
@@ -137,6 +143,7 @@ class HolmesRun:
     """One problem: the two stages, their files and their clock."""
 
     def __init__(self, logs_dir: Path, model: str):
+        """Read the run's settings from the environment and start its clock."""
         self.logs_dir = logs_dir
         self.model = model
         self.python = os.environ.get("HOLMES_PYTHON", DEFAULT_PYTHON)
@@ -148,22 +155,26 @@ class HolmesRun:
         self.started = time.monotonic()
 
     def version(self) -> str | None:
+        """Return the installed HolmesGPT version, or None if it cannot be read."""
         code = "from importlib.metadata import version; print(version('holmesgpt'))"
         result = subprocess.run([self.python, "-c", code], capture_output=True, text=True, stdin=subprocess.DEVNULL)
         return result.stdout.strip() or None
 
     def log(self, kind: str, **fields) -> None:
+        """Append one record to the transcript."""
         record = {"type": kind, "ts": datetime.now(UTC).isoformat(), **fields}
         with self.transcript.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record) + "\n")
 
     def seconds_left(self) -> float:
+        """Return the time left for the agent, less what the driver needs to submit."""
         left = get_status().get("agent_remaining_seconds")
         if not isinstance(left, (int, float)):
             left = DEFAULT_TIME_S - (time.monotonic() - self.started)
         return max(float(left) - SPARE_S, SPARE_S)
 
     def submit(self, stage: str, solution: str) -> None:
+        """Submit a stage's answer to the conductor and record it."""
         response = requests.post(f"{api_url()}/submit", json={"stage": stage, "solution": solution}, timeout=600)
         response.raise_for_status()
         self.log("submit", stage=stage, by="driver", outcome=self.outcome.get(stage))
@@ -211,6 +222,7 @@ class HolmesRun:
         return result.get("result") or ""
 
     def run(self) -> None:
+        """Run the stages that the conductor asks for, and submit each one."""
         stage = wait_for_stage({"diagnosis", "mitigation"}, 300)
         app = get_app()
         self.log(
@@ -239,6 +251,7 @@ class HolmesRun:
             self.submit(stage, "")  # the cluster is graded as HolmesGPT left it, also after a timeout
 
     def write_results(self, return_code: int) -> None:
+        """Write the stage outcomes, token counts and estimated cost."""
         calls = [record for record in read_jsonl(self.transcript) if record.get("type") == "model_call"]
         costs = [call["cost_usd"] for call in calls if call.get("cost_usd")]
         artifact_id = resolve_problem_id()
@@ -284,6 +297,7 @@ def disable_core_dumps() -> None:
 
 
 def main() -> None:
+    """Run both stages for one problem, and write the results even if HolmesGPT fails."""
     disable_core_dumps()
     logs_dir = Path(os.environ.get("AGENT_LOGS_DIR", "./logs/holmesgpt"))
     logs_dir.mkdir(parents=True, exist_ok=True)

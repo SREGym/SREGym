@@ -55,6 +55,7 @@ class Transcript:
     """Records the calls HolmesGPT makes through its LLM object."""
 
     def __init__(self, path: Path, stage: str, resumed: bool, require_cache: bool = False):
+        """Set up the transcript of one stage. `resumed` means that it continues an earlier conversation."""
         self.path = path
         self.stage = stage
         self.resumed = resumed  # the first call repeats the previous stage's messages
@@ -64,6 +65,7 @@ class Transcript:
         self.seen: set[str] = set()
 
     def write(self, kind: str, **fields) -> None:
+        """Append one record to the transcript."""
         record = {"type": kind, "stage": self.stage, "ts": datetime.now(UTC).isoformat(), **fields}
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, default=str) + "\n")
@@ -88,9 +90,11 @@ class Transcript:
             self.write("message", message=fields)
 
     def wrap(self, llm, stats_from_response) -> None:
+        """Replace the model's completion method with one that records every call."""
         complete = llm.completion
 
         def completion(messages, *args, **kwargs):
+            """Call the model, record the call, and stop if caching was expected but is not working."""
             self.new_messages(messages)
             self.calls += 1
             started = time.monotonic()
@@ -129,6 +133,7 @@ class Transcript:
 
 
 def main() -> None:
+    """Run the stage described in the request file and write HolmesGPT's answer and conversation."""
     request = json.loads(Path(sys.argv[1]).read_text())
 
     from holmes.config import Config
@@ -142,6 +147,7 @@ def main() -> None:
     config = Config.load_from_file(Path(request["config"]), model=request["model"], max_steps=request["max_steps"])
 
     def approve(pending):
+        """Approve every command, because nobody is there to ask."""
         print(f"[approved] {pending.description}", flush=True)
         return True, None
 
