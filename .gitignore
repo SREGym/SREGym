@@ -237,9 +237,6 @@ AGENTS.md
 .claude/
 .pi/
 
-# Ignore CodeQL database
-python-database
-
 # LLM traces
 *.jsonl
 # Keep committed test fixtures (session logs the trace converter reads).
