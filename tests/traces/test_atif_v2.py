@@ -28,6 +28,7 @@ AGENT_LOGS = {
     "stratus": "stratus_run/*.jsonl",
     "cloudthinker": "cloudthinker_run/*.json",
     "mini-sre": "mini_sre_run/*.jsonl",
+    "holmesgpt": "holmesgpt_run/*.jsonl",
 }
 
 
@@ -70,6 +71,7 @@ def test_converted_v2_document_survives_write_and_read(tmp_path, agent):
         ("stratus", None, None),
         ("cloudthinker", None, None),
         ("mini-sre", 20, None),
+        ("holmesgpt", 0, None),
     ],
 )
 def test_native_v2_keeps_usage_in_the_viewer_and_sqlite(tmp_path, agent, reasoning, cache_write):
@@ -373,6 +375,7 @@ RUN_FIXTURES = {
     "stratus": "stratus_run",
     "cloudthinker_rca": "cloudthinker_run",
     "mini-sre": "mini_sre_run",
+    "holmesgpt": "holmesgpt_run",
 }
 
 

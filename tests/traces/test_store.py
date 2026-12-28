@@ -33,6 +33,7 @@ RUN_FIXTURES = {
     "stratus": "stratus_run",
     "cloudthinker_rca": "cloudthinker_run",
     "mini-sre": "mini_sre_run",
+    "holmesgpt": "holmesgpt_run",
 }
 
 
