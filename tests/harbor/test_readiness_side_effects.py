@@ -76,6 +76,21 @@ def session_grade(problem):
     return harbor_session(problem).grade()
 
 
+@pytest.mark.parametrize("has_reference_repair", [False, True])
+def test_reference_recovery_uses_the_grading_hook_when_available(has_reference_repair):
+    actions = []
+    problem = SimpleNamespace(
+        app=SimpleNamespace(namespaces=["shop"]),
+        recover_fault=lambda: actions.append("recover"),
+    )
+    if has_reference_repair:
+        problem.recover_for_grading = lambda: actions.append("repair")
+    session = harbor_session(problem)
+    session.conductor.kubectl = SimpleNamespace(wait_for_ready=lambda ns, **kwargs: actions.append(ns))
+    session.recover()
+    assert actions == ["repair" if has_reference_repair else "recover", "shop"]
+
+
 def test_readiness_leaves_the_background_workload_running():
     problem = WorkloadProblem(MeasuringOracle)
     session = harbor_session(problem)

@@ -54,6 +54,18 @@ class ValidationError(Exception):
     """Raised when a stage does not behave as a correct problem requires."""
 
 
+def _inject_and_capture_handover(problem):
+    """Mirror the conductor's handover in both validation environments."""
+    problem.inject_fault()
+    propagation = problem.propagation_duration_s
+    if propagation > 0:
+        logger.info("Waiting %ss for the fault to propagate before handover", propagation)
+        time.sleep(propagation)
+    # Some oracles consume evidence prepared by their problem at this point.
+    problem.capture_agent_handover()
+    problem.mitigation_oracle.capture_handover()
+
+
 def _poll_oracle(oracle, expect_success: bool, timeout_s: int, poll_interval_s: int):
     """Evaluate the oracle until ``success == expect_success`` or the timeout elapses.
 
@@ -143,7 +155,7 @@ def validate(
         # --- Inject the fault -------------------------------------------------
         logger.info("[STAGE] Injecting fault")
         injection_attempted = True
-        problem.inject_fault()
+        _inject_and_capture_handover(problem)
         stages["inject"].status = PASS
         stages["inject"].detail = "inject_fault() completed without error"
 
@@ -173,10 +185,11 @@ def validate(
             conductor.deploy_app()
             oracle.capture_baseline()
             injection_attempted = True
-            problem.inject_fault()
-        problem.recover_fault()
+            _inject_and_capture_handover(problem)
+        # Preserve the injected load when it is part of the grading contract.
+        getattr(problem, "recover_for_grading", problem.recover_fault)()
         stages["recover"].status = PASS
-        stages["recover"].detail = "recover_fault() completed without error"
+        stages["recover"].detail = "Reference repair completed without error"
 
         # --- The oracle must now PASS (recovery restored health) --------------
         logger.info("[STAGE] Verifying the oracle confirms recovery")
@@ -184,7 +197,7 @@ def validate(
         if not matched:
             raise ValidationError(
                 f"the mitigation oracle still reports failure {recover_timeout}s after recovery "
-                f"({checks} check(s)). recover_fault() did not restore the application to a "
+                f"({checks} check(s)). The reference repair did not restore the application to a "
                 f"healthy state. Last result: {result}"
             )
         stages["oracle_pass"].status = PASS
@@ -248,7 +261,7 @@ def write_summary(path: str, problem_id: str, passed: bool, stages: dict):
     if passed:
         lines.append(
             "The problem completed the full lifecycle: the app deployed, the mitigation "
-            "oracle detected the injected fault, and `recover_fault()` restored the app "
+            "oracle detected the injected fault, and the reference repair restored the app "
             "to a healthy state. Human review is still required."
         )
     else:

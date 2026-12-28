@@ -31,10 +31,14 @@ pods, let traffic re-dial through whatever rules are now installed, wait out
 the metrics window, then sample.
 """
 
+import json
+import logging
+import threading
 import time
 
 from kubernetes.client.rest import ApiException
 
+from sregym.conductor.oracles.apps.astronomy_shop.postgres import ORDER_IDS_SQL, postgres_sql
 from sregym.conductor.oracles.base import Oracle
 from sregym.conductor.oracles.failure import FailureClass
 from sregym.conductor.oracles.mitigation import MitigationOracle
@@ -376,3 +380,95 @@ class ImbalanceMitigationOracle(Oracle):
         except Exception as exc:
             return self.fail_from_exception(exc)
         return {"success": True}
+
+
+class AstronomyShopImbalanceOracle(ImbalanceMitigationOracle):
+    """A balanced frontend must retain the orders observed during the attempt."""
+
+    ORDER_SAMPLE_SECONDS = 15
+    ORDER_RETRY_SECONDS = 1
+
+    FAILURE_CLASSES = {
+        # The database has ephemeral storage. An OOM restart can lose the
+        # same rows as a deliberate rollout, so loss alone cannot assign blame.
+        "order_history_lost": FailureClass.AMBIGUOUS,
+        "order_history_unavailable": FailureClass.AMBIGUOUS,
+    }
+
+    def __init__(self, problem):
+        super().__init__(problem)
+        self.observed_orders: set[str] | None = None
+        self._missed_samples = 0
+        self._orders_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._sampler: threading.Thread | None = None
+
+    def _order_ids(self) -> set[str]:
+        # order_id is the entire row. New checkouts can replenish a count
+        # even when every original order has disappeared.
+        ids = json.loads(postgres_sql(self.problem, ORDER_IDS_SQL, require_single_endpoint=True))
+        if not isinstance(ids, list) or not all(isinstance(item, str) and item for item in ids):
+            raise ValueError("Invalid PostgreSQL order snapshot")
+        return set(ids)
+
+    def capture_handover(self) -> None:
+        # The surge runs through propagation. Start observing at handover, even
+        # when the first checkout has yet to arrive. A failed read stops setup.
+        self.stop_sampling()
+        self.observed_orders = None
+        self._missed_samples = 0
+        self.observed_orders = self._order_ids()
+        self._stop.clear()
+        self._sampler = threading.Thread(target=self._sample_orders, name="shop-orders", daemon=True)
+        self._sampler.start()
+
+    def _sample_orders(self) -> None:
+        while not self._stop.wait(self.ORDER_SAMPLE_SECONDS):
+            current = self._sample_with_retry()
+            with self._orders_lock:
+                if current is None:
+                    # A later read cannot reveal orders lost during this gap.
+                    self._missed_samples += 1
+                else:
+                    self.observed_orders.update(current)
+
+    def _sample_with_retry(self) -> set[str] | None:
+        for attempt in range(2):
+            try:
+                return self._order_ids()
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Order sample unavailable: %s", exc)
+                if attempt == 0:
+                    # Shutdown skips the backoff, but finishes this interval.
+                    self._stop.wait(self.ORDER_RETRY_SECONDS)
+        return None
+
+    def stop_sampling(self) -> None:
+        self._stop.set()
+        if self._sampler is not None:
+            # Allow both reads, each with four API calls and a 20s psql limit.
+            self._sampler.join(timeout=125)
+            if self._sampler.is_alive():
+                raise RuntimeError("Order sampling did not finish")
+            self._sampler = None
+
+    def evaluate(self, solution=None, trace=None, duration=None) -> dict:
+        if self.observed_orders is None:
+            return self.fail("oracle_baseline_missing", snapshot="order_history")
+        verdict = super().evaluate(solution, trace, duration)
+        if not verdict["success"]:
+            return verdict
+        try:
+            with self._orders_lock:
+                observed = self.observed_orders.copy()
+                missed_samples = self._missed_samples
+            missing = observed - self._order_ids()
+        except ValueError as exc:
+            return self.fail("order_history_unavailable", error=str(exc))
+        except Exception as exc:
+            return self.fail_from_exception(exc)
+        if missing:
+            return self.fail("order_history_lost", observed=len(observed), missing=len(missing))
+        if missed_samples:
+            return self.fail("order_history_unavailable", missed_samples=missed_samples)
+        return verdict

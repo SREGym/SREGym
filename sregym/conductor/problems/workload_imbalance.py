@@ -1,6 +1,6 @@
 import time
 
-from sregym.conductor.oracles.imbalance_mitigation import ImbalanceMitigationOracle
+from sregym.conductor.oracles.imbalance_mitigation import AstronomyShopImbalanceOracle
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
 from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.environment import reopen_connections
@@ -46,7 +46,7 @@ class WorkloadImbalance(Problem):
 
         self.diagnosis_oracle = LLMAsAJudgeOracle(problem=self, expected=self.root_cause)
 
-        self.mitigation_oracle = ImbalanceMitigationOracle(problem=self)
+        self.mitigation_oracle = AstronomyShopImbalanceOracle(problem=self)
 
         self.app.create_workload()
 
@@ -71,8 +71,30 @@ class WorkloadImbalance(Problem):
         print("== Wait the workload to be stable ==")
         time.sleep(10)
 
+    def end_attempt(self):
+        self.mitigation_oracle.stop_sampling()
+
+    @mark_fault_injected(strict=True)
+    def recover_for_grading(self):
+        """Repair routing under the same load and capacity the agent faces.
+
+        The frontend and load generator live in the application namespace
+        and are removed during teardown. Only kube-proxy outlives that namespace.
+        """
+        try:
+            if not self.injector.recover_daemon_set_image_replacement(daemon_set_name="kube-proxy"):
+                raise RuntimeError("The saved kube-proxy image is missing")
+        finally:
+            self.end_attempt()
+
     @mark_fault_injected
     def recover_fault(self):
+        try:
+            self._restore_cluster()
+        finally:
+            self.end_attempt()
+
+    def _restore_cluster(self):
         print("== Fault Recovery ==")
         # Restore everything this problem changed before reporting what could
         # not be restored. Raising here first left the replicas scaled out and

@@ -10,12 +10,18 @@ ClusterIP with a headless Service. Both of those trajectories are reproduced
 below, with the numbers the runs actually recorded.
 """
 
+import json
+import subprocess
+import threading
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 from kubernetes.client.rest import ApiException
 
-from sregym.conductor.oracles.imbalance_mitigation import ImbalanceMitigationOracle
+from sregym.conductor.oracles.apps.astronomy_shop import postgres
+from sregym.conductor.oracles.imbalance_mitigation import AstronomyShopImbalanceOracle, ImbalanceMitigationOracle
+from sregym.conductor.problems.workload_imbalance import WorkloadImbalance
 
 STOCK_IMAGE = "registry.k8s.io/kube-proxy:v1.32.11"
 PATCHED_IMAGE = "ghcr.io/sregym/kube-proxy:20260913.1@sha256:e46c633a"
@@ -172,15 +178,19 @@ def cluster():
 
 
 @pytest.fixture
-def oracle(cluster, monkeypatch):
+def problem(cluster, monkeypatch):
     monkeypatch.setattr("sregym.conductor.oracles.imbalance_mitigation.time.sleep", lambda _: None)
-    problem = NS(
+    return NS(
         kubectl=cluster.kubectl,
         namespace=cluster.namespace,
         faulty_service=[cluster.deployment],
         faulty_daemon_set=("kube-system", "kube-proxy"),
         injected_replicas=5,
     )
+
+
+@pytest.fixture
+def oracle(cluster, problem):
     check = ImbalanceMitigationOracle(problem)
     check.ROLLOUT_SETTLE_SECONDS = 0
     check.WARMUP_SECONDS = 0
@@ -200,6 +210,321 @@ def test_restoring_the_original_image_passes(cluster, oracle):
     cluster.daemon_set_image = STOCK_IMAGE
     cluster.samples = [[200, 190, 210, 195, 205]]
     assert oracle.evaluate() == {"success": True}
+
+
+def database_pod(target):
+    database = NS(name="postgresql", ready=True, container_id=f"containerd://{target.uid}")
+    return NS(metadata=NS(name=target.name, uid=target.uid), status=NS(container_statuses=[database]))
+
+
+@pytest.fixture
+def shop(cluster, problem, monkeypatch):
+    target = NS(kind="Pod", name="postgresql-active", uid="current")
+    core = problem.kubectl.core_v1_api
+    core.read_namespaced_endpoints = Mock(return_value=NS(subsets=[NS(addresses=[NS(target_ref=target)])]))
+    core.read_namespaced_pod = Mock(return_value=database_pod(target))
+    sql = Mock()
+    monkeypatch.setattr(postgres, "subprocess", NS(run=sql))
+    check = AstronomyShopImbalanceOracle(problem)
+    check.ORDER_RETRY_SECONDS = 0
+    check.capture_baseline()
+    cluster.inject()
+    cluster.samples = [[200, 190, 210, 195, 205]]
+    yield check, sql
+    check.stop_sampling()
+
+
+@pytest.mark.parametrize("current,missing", [([], 2), (["new", "other"], 2), (["first", "new", "another"], 1)])
+def test_balanced_frontend_cannot_hide_lost_orders(shop, cluster, current, missing):
+    check, sql = shop
+    sql.side_effect = [NS(stdout='["first", "second"]'), NS(stdout=json.dumps(current))]
+    check.capture_handover()
+    cluster.daemon_set_image = STOCK_IMAGE
+    verdict = check.evaluate()
+    assert verdict["success"] is False
+    assert verdict["reason"] == "order_history_lost"
+    assert verdict["failure_class"] == "ambiguous"
+    assert verdict["detail"] == {"observed": 2, "missing": missing}
+
+
+@pytest.mark.parametrize("handover", [[], ["inherited"]])
+def test_orders_created_after_handover_remain_protected(shop, cluster, handover):
+    check, sql = shop
+    check.ORDER_SAMPLE_SECONDS = 0.01
+    sampled = threading.Event()
+    original = handover + ["later"]
+
+    def snapshot(*args, **kwargs):
+        if sql.call_count == 1:
+            return NS(stdout=json.dumps(handover))
+        sampled.set()
+        return NS(stdout=json.dumps(original))
+
+    sql.side_effect = snapshot
+    check.capture_handover()
+    # A pre-agent readiness poll must not stop the observer.
+    assert check.evaluate_fault_readiness()["reason"] == "fault_still_present"
+    assert sampled.wait(timeout=3)
+    problem = WorkloadImbalance.__new__(WorkloadImbalance)
+    problem.mitigation_oracle = check
+    problem.end_attempt()
+    problem.end_attempt()
+    assert check._sampler is None
+    cluster.daemon_set_image = STOCK_IMAGE
+    sql.side_effect = None
+    sql.return_value = NS(stdout=json.dumps(handover + ["replacement"]))
+    verdict = check.evaluate()
+    assert verdict["reason"] == "order_history_lost"
+    assert verdict["detail"] == {"observed": len(original), "missing": 1}
+
+
+def test_intermittent_order_probe_does_not_erase_evidence(shop, cluster):
+    check, sql = shop
+    check.ORDER_SAMPLE_SECONDS = 0.01
+    recovered = threading.Event()
+
+    def snapshot(*args, **kwargs):
+        if sql.call_count == 1:
+            return NS(stdout='["first"]')
+        if sql.call_count == 2:
+            raise subprocess.CalledProcessError(1, ["kubectl", "exec"])
+        recovered.set()
+        return NS(stdout='["later"]')
+
+    sql.side_effect = snapshot
+    check.capture_handover()
+    assert recovered.wait(timeout=3)
+    check.stop_sampling()
+    assert check.observed_orders == {"first", "later"}
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate()["detail"] == {"observed": 2, "missing": 1}
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_missed_order_sample_prevents_a_pass_even_after_database_recovery(shop, cluster, recover):
+    check, sql = shop
+    check.ORDER_SAMPLE_SECONDS = 0.01
+    sampled = threading.Event()
+
+    def snapshot(*args, **kwargs):
+        if sql.call_count == 1:
+            return NS(stdout="[]")
+        if sql.call_count >= 4:
+            sampled.set()
+            if recover:
+                return NS(stdout='["new"]')
+        raise TimeoutError("PostgreSQL unavailable")
+
+    sql.side_effect = snapshot
+    check.capture_handover()
+    assert sampled.wait(timeout=3)
+    check.stop_sampling()
+    cluster.daemon_set_image = STOCK_IMAGE
+    sql.side_effect = None
+    sql.return_value = NS(stdout='["new"]')
+    verdict = check.evaluate()
+    assert verdict["reason"] == "order_history_unavailable"
+    assert verdict["failure_class"] == "ambiguous"
+    assert verdict["detail"]["missed_samples"] >= 1
+
+    # A new handover starts a separate attempt.
+    check.capture_handover()
+    check.stop_sampling()
+    assert check.evaluate() == {"success": True}
+
+
+def test_one_failed_read_with_a_successful_retry_allows_a_valid_repair(shop, cluster):
+    check, sql = shop
+    check.ORDER_SAMPLE_SECONDS = 0.01
+    retried = threading.Event()
+
+    def snapshot(*args, **kwargs):
+        if sql.call_count == 2:
+            raise TimeoutError("transient failure")
+        if sql.call_count > 2:
+            retried.set()
+        return NS(stdout='["first"]')
+
+    sql.side_effect = snapshot
+    check.capture_handover()
+    assert retried.wait(timeout=3)
+    check.stop_sampling()
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate() == {"success": True}
+
+
+@pytest.mark.parametrize("retry_succeeds", [True, False])
+def test_shutdown_finishes_the_inflight_order_sample(shop, cluster, retry_succeeds):
+    check, sql = shop
+    check.ORDER_SAMPLE_SECONDS = 0.01
+    reading = threading.Event()
+
+    def snapshot(*args, **kwargs):
+        if sql.call_count == 2:
+            reading.set()
+            check._stop.wait(timeout=3)
+            raise TimeoutError("transient failure")
+        if sql.call_count == 3 and not retry_succeeds:
+            raise TimeoutError("still unavailable")
+        return NS(stdout='["first"]')
+
+    sql.side_effect = snapshot
+    check.capture_handover()
+    assert reading.wait(timeout=3)
+    check.stop_sampling()
+    assert sql.call_count == 3
+    cluster.daemon_set_image = STOCK_IMAGE
+    verdict = check.evaluate()
+    if retry_succeeds:
+        assert verdict == {"success": True}
+    else:
+        assert verdict["reason"] == "order_history_unavailable"
+        assert verdict["detail"]["missed_samples"] == 1
+
+
+def test_failed_repeat_handover_clears_previous_evidence(shop, cluster):
+    check, sql = shop
+    sql.side_effect = [NS(stdout='["first"]'), TimeoutError("unavailable")]
+    check.capture_handover()
+    with pytest.raises(TimeoutError):
+        check.capture_handover()
+    assert check.evaluate()["reason"] == "oracle_baseline_missing"
+    assert check._sampler is None
+
+
+def test_recovery_drains_the_sampler_even_if_cluster_cleanup_fails(shop):
+    check, sql = shop
+    sql.return_value = NS(stdout="[]")
+    check.capture_handover()
+    problem = WorkloadImbalance.__new__(WorkloadImbalance)
+    problem.mitigation_oracle = check
+    problem._restore_cluster = Mock(side_effect=RuntimeError("cluster unavailable"))
+    problem.recover_fault()
+    problem._restore_cluster.assert_called_once()
+    assert check._sampler is None
+
+
+def test_reference_repair_preserves_surge_and_checks_the_orders(shop, cluster):
+    check, sql = shop
+    sql.return_value = NS(stdout='["first"]')
+    check.capture_handover()
+    problem = WorkloadImbalance.__new__(WorkloadImbalance)
+    problem.mitigation_oracle = check
+    problem.injector = Mock()
+
+    def restore(daemon_set_name):
+        assert daemon_set_name == "kube-proxy"
+        cluster.daemon_set_image = STOCK_IMAGE
+        return True
+
+    problem.injector.recover_daemon_set_image_replacement.side_effect = restore
+    problem.recover_for_grading()
+    assert check._sampler is None
+    assert cluster.replicas == 5
+    assert check.evaluate() == {"success": True}
+    sql.return_value = NS(stdout='["replacement"]')
+    assert check.evaluate()["reason"] == "order_history_lost"
+
+
+def test_reference_repair_reports_missing_proxy_and_stops_sampling(shop):
+    check, sql = shop
+    sql.return_value = NS(stdout="[]")
+    check.capture_handover()
+    problem = WorkloadImbalance.__new__(WorkloadImbalance)
+    problem.mitigation_oracle = check
+    problem.injector = Mock()
+    problem.injector.recover_daemon_set_image_replacement.return_value = False
+    with pytest.raises(RuntimeError, match="saved kube-proxy image"):
+        problem.recover_for_grading()
+    assert check._sampler is None
+
+
+@pytest.mark.parametrize("original", ['["first", "second"]', "[]"])
+def test_new_checkouts_and_a_safe_database_rollout_are_allowed(shop, cluster, original):
+    check, sql = shop
+    sql.side_effect = [NS(stdout=original), NS(stdout='["second", "new", "first"]')]
+    check.capture_handover()
+    core = check.problem.kubectl.core_v1_api
+    replacement = NS(kind="Pod", name="postgresql-replacement", uid="new")
+    core.read_namespaced_endpoints.return_value = NS(subsets=[NS(addresses=[NS(target_ref=replacement)])])
+    core.read_namespaced_pod.return_value = database_pod(replacement)
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate() == {"success": True}
+    assert [call.args[0][4] for call in sql.call_args_list] == ["postgresql-active", "postgresql-replacement"]
+    assert sql.call_args.args[0][5:7] == ["-c", "postgresql"]
+    assert 'accounting."order"' in sql.call_args.args[0][-1]
+
+
+def test_shop_needs_a_valid_handover_snapshot(shop):
+    check, sql = shop
+    sql.return_value = NS(stdout="null")
+    with pytest.raises(ValueError, match="Invalid PostgreSQL order snapshot"):
+        check.capture_handover()
+    assert check.evaluate()["failure_class"] == "harness_error"
+
+
+@pytest.mark.parametrize("state", ["missing", "multiple", "replaced"])
+def test_cannot_verify_history_against_an_uncertain_endpoint(shop, cluster, state):
+    check, sql = shop
+    sql.return_value = NS(stdout='["first"]')
+    check.capture_handover()
+    cluster.daemon_set_image = STOCK_IMAGE
+    core = check.problem.kubectl.core_v1_api
+    if state == "replaced":
+        core.read_namespaced_pod.return_value.metadata.uid = "different"
+    else:
+        core.read_namespaced_endpoints.return_value.subsets *= 2 if state == "multiple" else 0
+    assert check.evaluate()["reason"] == "order_history_unavailable"
+    sql.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["endpoint", "terminating", "same-name", "restart", "unready", "unknown"])
+def test_final_query_must_still_describe_the_serving_database(shop, cluster, change):
+    check, sql = shop
+    sql.return_value = NS(stdout='["first"]')
+    check.capture_handover()
+    check.stop_sampling()
+    cluster.daemon_set_image = STOCK_IMAGE
+    core = check.problem.kubectl.core_v1_api
+
+    def query(*args, **kwargs):
+        # The old database can still answer while its replacement takes traffic.
+        if change == "terminating":
+            core.read_namespaced_pod.return_value.metadata.deletion_timestamp = "now"
+        elif change == "restart":
+            core.read_namespaced_pod.return_value.status.container_statuses[0].container_id = "containerd://restarted"
+        elif change == "unready":
+            core.read_namespaced_pod.return_value.status.container_statuses[0].ready = False
+        elif change == "unknown":
+            core.read_namespaced_pod.return_value.status.container_statuses = []
+        else:
+            name = "postgresql-active" if change == "same-name" else "postgresql-new"
+            replacement = NS(kind="Pod", name=name, uid="new")
+            core.read_namespaced_endpoints.return_value.subsets[0].addresses[0].target_ref = replacement
+            core.read_namespaced_pod.return_value = database_pod(replacement)
+        return NS(stdout='["first"]')
+
+    sql.side_effect = query
+    assert check.evaluate()["reason"] == "order_history_unavailable"
+
+
+@pytest.mark.parametrize("output", ["", "{}", "[null]"])
+def test_unreadable_order_history_is_not_an_empty_table(shop, cluster, output):
+    check, sql = shop
+    sql.side_effect = [NS(stdout='["first"]'), NS(stdout=output)]
+    check.capture_handover()
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate()["reason"] == "order_history_unavailable"
+
+
+def test_shop_keeps_the_injected_fault_verdict_and_checks_orders_after_repair(shop, cluster):
+    check, sql = shop
+    sql.side_effect = [NS(stdout='["first"]'), subprocess.CalledProcessError(1, ["kubectl", "exec"])]
+    check.capture_handover()
+    assert check.evaluate()["reason"] == "fault_still_present"
+    assert sql.call_count == 1
+    cluster.daemon_set_image = STOCK_IMAGE
+    assert check.evaluate()["reason"] == "oracle_command_failed"
 
 
 def test_doing_nothing_is_charged_to_the_agent(cluster, oracle):
