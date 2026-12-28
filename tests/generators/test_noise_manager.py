@@ -1,5 +1,6 @@
 import concurrent.futures
 import json
+import random
 import shlex
 import threading
 from pathlib import Path
@@ -380,8 +381,17 @@ def test_stop_during_slow_start_prevents_late_worker(noise, monkeypatch):
     noise.stop()
 
 
-def _pods(*names, suffix="aaaaa"):
-    items = [{"metadata": {"name": f"{name}-7f9-{suffix}", "generateName": f"{name}-7f9-"}} for name in names]
+def _pods(*names, suffix="aaaaa", template_hash="7f9"):
+    items = [
+        {
+            "metadata": {
+                "name": f"{name}-{template_hash}-{suffix}",
+                "generateName": f"{name}-{template_hash}-",
+                "labels": {"pod-template-hash": template_hash},
+            }
+        }
+        for name in names
+    ]
     return json.dumps({"items": items})
 
 
@@ -393,7 +403,7 @@ def _noise_plan(noise, problem_id, *, first_stage_cycles, suffix="aaaaa"):
     applied = []
 
     def apply(template, target_pod=None):
-        applied.append((template["name"], target_pod.rsplit("-", 1)[0]))
+        applied.append((template["name"], target_pod.split("-")[0]))
 
     noise._apply_experiment = apply
     noise._background_loop = lambda: None
@@ -444,3 +454,38 @@ def test_noise_still_runs_when_targets_cannot_be_listed(noise):
     noise._maybe_inject()
 
     assert len(noise.active_experiments) == 2
+
+
+def test_target_workload_survives_changes_to_the_application(noise):
+    listing = [_pods("cart", "frontend", "search", "user")]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    expected = [noise._choose_target(random.Random(seed))[0] for seed in range(20)]
+    assert set(expected) == {"cart", "frontend", "search", "user"}
+
+    # An agent adds a workload, deletes another and edits the rest.
+    listing[0] = _pods("agent", "cart", "frontend", "user", template_hash="abc")
+    targets = [noise._choose_target(random.Random(seed)) for seed in range(20)]
+
+    assert [workload for workload, _ in targets] == expected
+    assert all(pod == (None if workload == "search" else f"{workload}-abc-aaaaa") for workload, pod in targets)
+
+
+def test_experiment_is_skipped_when_its_workload_has_no_pods(noise):
+    listing = [_pods("cart")]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    listing[0] = _pods("other")
+
+    noise._maybe_inject()
+
+    assert noise.active_experiments == []
+
+
+def test_job_pods_are_not_targets(noise):
+    pods = json.loads(_pods("cart", "seed"))
+    pods["items"][1]["metadata"]["ownerReferences"] = [{"kind": "Job"}]
+    noise.kubectl.exec_command_checked.return_value = json.dumps(pods)
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+
+    assert noise._workloads == ["cart"]
