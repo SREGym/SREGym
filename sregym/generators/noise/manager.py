@@ -62,7 +62,7 @@ class NoiseManager:
         self._background_thread: threading.Thread | None = None
         self._last_injection_time: float = 0
         self._problem_id = ""
-        self._workloads: list[str] = []  # possible targets, fixed before the fault
+        self._workloads: list[str] | None = None  # possible targets, fixed before the fault
         self._window = 0  # start() calls for this problem: one per stage
         self._cycle = 0  # injections since the last start()
         self._lock = threading.Lock()
@@ -80,11 +80,12 @@ class NoiseManager:
         self.target_namespace = context.get("namespace")
         self._problem_id = context.get("problem_id") or ""
         self._window = 0
-        self._workloads = []
-        try:
-            self._workloads = sorted(self._list_workload_pods())
-        except Exception as e:
-            logger.warning(f"Could not list noise targets; will retry at the first injection: {e}")
+        self._workloads = None
+        if self.target_namespace:
+            try:
+                self._workloads = sorted(self._list_workload_pods())
+            except Exception as e:
+                logger.warning(f"Could not list noise targets; Chaos Mesh will pick a random pod: {e}")
         logger.info(f"Noise target namespace: {self.target_namespace}")
 
     # ── Lifecycle ─────────────────────────────────────────────────────
@@ -152,6 +153,12 @@ class NoiseManager:
         if now - self._last_injection_time < COOLDOWN:
             return
 
+        if self._workloads == []:
+            logger.warning(f"Skipping noise cycle: {self.target_namespace} has no target workloads")
+            self._cycle += 1
+            self._last_injection_time = now
+            return
+
         rng = random.Random(f"{self._problem_id}:{self._window}:{self._cycle}")
         n = min(MAX_CONCURRENT, len(EXPERIMENT_CATALOG))
         selected = rng.sample(EXPERIMENT_CATALOG, n)
@@ -170,23 +177,34 @@ class NoiseManager:
         self._last_injection_time = now
 
     def _list_workload_pods(self) -> dict[str, list[str]]:
-        """Map each workload in the target namespace to its pods."""
+        """Map each workload in the target namespace to its running pods."""
         output = self.kubectl.exec_command_checked(
-            f"kubectl get pods -n {self.target_namespace} -o json",
+            f"kubectl get pods -n {self.target_namespace} --field-selector=status.phase=Running -o json",
             timeout=30,
         )
         workloads: dict[str, list[str]] = {}
         for pod in json.loads(output)["items"]:
-            metadata = pod["metadata"]
-            # Whether a Job's pod still exists depends on timing.
-            if any(owner["kind"] == "Job" for owner in metadata.get("ownerReferences") or []):
+            if (pod.get("status") or {}).get("phase") != "Running":
                 continue
-            # Drop the template hash, which changes when an agent edits a Deployment.
-            template_hash = (metadata.get("labels") or {}).get("pod-template-hash")
-            workload = metadata.get("generateName") or metadata["name"]
-            if template_hash:
-                workload = workload.removesuffix(f"{template_hash}-")
-            pods = workloads.setdefault(workload.removesuffix("-"), [])
+            metadata = pod["metadata"]
+            owners = metadata.get("ownerReferences") or []
+            # Whether a Job's pod still exists depends on timing.
+            if any(owner.get("kind") == "Job" for owner in owners):
+                continue
+            statefulset = next(
+                (owner["name"] for owner in owners if owner.get("kind") == "StatefulSet" and owner.get("name")),
+                None,
+            )
+            if statefulset:
+                workload = statefulset
+            else:
+                # Drop the template hash, which changes when an agent edits a Deployment.
+                template_hash = (metadata.get("labels") or {}).get("pod-template-hash")
+                workload = metadata.get("generateName") or metadata["name"]
+                if template_hash:
+                    workload = workload.removesuffix(f"{template_hash}-")
+                workload = workload.removesuffix("-")
+            pods = workloads.setdefault(workload, [])
             if not metadata.get("deletionTimestamp"):
                 pods.append(metadata["name"])
         return workloads
@@ -200,13 +218,12 @@ class NoiseManager:
         """
         # Draw even if the lookup fails, so that later draws in this cycle do not shift.
         draw = rng.random()
+        if not self._workloads:
+            return None, None
         try:
             pods = self._list_workload_pods()
         except Exception as e:
             logger.warning(f"Could not list noise targets; Chaos Mesh will pick a random pod: {e}")
-            return None, None
-        self._workloads = self._workloads or sorted(pods)
-        if not self._workloads:
             return None, None
         workload = self._workloads[int(draw * len(self._workloads))]
         return workload, min(pods.get(workload) or [], default=None)
