@@ -2141,13 +2141,16 @@ def _unstarted_proxy() -> KubernetesAPIProxy:
     return instance
 
 
-def test_proxy_lifecycle_logs_never_name_what_the_proxy_hides(caplog):
+def test_proxy_lifecycle_logs_never_name_what_the_proxy_hides(caplog, monkeypatch):
     """The agent can read this process's logs, so they must not describe the benchmark.
 
     The MCP server runs the proxy inside the ``sregym`` namespace, which is not
     hidden, and its ServiceAccount grants ``pods/log``. Anything the proxy
     prints at INFO is one ``kubectl logs`` away from the agent.
     """
+    # init_logger() may already have run in a backend test. It disables
+    # propagation to the root logger, where pytest installs its capture handler.
+    monkeypatch.setattr(logging.getLogger("all"), "propagate", True)
     instance = _unstarted_proxy()
     with caplog.at_level(logging.INFO):
         instance.start()
