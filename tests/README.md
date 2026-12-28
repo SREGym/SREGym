@@ -24,3 +24,14 @@ level, because test collection is always blocked.
   a test's own `127.0.0.1` HTTP server.
 - `allow_kubernetes_test_config(*paths)` allows loading kubeconfig files the test
   wrote under its `tmp_path`.
+
+## CI
+
+- **Unit Tests** runs every unit test on each pull request and in the merge queue.
+- **Integration Smoke Test** deploys to a kind cluster once per merge, in the merge
+  queue. To run it on a pull request earlier, for example when changing cluster
+  setup or the conductor, start it by hand from `main`:
+
+  ```sh
+  gh workflow run smoke-test.yml -f pr_number=<number>
+  ```

@@ -1,29 +1,70 @@
 name: Integration Smoke Test
 
+# Runs once per merge, in the merge queue, against the exact commit that will land
+# on main. Until main has a merge queue rule, it runs on pull requests and pushes
+# to main instead, so there is never a gap in coverage.
+#
+# To run it on a pull request before it is queued, start this workflow by hand and
+# give the pull request number.
+#
+# "smoke-test" is a required check, so do not add path filters: a filtered-out
+# workflow never reports and blocks the merge. A skipped job counts as passing.
 on:
+  merge_group:
   push:
     branches: [main]
-    paths-ignore:
-      - '*.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - '.github/workflows/claude.yml'
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - '*.md'
-      - 'docs/**'
-      - 'LICENSE'
-      - '.github/workflows/claude.yml'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to test (default: the selected branch)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
+  decide:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - name: Decide whether the smoke test is needed
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          REPO: ${{ github.repository }}
+        run: |
+          run=true
+          case "$EVENT_NAME" in
+            pull_request | push)
+              if [ "$IS_DRAFT" = "true" ]; then
+                run=false
+              # If the lookup fails, run the test rather than skip it.
+              elif rules=$(gh api "repos/$REPO/rules/branches/main" --jq '.[].type') \
+                && grep -qx merge_queue <<<"$rules"; then
+                echo "::notice::main has a merge queue; the smoke test runs there."
+                run=false
+              fi
+              ;;
+          esac
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   smoke-test:
-    if: github.event.pull_request.draft != true
+    needs: decide
+    # Skip only on an explicit "false": a skipped required check counts as passing,
+    # so a failed decide job must not skip this one.
+    if: ${{ !cancelled() && needs.decide.outputs.run != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -32,8 +73,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.pr_number && format('refs/pull/{0}/merge', inputs.pr_number) || '' }}
           submodules: recursive
           fetch-depth: 0
+          persist-credentials: false
 
       # ── Cluster tooling ───────────────────────────────────────────────
       - name: Install Kind
@@ -64,6 +107,9 @@ jobs:
       # ── Python environment ────────────────────────────────────────────
       - name: Install uv
         uses: astral-sh/setup-uv@v4
+        with:
+          # A manual run may test a fork's code; keep it out of main's cache.
+          enable-cache: ${{ github.event_name != 'workflow_dispatch' }}
 
       - name: Install dependencies
         run: uv sync

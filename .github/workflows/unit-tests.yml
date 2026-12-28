@@ -1,0 +1,44 @@
+name: Unit Tests
+
+# Meant to be a required check, so do not add path filters: a filtered-out
+# workflow never reports and blocks the merge.
+on:
+  merge_group:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      # Some tests render charts with `helm template`.
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      # Cluster tests skip themselves without --allow-kubernetes.
+      - name: Run unit tests
+        run: >-
+          uv run --locked --with pytest-xdist==3.8.0
+          pytest tests -n auto --dist loadfile --durations=10

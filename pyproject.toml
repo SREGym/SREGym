@@ -225,7 +225,8 @@ testpaths = ["tests"]
 # original checkout's code and passes against it. This also makes the
 # top-level mcp_server package importable, which tests/mcp needs.
 pythonpath = ["."]
-addopts = ["--ignore=docker/apps/stripe/backend/vendor"]
+# importlib mode lets test files in different directories share a name.
+addopts = ["--ignore=docker/apps/stripe/backend/vendor", "--import-mode=importlib"]
 markers = [
     "integration: end-to-end tests requiring a running Kubernetes cluster",
 ]

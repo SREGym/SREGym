@@ -2,6 +2,7 @@
 
 import functools
 import inspect
+import logging
 import os
 import re
 import shlex
@@ -439,6 +440,21 @@ class _KubernetesGuard:
         ):
             if hasattr(os, name) and target in legacy:
                 self.protect_legacy_spawn(name, legacy[target])
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sregym_logger():
+    """Undo init_logger(), which stops "all" propagating and so hides later records from caplog."""
+    logger = logging.getLogger("all")
+    handlers, level = logger.handlers[:], logger.level
+    logger.propagate = True
+    yield
+    for handler in logger.handlers[:]:
+        if handler not in handlers:
+            logger.removeHandler(handler)
+            handler.close()
+    logger.setLevel(level)
+    logger.propagate = True
 
 
 @pytest.fixture
