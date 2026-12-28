@@ -30,8 +30,12 @@ async def healthz(_request: Request) -> PlainTextResponse:
     use them. This route returns at once and ends the response.
     """
     response = PlainTextResponse("ok")
-    if proxy := getattr(app.state, "proxy", None):
-        response.headers["X-Pod-Policy"] = pod_policy_id(proxy.restrict_network_access, proxy.kube_proxy_baseline)
+    proxy = getattr(app.state, "proxy", None)
+    revision = os.environ.get("MCP_POD_POLICY_REVISION")
+    if proxy and revision:
+        response.headers["X-Pod-Policy"] = pod_policy_id(
+            proxy.restrict_network_access, proxy.kube_proxy_baseline, revision
+        )
     return response
 
 

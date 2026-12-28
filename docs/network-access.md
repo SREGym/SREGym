@@ -52,11 +52,17 @@ The conductor can still restore the clock during cleanup.
 The pinned MCP image predates these checks. On deployment the conductor
 mounts the MCP entry point, proxy and policy module read-only from an immutable
 ConfigMap. The container checks the file digests before startup. The conductor
-verifies that the forwarded MCP endpoint reports the expected policy before
-the agent starts. Reused deployments retain their image, placement and
-unrelated settings. A custom image must support the same Python module paths
-and startup tools as the pinned image. Rebuild Harbor task
-images to pick up a revised conductor and proxy.
+verifies that the forwarded MCP endpoint reports the expected policy and
+code revision before the agent starts. Reused deployments retain their image,
+placement and unrelated settings. A custom image must support the same Python
+module paths and startup tools as the pinned image. When building Harbor tasks
+on an older backend image, regenerate the overlay with the updated adapter so
+it includes the matching MCP entry point, or rebuild the backend image.
+
+The same code and repair baseline reuse one `mcp-pod-policy-*` ConfigMap.
+Older revisions remain in the `sregym` namespace for rollbacks. On long-lived
+clusters, only remove obsolete revisions between runs after checking that no
+Deployment, retained ReplicaSet or Pod still references them.
 
 ## Cluster maintenance
 

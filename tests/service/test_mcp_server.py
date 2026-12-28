@@ -10,7 +10,7 @@ from sregym.paths import BASE_PARENT_DIR, MCP_SERVER_K8S
 from sregym.service.agent_visibility_policy import HIDDEN_LABELS, HIDDEN_NAMESPACES, is_hidden_resource
 from sregym.service.kubectl import WAIT_FOR_POD_READY_TIMEOUT
 from sregym.service.kubernetes_access_policy import pod_policy_id, restricted_cluster_role
-from sregym.service.mcp_server import MCPServer
+from sregym.service.mcp_server import _POLICY_MODULES, MCPServer, _pod_policy
 from tests.integration.test_agent_connectivity import _DiagnosticForward
 
 
@@ -20,6 +20,11 @@ def rendered_manifests():
     # but does not change the RBAC rules under test.
     manifest = yaml.safe_load((MCP_SERVER_K8S / "kustomization.yaml").read_text())
     return yaml.safe_dump_all([yaml.safe_load((MCP_SERVER_K8S / path).read_text()) for path in manifest["resources"]])
+
+
+def current_policy_id(filtered, baseline):
+    _, revision = _pod_policy(baseline)
+    return pod_policy_id(filtered, baseline, revision)
 
 
 def verbs(role, resource, group="crd.projectcalico.org"):
@@ -75,6 +80,7 @@ def deployed_pod(calls, resources, reuse):
             "BLOCK_WORKLOAD_CREATION",
             "RESTRICT_NETWORK_ACCESS",
             "KUBE_PROXY_BASELINE",
+            "MCP_POD_POLICY_REVISION",
         }
         assert "apply" in calls[calls.index(update) - 1].args[0]
     else:
@@ -139,10 +145,9 @@ def test_fault_isolation_applies_current_policy_on_fresh_and_reused_deployments(
     server.kubectl.exec_command_checked.side_effect = installed_commands(
         rendered_manifests, customized_deployment() if already_running else None
     )
-    with patch(
-        "sregym.service.mcp_server.requests.get",
-        return_value=Mock(status_code=200, headers={"X-Pod-Policy": pod_policy_id(False, server.kube_proxy_baseline)}),
-    ):
+    signal = current_policy_id(False, server.kube_proxy_baseline)
+    response = Mock(status_code=200, headers={"X-Pod-Policy": signal})
+    with patch("sregym.service.mcp_server.requests.get", return_value=response):
         server.deploy()
     calls = server.kubectl.exec_command_checked.call_args_list
     assert not any("set env" in call.args[0] for call in calls)
@@ -157,6 +162,7 @@ def test_fault_isolation_applies_current_policy_on_fresh_and_reused_deployments(
     assert policy["data"]["baseline"] == server.kube_proxy_baseline
     assert server.kube_proxy_baseline not in json.dumps(pod)
     assert env["RESTRICT_NETWORK_ACCESS"] == "false"
+    assert policy["metadata"]["name"] == f"mcp-pod-policy-{env['MCP_POD_POLICY_REVISION']}"
     volume = next(volume for volume in pod["volumes"] if "configMap" in volume)
     assert volume["configMap"]["name"] == policy["metadata"]["name"]
     mounts = [mount for mount in container["volumeMounts"] if mount["name"] == volume["name"]]
@@ -180,8 +186,8 @@ def test_fault_isolation_applies_current_policy_on_fresh_and_reused_deployments(
         (True, 200, {"X-Pod-Policy": "old"}),
         (True, 404, {}),
         (False, 200, {"X-Pod-Policy": "restricted-v1"}),
-        (False, 200, {"X-Pod-Policy": pod_policy_id(True, "")}),
-        (True, 200, {"X-Pod-Policy": pod_policy_id(False, "")}),
+        (False, 200, {"X-Pod-Policy": current_policy_id(True, "")}),
+        (True, 200, {"X-Pod-Policy": current_policy_id(False, "")}),
     ],
 )
 def test_fault_isolation_refuses_an_incompatible_forward_after_reconnect(rendered_manifests, filtered, status, headers):
@@ -201,19 +207,28 @@ def test_fault_isolation_refuses_an_incompatible_forward_after_reconnect(rendere
     server.stop_port_forward.assert_called_once()
 
 
-def test_fault_isolation_reconnects_after_the_repair_exception_expires(rendered_manifests):
+@pytest.mark.parametrize("change", ["repair_expired", "proxy_source"])
+def test_fault_isolation_reconnects_after_policy_change(rendered_manifests, monkeypatch, tmp_path, change):
     with patch("sregym.service.mcp_server.KubeCtl"):
         server = MCPServer()
     server.kubectl.exec_command_checked.return_value = rendered_manifests
     server.kube_proxy_baseline = "a" * 64
+    if change == "proxy_source":
+        monkeypatch.setattr("sregym.service.mcp_server.BASE_PARENT_DIR", tmp_path)
+        for path in _POLICY_MODULES:
+            (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / path).write_text("# original\n")
+    old = Mock(status_code=200, headers={"X-Pod-Policy": current_policy_id(False, server.kube_proxy_baseline)})
     previous = next(item for item in server._deployment_resources() if item["kind"] == "Deployment")
     previous["metadata"]["generation"] = 1
     previous["status"] = dict(observedGeneration=1, replicas=1, readyReplicas=1, updatedReplicas=1, availableReplicas=1)
     server.kubectl.exec_command_checked.side_effect = installed_commands(rendered_manifests, previous)
-    server.kube_proxy_baseline = ""
+    if change == "repair_expired":
+        server.kube_proxy_baseline = ""
+    else:
+        (tmp_path / "sregym/service/k8s_proxy.py").write_text("# new proxy revision\n")
     # A forward can still point to the terminating pod after rollout.
-    old = Mock(status_code=200, headers={"X-Pod-Policy": pod_policy_id(False, "a" * 64)})
-    current = Mock(status_code=200, headers={"X-Pod-Policy": pod_policy_id(False, "")})
+    current = Mock(status_code=200, headers={"X-Pod-Policy": current_policy_id(False, server.kube_proxy_baseline)})
     server._kill_stale_port_forward = Mock()
     server.is_port_in_use = Mock(return_value=False)
     server._export_port_env = Mock()
@@ -238,7 +253,8 @@ def test_fault_isolation_reconnects_after_the_repair_exception_expires(rendered_
         != previous["spec"]["template"]["spec"]["volumes"][-1]["configMap"]["name"]
     )
     assert "mcp-pod-policy" in applied
-    assert "a" * 64 not in applied
+    if change == "repair_expired":
+        assert "a" * 64 not in applied
 
 
 @pytest.mark.parametrize("state", ["suspended", "old_replica", "not_updated", "custom_count"])
@@ -349,7 +365,7 @@ def test_mcp_diagnostic_failures_remain_bounded_and_do_not_hide_rollout_error(mo
 
 @pytest.mark.parametrize("filtered, baseline", [(True, ""), (False, "a" * 64)])
 def test_fault_isolation_connectivity_check_accepts_active_campaign_policy(filtered, baseline):
-    response = Mock(status_code=200, headers={"X-Pod-Policy": pod_policy_id(filtered, baseline)})
+    response = Mock(status_code=200, headers={"X-Pod-Policy": current_policy_id(filtered, baseline)})
     with (
         patch("sregym.service.mcp_server.KubeCtl"),
         patch("sregym.service.mcp_server.requests.get", return_value=response),
@@ -364,7 +380,7 @@ def test_fault_isolation_connectivity_check_accepts_active_campaign_policy(filte
 def test_port_forward_health_uses_healthz_without_opening_sse(status):
     server = object.__new__(MCPServer)
     server.port = 19954
-    response = Mock(status_code=status, headers={"X-Pod-Policy": pod_policy_id(False, "")})
+    response = Mock(status_code=status, headers={"X-Pod-Policy": current_policy_id(False, "")})
     with patch("sregym.service.mcp_server.requests.get", return_value=response) as get:
         assert server._is_port_forward_healthy() is (status == 200)
     get.assert_called_once_with("http://127.0.0.1:19954/healthz", timeout=5)

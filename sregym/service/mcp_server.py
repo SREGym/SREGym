@@ -34,9 +34,20 @@ _POLICY_MODULES = (
 _POLICY_VOLUME = "mcp-pod-policy"
 
 
+def _pod_policy(baseline: str) -> tuple[dict[str, str], str]:
+    """Return the immutable ConfigMap payload and its content revision."""
+    data = {path.rsplit("/", 1)[1]: (BASE_PARENT_DIR / path).read_text() for path in _POLICY_MODULES}
+    # Keep the repair fingerprint in the hidden ConfigMap. The agent can
+    # inspect the Deployment and its literal environment values.
+    data["baseline"] = baseline
+    revision = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:20]
+    return data, revision
+
+
 class MCPServer:
     kube_proxy_baseline: str = ""
     restrict_network_access: bool = False
+    _mounted_revision: str = ""
 
     def __init__(self, *, restrict_network_access: bool = False):
         self.namespace = "sregym"
@@ -60,18 +71,15 @@ class MCPServer:
         value = str(self.restrict_network_access).lower()
         return {
             "RESTRICT_NETWORK_ACCESS": value,
+            "MCP_POD_POLICY_REVISION": self._mounted_revision,
             # Older MCP images read this name. Keep it synchronized during upgrades.
             "BLOCK_WORKLOAD_CREATION": value,
         }
 
     def _mount_pod_policy(self, pod: dict, container: dict) -> dict:
         """Run the same policy as the local proxy, including on the pinned MCP image."""
-        data = {path.rsplit("/", 1)[1]: (BASE_PARENT_DIR / path).read_text() for path in _POLICY_MODULES}
-        # Keep the repair fingerprint in the hidden ConfigMap. The agent can
-        # inspect the Deployment and its literal environment values.
-        data["baseline"] = self.kube_proxy_baseline
-        revision = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:20]
-        name = f"{_POLICY_VOLUME}-{revision}"
+        data, self._mounted_revision = _pod_policy(self.kube_proxy_baseline)
+        name = f"{_POLICY_VOLUME}-{self._mounted_revision}"
         pod.setdefault("volumes", []).append({"name": _POLICY_VOLUME, "configMap": {"name": name}})
         checks = []
         for path in _POLICY_MODULES:
@@ -259,8 +267,11 @@ class MCPServer:
             return None
 
     def _is_port_forward_healthy(self) -> bool:
-        # A forward can remain attached to the previous pod after rollout.
-        expected = pod_policy_id(self.restrict_network_access, self.kube_proxy_baseline)
+        # A forward may still reach the previous pod after a code-only rollout.
+        revision = self._mounted_revision
+        if not revision:  # A standalone forward has not rendered a deployment.
+            _, revision = _pod_policy(self.kube_proxy_baseline)
+        expected = pod_policy_id(self.restrict_network_access, self.kube_proxy_baseline, revision)
         return self._forwarded_policy_id() == expected
 
     def _kill_stale_port_forward(self):

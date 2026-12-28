@@ -28,12 +28,19 @@ def test_healthz_reports_the_active_proxy_policy(monkeypatch):
     client = TestClient(app)
     proxy = SimpleNamespace(restrict_network_access=False, kube_proxy_baseline="")
     monkeypatch.setattr(app.state, "proxy", proxy, raising=False)
-    assert client.get("/healthz").headers["X-Pod-Policy"] == pod_policy_id(False, "")
+    monkeypatch.delenv("MCP_POD_POLICY_REVISION", raising=False)
+    assert "X-Pod-Policy" not in client.get("/healthz").headers
+    revision = "1" * 20
+    monkeypatch.setenv("MCP_POD_POLICY_REVISION", revision)
+    assert client.get("/healthz").headers["X-Pod-Policy"] == pod_policy_id(False, "", revision)
     proxy.restrict_network_access = True
     proxy.kube_proxy_baseline = "a" * 64
     signal = client.get("/healthz").headers["X-Pod-Policy"]
-    assert signal == pod_policy_id(True, proxy.kube_proxy_baseline)
+    assert signal == pod_policy_id(True, proxy.kube_proxy_baseline, revision)
     assert proxy.kube_proxy_baseline not in signal
+    assert revision not in signal
+    monkeypatch.setenv("MCP_POD_POLICY_REVISION", "2" * 20)
+    assert client.get("/healthz").headers["X-Pod-Policy"] != signal
 
 
 def test_healthz_is_a_route_not_a_mount():

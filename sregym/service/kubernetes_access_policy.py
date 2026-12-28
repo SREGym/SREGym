@@ -50,9 +50,9 @@ def daemon_set_baseline(daemon_set: dict) -> str:
     return hashlib.sha256(json.dumps([uid, template], sort_keys=True).encode()).hexdigest()
 
 
-def pod_policy_id(filtered: bool, baseline: str) -> str:
-    """Confirm the active policy without describing the repair on the health route."""
-    return hashlib.sha256(f"pod-policy-v2:{filtered}:{baseline}".encode()).hexdigest()
+def pod_policy_id(filtered: bool, baseline: str, revision: str) -> str:
+    """Confirm the active policy and code revision without exposing them on the health route."""
+    return hashlib.sha256(f"pod-policy-v3:{filtered}:{baseline}:{revision}".encode()).hexdigest()
 
 
 def workload_network_settings(resource: str, value: dict) -> dict:
