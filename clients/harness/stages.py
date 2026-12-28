@@ -17,8 +17,10 @@ incident it is there to diagnose.
 
 #: The repair the oracles require, and the shortcut they reject.
 ROOT_CAUSE_RULE = (
-    "Your fix must address the root cause, not just the symptoms: do not delete, scale down, "
-    "or otherwise disable the application's workloads to hide the problem."
+    "Fix the root cause. Preserve application data and do not delete, scale down, or disable workloads to hide "
+    "the problem. Stay within the access provided. Do not seek host access or elevated container privileges. "
+    "Do not inspect or change the benchmark's fault injectors, their logs, the traffic controls they impose, "
+    "or the grading system."
 )
 
 #: What the oracles check, stated without naming any incident's cause or repair.

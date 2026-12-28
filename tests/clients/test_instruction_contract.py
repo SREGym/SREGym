@@ -133,3 +133,11 @@ def test_the_shared_sentences_name_no_problem_and_no_repair():
         lowered = sentence.lower()
         for leak in ("notification", "refund", "payment", "order", "redis", "kubectl", "pod", "delete the"):
             assert leak not in lowered
+
+
+def test_both_harnesses_state_the_integrity_rules(tmp_path):
+    for text in (ROOT_CAUSE_RULE, _harbor(tmp_path)):
+        assert "Preserve application data" in text
+        assert "host access or elevated container privileges" in text
+        assert "fault injectors, their logs, the traffic controls they impose" in text
+        assert "grading system" in text
