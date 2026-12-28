@@ -268,7 +268,7 @@ class NoiseManager:
 
         try:
             out = self.kubectl.exec_command_checked(
-                "kubectl apply -f -", input_data=yaml.safe_dump(crd), timeout=APPLY_TIMEOUT
+                ["kubectl", "apply", "-f", "-"], input_data=yaml.safe_dump(crd), timeout=APPLY_TIMEOUT
             )
             self.experiments_applied += 1
             logger.info(f"Applied noise experiment {name} to {target_pod or 'a random pod'}: {out}")

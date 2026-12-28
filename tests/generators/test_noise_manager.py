@@ -226,11 +226,11 @@ def test_stop_finishes_pending_apply_before_cleanup(noise):
     actions = []
 
     def execute(command, **_kwargs):
-        if command.startswith("kubectl apply "):
+        if command == ["kubectl", "apply", "-f", "-"]:
             apply_entered.set()
             assert release_apply.wait(3)
             actions.append("apply")
-        elif command.startswith("kubectl delete "):
+        elif isinstance(command, str) and command.startswith("kubectl delete "):
             actions.append("delete")
         return ""
 
@@ -455,7 +455,7 @@ def test_experiment_targets_the_chosen_pod(noise):
 
 def test_noise_still_runs_when_targets_cannot_be_listed(noise):
     def checked(command, **_kwargs):
-        if command.startswith("kubectl get pods"):
+        if isinstance(command, str) and command.startswith("kubectl get pods"):
             raise RuntimeError("timed out")
         return "created"
 
@@ -653,7 +653,7 @@ def test_start_raises_when_chaos_mesh_does_not_become_ready(installed_noise):
 
 def test_rejected_experiment_is_counted_as_failed_and_still_cleaned_up(noise):
     def checked(command, **_kwargs):
-        if command.startswith("kubectl apply"):
+        if command[:2] == ["kubectl", "apply"]:
             raise RuntimeError("admission webhook unavailable")
         return _pods("cart")
 
@@ -666,3 +666,12 @@ def test_rejected_experiment_is_counted_as_failed_and_still_cleaned_up(noise):
 
     noise.set_problem_context({"namespace": "application", "problem_id": "next"})
     assert noise.experiments_failed == 0
+
+
+def test_apply_experiment_runs_kubectl_without_shell(noise):
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    noise._apply_experiment(EXPERIMENT_CATALOG[0], "cart-1")
+
+    call = noise.kubectl.exec_command_checked.call_args
+    assert call.args == (["kubectl", "apply", "-f", "-"],)
+    assert call.kwargs["timeout"] == manager.APPLY_TIMEOUT
