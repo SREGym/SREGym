@@ -17,7 +17,7 @@ from sregym.service.container_runner import DEFAULT_AGENT_IMAGE, LOCAL_AGENT_IMA
 @pytest.fixture(autouse=True)
 def environment(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
     for key in ("CODEX_HOME", "SREGYM_JUDGE_BRIDGE_URL"):
         monkeypatch.delenv(key, raising=False)
     for key, value in {
@@ -167,6 +167,31 @@ def test_missing_credentials_fail_before_start(docker, monkeypatch, backend, var
     monkeypatch.delenv(variable, raising=False)
     with pytest.raises(ValueError, match=variable), runtime.managed_judge_backend(backend):
         pytest.fail("missing credentials must not start a benchmark")
+    runtime.subprocess.Popen.assert_not_called()
+
+
+@pytest.mark.parametrize("home", ["", "  "])
+def test_blank_codex_home_cannot_start_judge_with_default_or_cwd_login(docker, monkeypatch, tmp_path, home):
+    (tmp_path / "auth.json").write_text('{"tokens": {"access_token": "cwd-profile"}}')
+    monkeypatch.setenv("CODEX_HOME", home)
+    with pytest.raises(ValueError, match="CODEX_HOME"), runtime.managed_judge_backend("codex"):
+        pytest.fail("a blank profile must not authorize another login")
+    runtime.subprocess.Popen.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"OPENAI_API_KEY": "test-key", "tokens": {"access_token": "stale"}},
+        {"auth_mode": "apikey", "OPENAI_API_KEY": "test-key", "tokens": {"access_token": "stale"}},
+        {"tokens": {"access_token": ""}},
+        {"tokens": {"account_id": "test-user"}},
+    ],
+)
+def test_judge_rejects_stale_or_missing_subscription_tokens(docker, tmp_path, auth):
+    (tmp_path / ".codex/auth.json").write_text(json.dumps(auth))
+    with pytest.raises(ValueError, match="subscription credentials"), runtime.managed_judge_backend("codex"):
+        pytest.fail("stale or missing tokens must not authorize a subscription judge")
     runtime.subprocess.Popen.assert_not_called()
 
 

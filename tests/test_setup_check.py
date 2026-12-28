@@ -47,7 +47,8 @@ def no_real_network(monkeypatch):
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, monkeypatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / "pyproject.toml").write_text('[tool.uv]\nrequired-version = ">=0.11.8"\n')
     (tmp_path / "SREGym-applications").mkdir()
     (tmp_path / "SREGym-applications" / "README.md").write_text("apps")
@@ -55,6 +56,8 @@ def repo(tmp_path: Path) -> Path:
         "agents:\n"
         "  - name: stratus\n"
         "    kickoff_command: python -m clients.stratus\n"
+        "  - name: mini-sre\n"
+        "    kickoff_command: python -m clients.mini_sre.driver\n"
         "  - name: codex\n"
         "    kickoff_command: python -m clients.codex.driver\n"
         "  - name: claudecode\n"
@@ -236,6 +239,50 @@ def test_custom_base_without_key_is_a_blocker(repo):
     assert "AGENT_API_KEY" in creds.fix
 
 
+@pytest.mark.parametrize("agent", ["stratus", "mini-sre"])
+def test_arbitrary_compatible_model_only_needs_agent_endpoint_and_key(repo, agent):
+    env = {"AGENT_API_BASE": "https://lab.example:8443/tenant/v1", "AGENT_API_KEY": "dedicated"}
+    checks = make(repo, env=env, agent=agent, model="openai/lab/experimental-v42")[0].check_agent()
+    by_name = {c.name: c for c in checks}
+    assert by_name["Agent credentials"].status == Status.OK
+    assert "lab.example:8443" in by_name["Filtered network allowlist"].detail
+
+
+def test_keyless_ollama_is_valid_for_agent_and_inherited_judge(repo):
+    env = {"AGENT_API_BASE": "http://127.0.0.1:11434"}
+    check = make(repo, agent="stratus", env=env, model="ollama_chat/qwen3")[0]
+    assert check._check_agent_credentials().status == Status.OK
+    assert check.check_judge().status == Status.OK
+
+
+def test_copilot_custom_endpoint_needs_no_github_login(repo):
+    env = {"COPILOT_PROVIDER_BASE_URL": "https://lab.example", "COPILOT_PROVIDER_API_KEY": "dedicated"}
+    check = make(repo, env=env, agent="copilot", model="experimental-v42")[0]
+    assert check._check_agent_credentials().status == Status.OK
+
+
+def test_codex_bedrock_does_not_check_unused_custom_endpoint(repo):
+    env = {**NO_IMDS, "AWS_REGION": "us-west-2", "AGENT_API_BASE": "https://lab.example", "AGENT_API_KEY": "key"}
+    check = make(repo, env=env, agent="codex", model="bedrock/us.openai.gpt-5")[0]
+    assert check._check_agent_credentials().status == Status.FAIL
+
+
+def test_codex_stored_api_key_is_not_a_subscription(repo, tmp_path):
+    (tmp_path / "auth.json").write_text('{"OPENAI_API_KEY":"stored-key"}')
+    env = {"CODEX_HOME": str(tmp_path)}
+    checks = make(repo, agent="codex", model="gpt-5", env=env)[0].check_agent()
+    by_name = {c.name: c for c in checks}
+    assert by_name["Agent credentials"].status == Status.OK
+    assert "api.openai.com" in by_name["Filtered network allowlist"].detail
+
+
+def test_agent_key_can_replace_the_default_provider_key(repo):
+    env = {"AGENT_API_KEY": "dedicated"}
+    check = make(repo, agent="stratus", model="openai/gpt-5", env=env)[0]
+    assert check._check_agent_credentials().status == Status.OK
+    assert check.check_judge().status == Status.OK
+
+
 def test_judge_inherits_agent_endpoint_like_a_run(repo):
     env = {"AGENT_API_BASE": "https://api.groq.com/openai/v1", "AGENT_API_KEY": "k"}
     assert make(repo, env=env, model="openai/llama")[0].check_judge().status == Status.OK
@@ -324,6 +371,71 @@ def test_custom_endpoint_is_ignored_for_agents_that_do_not_use_it(repo):
     creds = check._check_agent_credentials()
     assert creds.status == Status.FAIL
     assert "ANTHROPIC_API_KEY" in creds.fix
+
+
+@pytest.mark.parametrize("home", ["", "  "])
+def test_blank_codex_home_disables_saved_login_but_not_api_keys(repo, home):
+    (repo / ".codex").mkdir()
+    (repo / ".codex/auth.json").write_text('{"tokens": {"access_token": "other-profile"}}')
+    check, _ = make(repo, env={"CODEX_HOME": home}, agent="codex", model="gpt-5", internet_access="filtered")
+    _, network, creds = check.check_agent()
+    assert creds.status == Status.FAIL
+    assert "api.openai.com" in network.detail and "chatgpt.com" not in network.detail
+    check.env["OPENAI_API_KEY"] = "test-key"
+    assert check._check_agent_credentials().status == Status.OK
+
+
+@pytest.mark.parametrize("subscription", [False, True])
+def test_setup_codex_hosts_follow_selected_login_type(repo, subscription):
+    auth = {"tokens": {"access_token": "test-token"}} if subscription else {"OPENAI_API_KEY": "test-key"}
+    (repo / "auth.json").write_text(json.dumps(auth))
+    check, _ = make(repo, env={"CODEX_HOME": str(repo)}, agent="codex", model="gpt-5", internet_access="filtered")
+    _, network, creds = check.check_agent()
+    assert creds.status == Status.OK
+    assert ("subscription" in creds.detail) is subscription
+    hosts = dict(check._run_specific_hosts())
+    assert ("api.openai.com" in hosts) is not subscription
+    assert ("chatgpt.com" in hosts) is subscription
+    assert ("chatgpt.com" in network.detail) is subscription
+
+
+@pytest.mark.parametrize(
+    "contents", ["bad json", '{"auth_mode":"chatgpt","tokens":{}}', '{"tokens":{"access_token":" "}}']
+)
+def test_setup_cannot_fall_back_to_an_env_key_masked_by_mounted_auth(repo, contents):
+    (repo / "auth.json").write_text(contents)
+    env = {"CODEX_HOME": str(repo), "OPENAI_API_KEY": "test-key"}
+    check, _ = make(repo, env=env, agent="codex", model="gpt-5")
+    creds = check._check_agent_credentials()
+    assert creds.status == Status.FAIL
+    assert "auth.json" in creds.detail
+
+
+def test_codex_judge_setup_uses_the_environment_being_checked(repo, monkeypatch):
+    (repo / "auth.json").write_text('{"tokens": {"access_token": "test-token"}}')
+    monkeypatch.setenv("CODEX_HOME", str(repo))
+    assert make(repo, env={"CODEX_HOME": ""}, judge_backend="codex")[0].check_judge().status == Status.FAIL
+    monkeypatch.setenv("CODEX_HOME", "")
+    assert make(repo, env={"CODEX_HOME": str(repo)}, judge_backend="codex")[0].check_judge().status == Status.OK
+
+
+def test_codex_setup_uses_checked_home_for_default_profile(repo, monkeypatch):
+    monkeypatch.setenv("HOME", str(repo / "shell"))
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    (repo / ".codex").mkdir()
+    (repo / ".codex/auth.json").write_text('{"tokens": {"access_token": "test-token"}}')
+    check, _ = make(repo, env={"HOME": str(repo)}, agent="codex", model="gpt-5", judge_backend="codex")
+    assert check._check_agent_credentials().status == Status.OK
+    assert check.check_judge().status == Status.OK
+
+
+def test_empty_user_home_does_not_select_working_directory_login(repo, monkeypatch):
+    monkeypatch.chdir(repo)
+    (repo / ".codex").mkdir()
+    (repo / ".codex/auth.json").write_text('{"tokens": {"access_token": "cwd-profile"}}')
+    check, _ = make(repo, env={"HOME": ""}, agent="codex", model="gpt-5", judge_backend="codex")
+    assert check._check_agent_credentials().status == Status.FAIL
+    assert check.check_judge().status == Status.FAIL
 
 
 def test_judge_names_the_endpoint_it_will_use(repo):

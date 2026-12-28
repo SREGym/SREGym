@@ -97,7 +97,8 @@ def _msg_text(msg: dict[str, Any]) -> str:
         parts = []
         for block in content:
             if isinstance(block, dict):
-                parts.append(block.get("text", "") or _stringify(block))
+                text = block.get("text")
+                parts.append(text if isinstance(text, str) and text else _stringify(block))
             else:
                 parts.append(str(block))
         return "\n".join(p for p in parts if p)
@@ -275,10 +276,10 @@ def convert_file(session_file: Path | str, *, trajectory_id: str | None = None) 
     stratus_meta["submitted"] = any(s["submitted"] for s in stage_summaries)
     # The diagnosis->mitigation boundary is explicit in Stratus's stage structure
     # (the generic "Submission received" marker doesn't apply — Stratus's submit
-    # tool emits "Submission complete"). Record the last step of the diagnosis
-    # stage as the boundary so consumers can split the two phases.
+    # tool emits "Submission complete"). An unanswered stage still has a
+    # last_step, but it is not evidence of submission.
     diagnosis = next((s for s in stage_summaries if s["stage"] == "diagnosis"), None)
-    if diagnosis is not None:
+    if diagnosis is not None and diagnosis["submitted"]:
         stratus_meta["diagnosis_submitted_step"] = diagnosis["last_step"]
 
     session_id = metadata.get("problem_id") if isinstance(metadata.get("problem_id"), str) else None

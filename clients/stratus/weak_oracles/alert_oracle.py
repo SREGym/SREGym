@@ -3,9 +3,11 @@ import logging
 import os
 import subprocess
 import time
+from collections.abc import Iterable
 
 import requests
 
+from clients.stratus.stratus_utils.budget import get_agent_deadline
 from clients.stratus.weak_oracles.base_oracle import BaseOracle, OracleResult
 
 logger = logging.getLogger("all.stratus.alert_oracle")
@@ -21,19 +23,18 @@ _BUFFER_SECONDS = 30
 # applied.
 _RESOLVE_GRACE_SECONDS = 300
 _SUBMISSION_RESERVE_SECONDS = 30
+# Normal load in both Hotel Reservation variants can exceed 50 req/s even after a correct fix.
+_HOTEL_NAMESPACES = {"hotel-reservation", "blueprint-hotel-reservation"}
+_HOTEL_EXCLUDE_ALERTS = ("HighRequestRate",)
 
 
 def get_validation_deadline() -> float | None:
     """Convert the runner's remaining budget to this process's monotonic clock."""
     start = time.monotonic()
     try:
-        api_hostname = os.getenv("API_HOSTNAME", "localhost")
-        api_port = os.getenv("API_PORT", "8000")
-        response = requests.get(f"http://{api_hostname}:{api_port}/status", timeout=5)
-        response.raise_for_status()
-        remaining = response.json().get("agent_remaining_seconds")
-        if isinstance(remaining, (int, float)) and not isinstance(remaining, bool):
-            return start + max(0.0, remaining - _SUBMISSION_RESERVE_SECONDS)
+        deadline = get_agent_deadline()
+        if deadline is not None:
+            return max(start, deadline - _SUBMISSION_RESERVE_SECONDS)
     except (requests.RequestException, ValueError, TypeError):
         logger.warning("Could not read the benchmark's remaining agent budget")
         # An unavailable budget must not start a long optional check. Submit the
@@ -55,7 +56,11 @@ def _get_benchmark_status() -> str:
 
 
 class AlertOracle(BaseOracle):
-    """Weak oracle that passes when no Prometheus alerts are firing in the namespace."""
+    """Weak oracle that passes when no Prometheus alerts are firing in the namespace.
+
+    By default, ``HighRequestRate`` is ignored only in ``hotel-reservation`` and ``blueprint-hotel-reservation``.
+    An explicit ``exclude_alerts`` iterable replaces the default; pass an empty list to ignore none.
+    """
 
     def __init__(
         self,
@@ -66,6 +71,7 @@ class AlertOracle(BaseOracle):
         resolve_grace_seconds: int = _RESOLVE_GRACE_SECONDS,
         *,
         deadline: float | None = None,
+        exclude_alerts: Iterable[str] | None = None,
     ):
         self.namespace = namespace
         self.sustained_silence_seconds = sustained_silence_seconds
@@ -73,6 +79,9 @@ class AlertOracle(BaseOracle):
         self.buffer_seconds = buffer_seconds
         self.resolve_grace_seconds = resolve_grace_seconds
         self.deadline = deadline
+        if exclude_alerts is None:
+            exclude_alerts = _HOTEL_EXCLUDE_ALERTS if namespace in _HOTEL_NAMESPACES else ()
+        self.exclude_alerts = set(exclude_alerts)
 
     def _wait(self, seconds: float) -> bool:
         """Wait only within the validation budget; leave the submission reserve intact."""
@@ -119,8 +128,11 @@ class AlertOracle(BaseOracle):
                 labels = alert["labels"]
                 if not isinstance(labels, dict):
                     raise ValueError("Unexpected Prometheus alert labels")
-                if alert["state"] == "firing" and labels.get("namespace") == self.namespace:
-                    firing.append(alert)
+                if alert["state"] != "firing" or labels.get("namespace") != self.namespace:
+                    continue
+                if labels.get("alertname") in self.exclude_alerts:
+                    continue
+                firing.append(alert)
         except (subprocess.TimeoutExpired, json.JSONDecodeError, KeyError, TypeError, ValueError, OSError) as exc:
             logger.warning("Failed to query Prometheus alerts: %s", exc)
             return None

@@ -221,6 +221,24 @@ def build(theme):
                 else (("#FFFFFF", ink), ("#F3F4F6", muted)),
             ),
         ),
+        "seylo": (HEIGHT, centered_logo(f"seylo-{theme}.svg", 150, 49)),
+        "enterpriseflow": (
+            HEIGHT,
+            centered_logo(
+                "enterpriseflow.svg",
+                205,
+                40,
+                replacements=()
+                if dark
+                else (("#f8fafc", ink), ("#ffffff", ink)),
+            ),
+        ),
+        "splunk": (
+            HEIGHT,
+            centered_logo(
+                "splunk.svg", 170, 62, replacements=(("<svg ", f'<svg fill="{ink}" '),)
+            ),
+        ),
         "washington": (HEIGHT, washington_logo(dark, ink, muted)),
         "illinois": (
             HEIGHT,

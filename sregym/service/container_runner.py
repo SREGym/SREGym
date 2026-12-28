@@ -1,5 +1,4 @@
 import contextlib
-import json
 import logging
 import os
 import platform
@@ -8,24 +7,30 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from dataclasses import dataclass, field
+from collections import ChainMap
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
-from clients.harness.bedrock import is_bedrock_model
+from sregym.codex_auth import CodexAuth, read_codex_auth
 from sregym.service.docker_egress import DEFAULT_EGRESS_PROXY_IMAGE, DockerEgress
 from sregym.service.internet_policy import EndpointRule, InternetPolicy
-from sregym.service.provider_endpoints import provider_endpoint_rules
+from sregym.service.provider_endpoints import (
+    agent_credential_vars,
+    agent_provider,
+    apply_client_aliases,
+    provider_endpoint_rules,
+)
 
 logger = logging.getLogger("all.sregym.container_runner")
 
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 DEFAULT_AGENT_IMAGE = (
-    "ghcr.io/sregym/agent-base:sha-302fadbcd14705b061142dc1403c74608253c1b0"
-    "@sha256:dc3dcc0c337671ed6145dcfe0f8695493bed217c8350d30dc3ff85e6b1ff6a72"
+    "ghcr.io/sregym/agent-base:stratus-submit-4a6326a1ee74"
+    "@sha256:44b2bf712ae736f9f70763f694dc19c411be52599eb36feac6b2f3e3d1a55d6d"
 )
 LOCAL_AGENT_IMAGE = "sregym-agent-base:latest"
 HARDENING_FLAGS = (
@@ -54,25 +59,6 @@ def _replace_loopback_host(url: str) -> str:
     if parsed.port is not None:
         netloc += f":{parsed.port}"
     return urlunsplit(parsed._replace(netloc=netloc))
-
-
-def _codex_subscription_auth_available(auth_path: Path) -> bool:
-    """Inspect the mounted credential format without exposing its contents."""
-    if auth_path.is_symlink() or not auth_path.is_file() or not os.access(auth_path, os.R_OK):
-        return False
-    try:
-        auth = json.loads(auth_path.read_text())
-    except (OSError, ValueError):
-        return False
-    if not isinstance(auth, dict):
-        return False
-
-    # Codex honors an explicit mode first. Legacy files infer API-key auth
-    # from OPENAI_API_KEY, even when tokens are also present.
-    mode = auth.get("auth_mode")
-    if mode is not None:
-        return mode in ("chatgpt", "chatgptAuthTokens")
-    return auth.get("OPENAI_API_KEY") is None and isinstance(auth.get("tokens"), dict)
 
 
 def get_container_host_bind_address() -> str:
@@ -151,10 +137,20 @@ def _host_aws_credentials() -> dict[str, str]:
     return resolved
 
 
+@dataclass(frozen=True)
+class _CredentialPlan:
+    provider: str | None
+    host_vars: set[str]
+    codex: CodexAuth
+    mount_aws: bool
+    model: str = ""
+
+
 class ContainerRunner:
-    # Env vars forwarded from host to agent containers.
+    # Env vars that can be forwarded from host to agent containers.
     # These cover LiteLLM and the provider integrations used by agent CLIs.
-    API_KEY_VARS = [
+    # _credential_plan() narrows them to the provider the agent uses.
+    PROVIDER_VARS = [
         # OpenAI
         "OPENAI_API_KEY",
         "OPENAI_API_BASE",
@@ -170,6 +166,8 @@ class ContainerRunner:
         "GOOGLE_API_KEY",
         "GEMINI_API_KEY",
         "GEMINI_API_BASE",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_VERTEX_BASE_URL",
         "GOOGLE_GENERATIVE_AI_API_KEY",
         "GOOGLE_CLOUD_PROJECT",
         "GOOGLE_CLOUD_LOCATION",
@@ -248,6 +246,9 @@ class ContainerRunner:
         "XAI_API_KEY",
         "XAI_API_BASE",
         "HF_TOKEN",
+        "HUGGINGFACE_API_KEY",
+        "HUGGINGFACE_API_BASE",
+        "HF_API_BASE",
         "HF_ENDPOINT",
         "LLAMA_API_KEY",
         # GLM
@@ -261,16 +262,17 @@ class ContainerRunner:
         "CLAUDE_CODE_OAUTH_TOKEN",
         # GitHub Copilot CLI
         "COPILOT_GITHUB_TOKEN",
+        "GH_TOKEN",
         "GITHUB_TOKEN",
         "COPILOT_PROVIDER_BASE_URL",
         "COPILOT_PROVIDER_API_KEY",
         "COPILOT_PROVIDER_TYPE",
-        # SREGym internal
+    ]
+
+    # New provider variables must not become shared secrets by default.
+    RUN_VARS = [
         "AGENT_MODEL_ID",
         "AGENT_REASONING_EFFORT",
-        "AGENT_API_BASE",
-        "AGENT_API_KEY",
-        # Config vars
         "API_HOSTNAME",
         "API_PORT",
         "MCP_SERVER_PORT",
@@ -282,6 +284,7 @@ class ContainerRunner:
         "LLM_QUERY_INIT_RETRY_DELAY",
         "WAIT_FOR_POD_READY_TIMEOUT",
     ]
+    API_KEY_VARS = PROVIDER_VARS + RUN_VARS + ["AGENT_API_BASE", "AGENT_API_KEY"]
 
     # Vars that select AWS credentials. Region vars are excluded on purpose:
     # they say where to call, not which identity to call with.
@@ -301,10 +304,6 @@ class ContainerRunner:
     # into an agent container that may only speak to OpenAI.
     MODEL_ID_VARS = ("AGENT_MODEL_ID",)
 
-    # Model-id providers that resolve AWS credentials. "amazon-bedrock" is the
-    # spelling OpenCode uses; see PROVIDER_ENV_VARS in clients/opencode.
-    AWS_MODEL_PROVIDERS = ("bedrock", "amazon-bedrock", "sagemaker")
-
     def __init__(self, config: ContainerConfig | None = None):
         self.config = config or ContainerConfig()
         self._credential_tmps: list[str] = []
@@ -321,9 +320,9 @@ class ContainerRunner:
     def blocked_request_records(self, start: int = 0) -> list[dict[str, str | int]]:
         return self._egress.blocked_request_records(start)
 
-    def _ensure_filtered_egress(self, env_vars: dict[str, str]) -> None:
+    def _ensure_filtered_egress(self, env_vars: dict[str, str], plan: _CredentialPlan | None = None) -> None:
         if self.config.internet_policy.is_filtered:
-            self._egress.ensure_started(self._configured_egress_rules(env_vars))
+            self._egress.ensure_started(self._configured_egress_rules(env_vars, plan))
 
     def cleanup_egress_proxy(self) -> None:
         self._egress.close()
@@ -338,7 +337,10 @@ class ContainerRunner:
             finally:
                 self.cleanup_agent_tools()
 
-    def _configured_egress_rules(self, env_vars: dict[str, str]) -> tuple[EndpointRule, ...]:
+    def _configured_egress_rules(
+        self, env_vars: dict[str, str], plan: _CredentialPlan | None = None
+    ) -> tuple[EndpointRule, ...]:
+        plan = plan or self._credential_plan(env_vars)
         rules = {
             EndpointRule("host.docker.internal", int(env_vars.get("API_PORT", "8000")), inspect_tools=False),
         }
@@ -349,15 +351,14 @@ class ContainerRunner:
             rules.add(
                 EndpointRule("host.docker.internal", int(env_vars.get("MCP_SERVER_PORT", "9954")), inspect_tools=False)
             )
+        policy = self.config.internet_policy
+        if "AGENT_MODEL_ID" in env_vars:
+            policy = replace(policy, model_id=env_vars["AGENT_MODEL_ID"])
         rules.update(
             provider_endpoint_rules(
-                self.config.internet_policy,
+                policy,
                 env_vars,
-                codex_subscription_auth=(
-                    self.config.internet_policy.is_filtered
-                    and (self.config.internet_policy.agent_name or "").casefold() == "codex"
-                    and _codex_subscription_auth_available(Path.home() / ".codex" / "auth.json")
-                ),
+                codex_subscription_auth=plan.codex.uses_subscription,
             )
         )
         rules.update(
@@ -428,15 +429,8 @@ class ContainerRunner:
             raise RuntimeError(f"Could not {action}: {detail}")
         return result
 
-    def _mount_codex_credentials(self, args: list[str]) -> None:
+    def _mount_codex_credentials(self, args: list[str], auth_src: Path) -> None:
         """Copy auth read-only for agents; share only the auth file for judge refreshes."""
-        if self.config.codex_auth == "none":
-            return
-        auth_src = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "auth.json"
-        # Reject symlinks + check readability (files may be root-owned from container writes).
-        if auth_src.is_symlink() or not auth_src.is_file() or not os.access(auth_src, os.R_OK):
-            return
-
         if self.config.codex_auth == "shared":
             args.extend(["-v", f"{auth_src.resolve()}:/root/.codex/auth.json:rw"])
             return
@@ -448,27 +442,44 @@ class ContainerRunner:
         args.extend(["-v", f"{auth_dst}:/root/.codex/auth.json:ro"])
         self._credential_tmps.append(tmp)
 
-    def _run_uses_aws(self, extra_env: dict[str, str] | None = None) -> bool:
-        """Whether this run resolves AWS credentials, and so needs ~/.aws."""
+    def _credential_plan(self, extra_env: dict[str, str] | None = None) -> _CredentialPlan:
+        """Select implicit credentials before adding the caller's explicit overrides."""
+        shared = self.config.codex_auth == "shared"
+        if not self.config.forward_host_credentials:
+            return _CredentialPlan(None, set(), read_codex_auth(os.environ) if shared else CodexAuth(), False)
 
-        def lookup(name: str) -> str:
-            # First source that *defines* the var wins, matching how
-            # _build_env_flags layers them. A caller setting it empty is
-            # masking it, not deferring to the host.
-            for source in (extra_env or {}, self.config.env_vars, os.environ):
-                if name in source:
-                    return str(source[name] or "")
-            return ""
+        policy = self.config.internet_policy
+        agent = (policy.agent_name or "").casefold()
+        explicit = {**self.config.env_vars, **(extra_env or {})}
+        env = ChainMap(explicit, os.environ)  # an explicit empty value masks the host
+        # A previous run's shell model must not override this run's policy.
+        model = explicit.get("AGENT_MODEL_ID", policy.model_id or os.environ.get("AGENT_MODEL_ID", "")).strip()
+        try:
+            provider = agent_provider(agent, model, env)
+        except ValueError:
+            provider = None
+            if agent or model:
+                logger.warning(
+                    "Unknown model provider for agent '%s' and model '%s': no provider credentials were forwarded. "
+                    "Set the ones it needs in the agent's kickoff_env.",
+                    agent,
+                    model,
+                )
 
-        def is_aws_model(model: str) -> bool:
-            provider = model.split("/", 1)[0].casefold()
-            return any(provider == p or provider.startswith(f"{p}-") for p in self.AWS_MODEL_PROVIDERS)
+        names = agent_credential_vars(agent, model, env, provider, self.PROVIDER_VARS)
+        names.update(self.RUN_VARS)
+        login = CodexAuth()
+        if shared or (self.config.codex_auth == "copy" and agent == "codex" and provider == "openai"):
+            login = read_codex_auth(os.environ)
+            # An invalid selected profile must not silently switch to a different host account.
+            if login.path is not None:
+                names.difference_update(("OPENAI_API_KEY", "OPENAI_API_BASE", "OPENAI_BASE_URL"))
 
-        if any(lookup(var) for var in self.AWS_CREDENTIAL_VARS):
-            return True
-        # A default profile in ~/.aws/config needs no AWS_* var set, so the
-        # model id is the only signal left that an AWS run needs the mount.
-        return any(is_aws_model(lookup(var)) for var in self.MODEL_ID_VARS)
+        # An explicit AWS identity also opts into the AWS mount. Legacy standalone
+        # runners without an agent or model may select an AWS identity via the host.
+        aws_env = explicit if agent or model else env
+        mount_aws = provider == "bedrock" or any(aws_env.get(var) for var in self.AWS_CREDENTIAL_VARS)
+        return _CredentialPlan(provider, names, login, mount_aws, model)
 
     def cleanup_credential_tmps(self) -> None:
         """Remove throwaway credential directories."""
@@ -476,18 +487,24 @@ class ContainerRunner:
             shutil.rmtree(tmp, ignore_errors=True)
         self._credential_tmps = []
 
-    def _build_env_vars(self, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    def _build_env_vars(
+        self, extra_env: dict[str, str] | None = None, *, plan: _CredentialPlan | None = None
+    ) -> dict[str, str]:
         env_vars = dict(self.config.env_vars)
+        plan = plan or self._credential_plan(extra_env)
 
-        # Forward API keys from host (skip empty values to avoid overriding
-        # other auth mechanisms like OAuth subscription tokens)
-        for var in self.API_KEY_VARS if self.config.forward_host_credentials else ():
+        # Forward the agent's own API keys from host (skip empty values to avoid
+        # overriding other auth mechanisms like OAuth subscription tokens)
+        for var in plan.host_vars:
             if var in os.environ and var not in env_vars and os.environ[var]:
                 env_vars[var] = os.environ[var]
 
         if extra_env:
             env_vars.update(extra_env)
 
+        if plan.model:
+            env_vars["AGENT_MODEL_ID"] = plan.model
+        apply_client_aliases((self.config.internet_policy.agent_name or "").casefold(), plan.provider, env_vars)
         if self.config.internet_policy.agent_name == "codex" and env_vars.get("AGENT_API_BASE"):
             env_vars.setdefault("CODEX_HOME", "/logs")
 
@@ -496,12 +513,12 @@ class ContainerRunner:
         for name in ("JUDGE_MODEL_ID", "JUDGE_API_BASE", "JUDGE_API_KEY"):
             env_vars.pop(name, None)
         # A bedrock/ agent authenticates with AWS, so host Anthropic credentials belong to the judge.
-        if is_bedrock_model(env_vars.get("AGENT_MODEL_ID", "")):
+        if plan.provider == "bedrock":
             for name in ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
                 env_vars.pop(name, None)
             # A filtered container can't reach the instance metadata service or an SSO cache refresh,
             # so pass the host's resolved AWS chain (profile, SSO, instance role) in as plain keys.
-            if self.config.forward_host_credentials and not env_vars.get("AWS_ACCESS_KEY_ID"):
+            if not env_vars.get("AWS_ACCESS_KEY_ID") and not env_vars.get("AWS_BEARER_TOKEN_BEDROCK"):
                 resolved = _host_aws_credentials()
                 if resolved:
                     env_vars.update(resolved)
@@ -543,8 +560,9 @@ class ContainerRunner:
 
         return env_vars
 
-    def _build_env_flags(self, extra_env: dict[str, str] | None = None) -> list[str]:
-        env_vars = self._build_env_vars(extra_env)
+    def _build_env_flags(self, env_vars: dict[str, str] | None = None) -> list[str]:
+        if env_vars is None:
+            env_vars = self._build_env_vars()
         if self.config.internet_policy.is_filtered:
             env_vars.update(self._egress.environment())
 
@@ -553,7 +571,10 @@ class ContainerRunner:
             flags.extend(["-e", f"{key}={value}"])
         return flags
 
-    def _build_base_docker_args(self, extra_env: dict[str, str] | None = None) -> list[str]:
+    def _build_base_docker_args(
+        self, extra_env: dict[str, str] | None = None, *, plan: _CredentialPlan | None = None
+    ) -> list[str]:
+        plan = plan or self._credential_plan(extra_env)
         if not self.config.cluster_access and not self.config.internet_policy.is_filtered:
             # Only the filtered egress boundary withholds the API proxy and SREGym's MCP server;
             # with open internet the container shares the host's network and reaches both.
@@ -598,13 +619,11 @@ class ContainerRunner:
         # SSO and CLI cache tokens, which a run against another provider has no
         # use for.
         aws_dir = Path.home() / ".aws"
-        if self.config.forward_host_credentials and aws_dir.is_dir():
-            if self._run_uses_aws(extra_env):
-                args.extend(["-v", f"{aws_dir.resolve()}:/root/.aws:ro"])
-            else:
-                logger.debug("Skipping ~/.aws mount: no AWS credentials selected for this run")
+        if plan.mount_aws and aws_dir.is_dir():
+            args.extend(["-v", f"{aws_dir.resolve()}:/root/.aws:ro"])
 
-        self._mount_codex_credentials(args)
+        if plan.codex.has_credentials and plan.codex.path is not None:
+            self._mount_codex_credentials(args, plan.codex.path)
 
         for port in self.config.published_ports:
             args.extend(["-p", port])
@@ -655,15 +674,28 @@ class ContainerRunner:
         return output
 
     def build_docker_command(self, exec_input: ExecInput) -> list[str]:
-        env_vars = self._build_env_vars(exec_input.env)
-        self._ensure_filtered_egress(env_vars)
-        cmd = self._build_base_docker_args(exec_input.env)
+        plan = self._credential_plan(exec_input.env)
+        env_vars = self._build_env_vars(exec_input.env, plan=plan)
+        self._ensure_filtered_egress(env_vars, plan)
+        cmd = self._build_base_docker_args(plan=plan)
+        if (
+            self.config.internet_policy.agent_name == "gemini"
+            and env_vars.get("GOOGLE_GEMINI_BASE_URL")
+            and env_vars.get("GEMINI_API_KEY")
+        ):
+            # Otherwise Gemini CLI infers gateway auth from a custom URL, which
+            # its headless mode rejects even when an API key is present.
+            directory = tempfile.mkdtemp(prefix="sregym-gemini-")
+            self._credential_tmps.append(directory)
+            settings = Path(directory) / "settings.json"
+            settings.write_text('{"security":{"auth":{"selectedType":"gemini-api-key"}}}')
+            cmd.extend(["-v", f"{settings}:/root/.gemini/settings.json:ro"])
         suffix = uuid.uuid4().hex[:8]
         if exec_input.label:
             container_name = f"sregym-{exec_input.label}-{suffix}"
             cmd.extend(["--name", container_name])
             exec_input.container_name = container_name
-        cmd.extend(self._build_env_flags(exec_input.env))
+        cmd.extend(self._build_env_flags(env_vars))
         cmd.append(self.config.image)
         cmd.append(exec_input.command)
         return cmd
