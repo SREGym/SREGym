@@ -16,8 +16,7 @@ class State(TypedDict):
     # number or rounds used to finish assigned tasks
     # num_rounds: int
     num_steps: int
-    # number of rounds used for rectifying submission
-    # rec_submission_rounds: int
+    reminded: bool
     submitted: bool
     # submit_tried: bool
     # ans: dict
