@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from sregym.conductor.oracles.operator_misoperation.non_existent_storage_mitigation import (
     NonExistentStorageClassMitigationOracle,
 )
@@ -15,8 +17,8 @@ class FakeKubectl:
                 "tikv": {"storageClassName": "openebs-hostpath"},
             }
         }
-        self.pd_pvcs = pd_pvcs or []
-        self.tikv_pvcs = tikv_pvcs or []
+        self.pd_pvcs = [_pvc("pd-basic-pd-0")] if pd_pvcs is None else pd_pvcs
+        self.tikv_pvcs = [_pvc("tikv-basic-tikv-0")] if tikv_pvcs is None else tikv_pvcs
 
     def exec_command(self, command):
         if command.startswith("kubectl get tidbcluster"):
@@ -46,7 +48,9 @@ def _pod(name, *, phase="Running", ready=True, container_ready=True, terminating
     }
 
 
-def _oracle(components, *, cluster=None, pd_pvcs=None, tikv_pvcs=None):
+def _oracle(components=None, *, cluster=None, pd_pvcs=None, tikv_pvcs=None):
+    if components is None:
+        components = {component: [_pod(f"basic-{component}-0")] for component in ("pd", "tikv", "tidb")}
     kubectl = FakeKubectl(
         components,
         cluster=cluster,
@@ -165,6 +169,7 @@ def test_evaluate_fails_when_storage_class_is_fixed_but_tikv_is_unready():
     assert result["pod_readiness"]["success"] is False
     assert result["success"] is False
 
+
 def test_cluster_query_failure_does_not_report_recovery():
     class FailingKubectl(FakeKubectl):
         def exec_command(self, command):
@@ -209,71 +214,135 @@ def test_pvc_query_failure_does_not_report_recovery():
     assert result["error"] == "PVC query failed"
 
 
-
-def _pvc(name, *, storage_class="openebs-hostpath", phase="Bound"):
+def _pvc(name, *, storage_class="openebs-hostpath", phase="Bound", terminating=False):
+    metadata = {"name": name}
+    if terminating:
+        metadata["deletionTimestamp"] = "2026-12-27T00:00:00Z"
     return {
-        "metadata": {"name": name},
+        "metadata": metadata,
         "spec": {"storageClassName": storage_class},
         "status": {"phase": phase},
     }
 
 
+@pytest.mark.parametrize(
+    ("pd_pvcs", "tikv_pvcs", "missing"),
+    [
+        ([], [], ["pd-basic-pd-0", "tikv-basic-tikv-0"]),
+        ([], None, ["pd-basic-pd-0"]),
+        (None, [], ["tikv-basic-tikv-0"]),
+        ([_pvc("pd-log-basic-pd-0")], None, ["pd-basic-pd-0"]),
+        (None, [_pvc("tikv-basic-tikv-1")], ["tikv-basic-tikv-0"]),
+    ],
+)
+def test_evaluate_requires_both_primary_pvcs(pd_pvcs, tikv_pvcs, missing):
+    result = _oracle(pd_pvcs=pd_pvcs, tikv_pvcs=tikv_pvcs).evaluate()
+
+    assert result["success"] is False
+    assert result["missing_pvcs"] == missing
+
+
+@pytest.mark.parametrize(
+    "pd_pvcs",
+    [
+        [_pvc("pd-basic-pd-0", terminating=True)],
+        [_pvc("pd-basic-pd-0"), _pvc("pd-log-basic-pd-0", terminating=True)],
+    ],
+)
+def test_evaluate_rejects_terminating_bound_claims(pd_pvcs):
+    result = _oracle(pd_pvcs=pd_pvcs).evaluate()
+
+    assert result["success"] is False
+    assert result["terminating_pvcs"] == [pd_pvcs[-1]["metadata"]["name"]]
+
+
 def test_evaluate_does_not_accept_unbound_or_lost_pvcs():
-    oracle = _oracle(
-        {
-            "pd": [_pod("basic-pd-0")],
-            "tikv": [_pod("basic-tikv-0")],
-            "tidb": [_pod("basic-tidb-0")],
-        },
-        pd_pvcs=[_pvc("pd-data", phase="Bound")],
-        tikv_pvcs=[_pvc("tikv-data", phase="Lost")],
-    )
+    oracle = _oracle(tikv_pvcs=[_pvc("tikv-basic-tikv-0", phase="Lost")])
 
     result = oracle.evaluate()
 
     assert result["fault_applied"] is False
     assert result["success"] is False
-    assert result["unbound_pvcs"] == ["tikv-data"]
+    assert result["unbound_pvcs"] == ["tikv-basic-tikv-0"]
 
 
-def test_evaluate_accepts_only_bound_pvcs_with_valid_storage_classes():
-    oracle = _oracle(
-        {
-            "pd": [_pod("basic-pd-0")],
-            "tikv": [_pod("basic-tikv-0")],
-            "tidb": [_pod("basic-tidb-0")],
-        },
-        pd_pvcs=[_pvc("pd-data")],
-        tikv_pvcs=[_pvc("tikv-data")],
-    )
+def test_ready_cluster_without_prefault_data_evidence_cannot_pass():
+    assert _oracle().evaluate()["success"] is False
+
+
+def test_evaluate_accepts_only_bound_pvcs_with_valid_storage_classes(monkeypatch):
+    from sregym.conductor.oracles.operator_misoperation import fleetcast_data
+
+    oracle = _oracle()
+    baseline = {1: "saved-row"}
+    verified = []
+    monkeypatch.setattr(fleetcast_data, "capture_baseline", lambda kube: baseline)
+    monkeypatch.setattr(fleetcast_data, "verify_recovery", lambda kube, snapshot: verified.append(snapshot))
+    oracle.capture_baseline()
 
     result = oracle.evaluate()
 
     assert result["success"] is True
+    assert verified == [baseline]
     assert result["unbound_pvcs"] == []
 
 
-def test_evaluate_detects_bad_storage_class_in_cluster_spec_and_pvcs():
-    cluster = {
-        "spec": {
-            "pd": {"storageClassName": "nonexistent-storage-class"},
-            "tikv": {"storageClassName": "openebs-hostpath"},
-        }
-    }
+def test_storage_readiness_cannot_hide_application_failure(monkeypatch):
+    from sregym.conductor.oracles.operator_misoperation import fleetcast_data
+
+    def failed_check(kube, snapshot):
+        raise RuntimeError("missing telemetry")
+
+    oracle = _oracle()
+    monkeypatch.setattr(fleetcast_data, "capture_baseline", lambda kube: {1: "saved-row"})
+    monkeypatch.setattr(fleetcast_data, "verify_recovery", failed_check)
+    oracle.capture_baseline()
+    result = oracle.evaluate()
+    assert result["success"] is False
+    assert result["error"] == "missing telemetry"
+
+
+@pytest.mark.parametrize("component", ["pd", "tikv"])
+def test_evaluate_detects_bad_storage_class_in_cluster_spec(component):
+    oracle = _oracle()
+    oracle.kubectl.cluster["spec"][component]["storageClassName"] = "nonexistent-storage-class"
+
+    result = oracle.evaluate()
+
+    assert result["success"] is False
+    assert result["fault_applied"] is True
+
+
+def test_evaluate_detects_bad_pd_storage_volume_even_before_a_claim_exists():
+    oracle = _oracle()
+    oracle.kubectl.cluster["spec"]["pd"]["storageVolumes"] = [
+        {"name": "backup", "storageClassName": "openebs-hostpath"},
+        {"name": "log", "storageClassName": "nonexistent-storage-class"},
+    ]
+
+    result = oracle.evaluate()
+
+    assert result["success"] is False
+    assert result["fault_applied"] is True
+
+
+def test_evaluate_rejects_bad_storage_class_on_an_extra_bound_claim():
     oracle = _oracle(
-        {
-            "pd": [_pod("basic-pd-0")],
-            "tikv": [_pod("basic-tikv-0")],
-            "tidb": [_pod("basic-tidb-0")],
-        },
-        cluster=cluster,
-        pd_pvcs=[_pvc("pd-data", storage_class="nonexistent-storage-class", phase="Pending")],
-        tikv_pvcs=[_pvc("tikv-data")],
+        pd_pvcs=[_pvc("pd-basic-pd-0"), _pvc("pd-log-basic-pd-0", storage_class="nonexistent-storage-class")]
     )
 
     result = oracle.evaluate()
 
     assert result["success"] is False
     assert result["fault_applied"] is True
+
+
+def test_evaluate_rejects_an_extra_pending_claim():
+    oracle = _oracle(pd_pvcs=[_pvc("pd-basic-pd-0"), _pvc("pd-log-basic-pd-0", phase="Pending")])
+
+    result = oracle.evaluate()
+
+    assert result["success"] is False
+    assert result["fault_applied"] is False
     assert result["any_pvc_pending"] is True
-    assert result["unbound_pvcs"] == ["pd-data"]
+    assert result["unbound_pvcs"] == ["pd-log-basic-pd-0"]
