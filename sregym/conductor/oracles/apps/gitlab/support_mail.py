@@ -19,7 +19,8 @@ early failure:
 - Recurrence probe, as left by the agent and again after a routine restart of the gitlab-ce pod:
   team members open new escalations while Redis answers as slowly as in the incident (every reply
   about 2 s late for 8 s: a Chaos Mesh NetworkChaos delay on the pods behind the gitlab-redis
-  Service), with mail jobs finishing during the slow period and deferred mail retried afterwards.
+  Service). Each probe must observe both an SMTP acceptance and a deferred job leaving
+  the retry set during a slowdown. The observations may come from different episodes.
   Every probe notification must be delivered exactly once.
 
 Reported, not graded (``collateral``): pods replaced since handover, GitLab/Redis configuration
@@ -30,8 +31,8 @@ Grading budget. The longest path is the *repaired* one, because it pays for two 
 reconfigure boots: ``_wait_service`` while the agent's own ``GITLAB_OMNIBUS_CONFIG`` change rolls,
 and the cold pod replacement of ``_restart_gitlab``. Worst case against the declared caps is
 900 (service) + 420 (drain) + 1450 (as-left probe: 600 settle + 4 x 160 episodes + 210 settle)
-+ 1820 (restart: 20 + 900 rollout + 900 service) + 1130 (restart probe) + 120 (final grade and
-collateral) = 5840 s, far above any budget worth declaring. So the oracle carries its own deadline
++ 1820 (restart: 20 + 900 rollout + 900 service) + 1450 (restart probe) + 120 (final grade and
+collateral) = 6160 s, far above any budget worth declaring. So the oracle carries its own deadline
 (``evaluation_timeout_seconds`` less ``GRADING_RESERVE_S``) and shortens each wait to the time it
 has left, rather than being killed mid-grade: a typical repaired run is about 2200 s, and a run
 whose boots are slow enough to crowd out the restart probe is reported ``grading_incomplete``
@@ -315,10 +316,14 @@ class GitLabSupportMailOracle(Oracle):
     #: Left of the declared budget for the final grade, the collateral report and the runner's own
     #: overhead, so the oracle returns a verdict instead of being killed while it holds one.
     GRADING_RESERVE_S = 300
-    #: The restart probe is not worth starting without room for a cold omnibus boot plus two episodes.
-    RESTART_PROBE_S = 1100
     DRAIN_S = 420
     PROBE_SETTLE_S = 90
+    # The first episode defers mail. A retry may still be queued when the next
+    # slowdown ends, especially during a cold boot. Use the same number of
+    # opportunities before and after restart and grade every delivery.
+    PROBE_EPISODES = 4
+    # Preserve 570 seconds of boot headroom plus the episodes and final drain.
+    RESTART_PROBE_S = 570 + PROBE_EPISODES * EPISODE_S + PROBE_SETTLE_S + 120
 
     FAILURE_CLASSES = {
         "gitlab_unavailable": FailureClass.AGENT_ERROR,
@@ -643,7 +648,7 @@ class GitLabSupportMailOracle(Oracle):
         collateral = self._collateral(expected, jobs, counts)
         if api and sidekiq:
             try:
-                probe = self._probe(4, "as left")
+                probe = self._probe(self.PROBE_EPISODES, "as left")
                 report["recurrence"] = probe
                 if probe["repeated"]:
                     failures.append(("recurrence_repeated", {"repeated": probe["repeated"]}))
@@ -656,14 +661,14 @@ class GitLabSupportMailOracle(Oracle):
             except Exception as exc:  # noqa: BLE001
                 failures.append(self._read_failure("recurrence", exc))
             if self._left(self.RESTART_PROBE_S) < self.RESTART_PROBE_S:
-                report["restart"] = "skipped: not enough grading budget left for a cold boot and two episodes"
+                report["restart"] = "skipped: not enough grading budget left for a cold boot and the full probe"
                 failures.append(("grading_incomplete", {"stage": "restart", "seconds_left": round(self._left(1e9))}))
             else:
                 try:
                     api2, sidekiq2 = self._restart_gitlab()
                     report["restart"] = {"api": api2, "sidekiq": sidekiq2}
                     if api2 and sidekiq2:
-                        probe = self._probe(2, "after restart")
+                        probe = self._probe(self.PROBE_EPISODES, "after restart")
                         report["recurrence_after_restart"] = probe
                         if probe["repeated"]:
                             failures.append(("recurrence_after_restart_repeated", {"repeated": probe["repeated"]}))

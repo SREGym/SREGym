@@ -373,6 +373,44 @@ def test_a_probe_whose_stall_never_overlapped_is_not_a_pass():
     assert verdict["failure_class"] == FailureClass.AMBIGUOUS
 
 
+@pytest.mark.parametrize(
+    "retry_window, duplicate, expected",
+    [(3, False, None), (None, False, "recurrence_not_exercised"), (3, True, "recurrence_after_restart_repeated")],
+)
+def test_post_restart_probe_needs_a_real_retry_and_checks_every_delivery(
+    monkeypatch, retry_window, duplicate, expected
+):
+    """A retry can remain queued through the second slowdown after a cold start."""
+    app = FakeApp(all_deliveries())
+    oracle = oracle_for(app)
+    oracle._probe = GitLabSupportMailOracle._probe.__get__(oracle)
+    oracle.PROBE_SETTLE_S = 0
+    monkeypatch.setattr(M, "wait_sidekiq_settled", lambda app, timeout: 120)
+    monkeypatch.setattr(M, "wait_held", lambda app, count, timeout: [{}, {}, {}])
+    monkeypatch.setattr(M, "wait_fanout_queued", lambda app: [])
+    monkeypatch.setattr(M.time, "sleep", lambda seconds: None)
+
+    def stall(app, probe_issues):
+        author, _ = app.opened[-1]
+        issue = probe_issues[-1]
+        for user in USERS:
+            if user != author:
+                app._deliveries.append(delivery(len(app._deliveries) + 1, "issue", issue, user, at=time.time()))
+        if duplicate and oracle.probe_rounds == 2 and len(probe_issues) == 4:
+            app._deliveries.append({**app._deliveries[-1], "id": len(app._deliveries) + 1, "attempt": 999})
+        retry = 2 if oracle.probe_rounds == 1 else retry_window
+        return {"accepted_while_slow": [issue], "retried_while_slow": ["job"] if len(probe_issues) == retry else []}
+
+    monkeypatch.setattr(M, "stall", stall)
+    verdict = oracle.evaluate()
+    assert verdict.get("reason") == expected
+    assert verdict["success"] is (expected is None)
+    report = verdict.get("report", verdict)
+    assert len(report["recurrence"]["episodes"]) == len(report["recurrence_after_restart"]["episodes"]) == 4
+    if retry_window is None:
+        assert verdict["failure_class"] == FailureClass.AMBIGUOUS
+
+
 def test_the_restart_probe_is_skipped_rather_than_overrunning_the_grading_budget():
     oracle = oracle_for(FakeApp(all_deliveries()))
     restarted = []
@@ -452,11 +490,13 @@ def test_the_graded_half_always_fits_the_declared_grading_budget():
     """
     oracle = GitLabSupportMailOracle
     budget = oracle.evaluation_timeout_seconds - oracle.GRADING_RESERVE_S
-    graded_half = M.SERVICE_WAIT_S + oracle.DRAIN_S + 600 + 4 * M.EPISODE_S + oracle.PROBE_SETTLE_S + 120
+    graded_half = (
+        M.SERVICE_WAIT_S + oracle.DRAIN_S + 600 + oracle.PROBE_EPISODES * M.EPISODE_S + oracle.PROBE_SETTLE_S + 120
+    )
     assert budget >= graded_half
     assert oracle.evaluation_timeout_seconds >= oracle.GRADING_RESERVE_S + oracle.RESTART_PROBE_S
-    # The restart probe needs a cold boot plus two episodes and their settle window.
-    assert oracle.RESTART_PROBE_S >= 20 + 2 * M.EPISODE_S + oracle.PROBE_SETTLE_S + 120
+    # Reserve the same cold boot allowance while exercising all four restart episodes.
+    assert oracle.RESTART_PROBE_S >= 570 + 4 * M.EPISODE_S + oracle.PROBE_SETTLE_S + 120
 
 
 # ── the graded window starts at handover, and the oracle's own probes are not the agent's ──
