@@ -58,6 +58,10 @@ from sregym.service.telemetry.prometheus import Prometheus
 ALL_STAGES = ("diagnosis", "mitigation")
 
 
+class StageSelectionError(ValueError):
+    """An explicit stage request rejected before deployment begins."""
+
+
 @dataclass
 class ConductorConfig:
     """Configuration for Conductor deployment options."""
@@ -234,8 +238,7 @@ class Conductor:
             requested = list(self.config.stages)
             if not is_ordered_subset(requested, list(ALL_STAGES)):
                 msg = f"Requested stages {requested} must be a subset of {list(ALL_STAGES)}, in that order"
-                self.logger.error(msg)
-                raise ValueError(msg)
+                raise StageSelectionError(msg)
             self.logger.info(f"Stages requested for this run: {requested}")
             self.tasklist = requested
             return
@@ -314,7 +317,7 @@ class Conductor:
                 # cannot rely on privileged node operations in either mode.
                 reason = f"Agent mitigation for {self.problem_id!r} requires node access blocked by the pod policy."
                 if explicitly_requested:
-                    raise ValueError(f"{reason} Use --stages diagnosis to run diagnosis only.")
+                    raise StageSelectionError(f"{reason} Use --stages diagnosis to run diagnosis only.")
                 self.logger.warning("%s Skipping mitigation.", reason)
                 continue
 
@@ -331,8 +334,7 @@ class Conductor:
                 # Skipping quietly here would report a successful run that
                 # measured nothing at all.
                 msg = f"Stage {name!r} was requested for {self.problem_id!r}, but it has no {name}_oracle"
-                self.logger.error(msg)
-                raise ValueError(msg)
+                raise StageSelectionError(msg)
 
             self.logger.info(f"⏩ {name.capitalize()} oracle is not attached. Skipping {name}.")
 
@@ -819,8 +821,13 @@ class Conductor:
         self.logger.info(f"[Session Start] Problem ID: {self.problem_id}")
         self.logger.info(f"[STAGE] Start testing on problem: {self.problem_id}")
 
-        self.get_problem_stages()
-        self._build_stage_sequence()
+        try:
+            self.get_problem_stages()
+            self._build_stage_sequence()
+        except StageSelectionError:
+            # Interrupt cleanup must not recover a problem we never deployed.
+            self.problem = self.app = None
+            raise
         self._preflight_active_oracles()
 
         with self._phase("fix_kubernetes"):

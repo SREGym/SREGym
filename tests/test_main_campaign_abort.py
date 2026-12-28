@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 
 from sregym.agent_registry import AgentRegistration
+from sregym.service.kubectl import ContainerPlatformError
 
 
 def _load_main_module():
@@ -304,16 +305,55 @@ def test_cleanup_deadline_covers_namespace_deletion_and_honors_override(monkeypa
     assert benchmark_main.CLEANUP_DRAIN_TIMEOUT_SECONDS == 900
 
 
-@pytest.mark.parametrize("platform_failure, expected_attempts", [(True, 1), (False, 3)])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_unsupported_stage_aborts_before_deployment_or_recovery(monkeypatch, tmp_path, interrupt):
+    benchmark_main = _load_main_module()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(benchmark_main.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(benchmark_main.LAUNCHER, "cleanup_all", Mock())
+    monkeypatch.setattr(benchmark_main, "request_shutdown", Mock())
+    stop_event = threading.Event()
+    problem_id = "node_clock_drift_hotel_reservation"
+    problem = SimpleNamespace(app=Mock(), mitigation_requires_node_access=True, mitigation_oracle=Mock())
+    conductor = object.__new__(benchmark_main.Conductor)
+    conductor.config = benchmark_main.ConductorConfig(stages=("mitigation",))
+    conductor.logger = Mock()
+    conductor.problems = Mock(
+        get_problem_ids=Mock(return_value=[problem_id]), get_problem_instance=Mock(return_value=problem)
+    )
+    conductor._submission_lock = threading.RLock()
+    conductor._submission_generation = 0
+    conductor._aborted_submission_generations = set()
+    conductor._submit_future = None
+    conductor._pending_submission_stages = {}
+    conductor.clear_cluster_egress_boundary = Mock()
+    conductor.dependency_check = Mock(side_effect=lambda _: stop_event.set() if interrupt else None)
+    conductor.fix_kubernetes = Mock(side_effect=AssertionError("must reject before deployment"))
+    conductor.finish_problem_in_background = Mock()
+    conductor.wait_for_submission_work = AsyncMock()
+
+    benchmark_main._run_driver_and_shutdown(conductor, use_external_harness=True, stop_event=stop_event)
+
+    conductor.problems.get_problem_instance.assert_called_once_with(problem_id)
+    conductor.fix_kubernetes.assert_not_called()
+    conductor.finish_problem_in_background.assert_not_called()
+    assert isinstance(benchmark_main._driver_error, benchmark_main.BenchmarkCampaignAborted)
+    assert "--stages diagnosis" in str(benchmark_main._driver_error)
+    assert not benchmark_main._driver_results
+    assert not list(tmp_path.rglob("*.csv"))
+
+
+@pytest.mark.parametrize(
+    "error_type, expected_attempts", [(ContainerPlatformError, 1), (RuntimeError, 3), (ValueError, 3)]
+)
 @pytest.mark.parametrize("cleanup_budget", [None, 300, 900])
 def test_deployment_retries_only_transient_failures(
-    monkeypatch, tmp_path, platform_failure, expected_attempts, cleanup_budget
+    monkeypatch, tmp_path, error_type, expected_attempts, cleanup_budget
 ):
     benchmark_main = _load_main_module()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(benchmark_main.asyncio, "sleep", AsyncMock())
     monkeypatch.setattr(benchmark_main, "get_profile", lambda: "full")
-    error_type = benchmark_main.ContainerPlatformError if platform_failure else RuntimeError
     conductor = SimpleNamespace(
         problems=Mock(get_problem_ids=Mock(return_value=["problem"])),
         results={},
