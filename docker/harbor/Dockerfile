@@ -3,7 +3,7 @@
 # and the agent's tools. Not --privileged and no devices; the task adds
 # SYS_ADMIN and NET_ADMIN (see local-docker.yaml and docs/harbor.md).
 FROM rancher/k3s:v1.32.5-k3s1@sha256:b75eac801bbc91b4584769c840f346683c7740d72f83e630088370f8e1eb2c8a AS k3s
-FROM ghcr.io/astral-sh/uv:0.8.22 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
