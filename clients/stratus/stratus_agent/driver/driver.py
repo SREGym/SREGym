@@ -151,7 +151,8 @@ def save_combined_trajectory(all_trajectories, problem_id, output_dir=None):
         return msg_dict
 
     try:
-        with open(trajectory_file, "w", encoding="utf-8") as f:
+        pending = trajectory_file.with_suffix(".jsonl.tmp")
+        with pending.open("w", encoding="utf-8") as f:
             # Write metadata
             total_events = sum(len(traj.get("events", [])) for traj in all_trajectories)
             metadata = {
@@ -206,7 +207,8 @@ def save_combined_trajectory(all_trajectories, problem_id, output_dir=None):
                         }
                         f.write(json.dumps(error_event) + "\n")
 
-        logger.info(f"[Driver] Saved trajectory to {trajectory_file}")
+        pending.replace(trajectory_file)
+        logger.debug(f"[Driver] Saved trajectory to {trajectory_file}")
         return trajectory_file
     except Exception as e:
         logger.error(f"[Driver] Failed to save trajectory: {e}", exc_info=True)
@@ -394,7 +396,7 @@ async def diagnosis_task_main():
     return agent_exec_stats
 
 
-async def diagnosis_with_localization_task_main():
+async def diagnosis_with_localization_task_main(*, on_event=None):
     """Run diagnosis task (formerly called localization)."""
     logger.info("loading configs")
     file_parent_dir = Path(__file__).resolve().parent.parent
@@ -419,13 +421,13 @@ async def diagnosis_with_localization_task_main():
         ),
     ]
     start_time = time.perf_counter()
-    agent, last_state, graph_events = await diagnosis_single_run(first_run_initial_messages)
+    agent, last_state, graph_events = await diagnosis_single_run(first_run_initial_messages, on_event=on_event)
     agent_time = time.perf_counter() - start_time
     agent_exec_stats = dict()
-    usage_metadata = next(iter(agent.callback.usage_metadata.items()))[1]
-    agent_exec_stats["input_tokens"] = usage_metadata["input_tokens"]
-    agent_exec_stats["output_tokens"] = usage_metadata["output_tokens"]
-    agent_exec_stats["total_tokens"] = usage_metadata["total_tokens"]
+    # A provider can omit usage, or fail before the callback records a turn.
+    usage_metadata = next(iter(agent.callback.usage_metadata.values()), {})
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        agent_exec_stats[key] = usage_metadata.get(key)
     # assuming time in seconds.
     agent_exec_stats["time"] = str(agent_time)
     agent_exec_stats["steps"] = last_state.values["num_steps"]
@@ -799,14 +801,20 @@ async def main():
         target_stages={"diagnosis", "mitigation", "done"},
     )
     diagnosis_fault_summary = "No diagnosis summary is available because this benchmark starts at mitigation."
+    diagnosis_agent_last_state = None
 
     if benchmark_status == "diagnosis":
+        # The runner can stop the container mid-inference. A graph state already
+        # contains the entire conversation; the final save restores every event.
+        def checkpoint(event):
+            save_combined_trajectory([{"stage": "diagnosis", "events": [event]}], current_problem, problem_dir)
+
         logger.info("*" * 25 + " Starting [diagnosis agent] for [diagnosis] " + "*" * 25)
         (
             diagnosis_agent_exec_stats,
             diagnosis_agent_last_state,
             diagnosis_graph_events,
-        ) = await diagnosis_with_localization_task_main()
+        ) = await diagnosis_with_localization_task_main(on_event=checkpoint)
         all_trajectories.append({"stage": "diagnosis", "events": diagnosis_graph_events})
         agent_names.append("diagnosis_agent")
         agent_in_tokens.append(diagnosis_agent_exec_stats["input_tokens"])
@@ -819,6 +827,7 @@ async def main():
         agent_oracle_results.append(diagnosis_agent_exec_stats["oracle_results"])
         logger.info("*" * 25 + " Finished [diagnosis agent] " + "*" * 25)
 
+    if diagnosis_agent_last_state is not None and diagnosis_agent_last_state.values["submitted"]:
         file_parent_dir = Path(__file__).resolve().parent.parent
         diagnosis_agent_config_path = file_parent_dir.parent / "configs" / "diagnosis_agent_config.yaml"
         diagnosis_agent_config = yaml.safe_load(diagnosis_agent_config_path.read_text())
@@ -869,6 +878,8 @@ async def main():
         agent_rollback_stack.extend(mitigation_agent_exec_stats["rollback_stack"])
         agent_oracle_results.extend(mitigation_agent_exec_stats["oracle_results"])
         logger.info("*" * 25 + " Finished [mitigation agent] " + "*" * 25)
+    elif benchmark_status == "diagnosis":
+        logger.warning("Benchmark still in diagnosis; skipping mitigation and saving the trajectory.")
     else:
         logger.warning(
             f"Unexpected benchmark status: {benchmark_status}. Expected 'mitigation' or 'done'. "
