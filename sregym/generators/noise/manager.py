@@ -4,6 +4,10 @@ real-world system noise (CI/CD churn, transient network blips, etc.).
 
 No MCP coupling: noise is injected as real Kubernetes CRDs, not by
 intercepting tool responses.
+
+The experiments and their targets are a fixed function of the problem, the
+stage and the injection cycle, so every agent and attempt meets the same noise.
+Targets are workloads: which of a workload's replicas is hit is not fixed.
 """
 
 import contextlib
@@ -57,6 +61,10 @@ class NoiseManager:
         self.active_experiments: list[dict[str, str]] = []
         self._background_thread: threading.Thread | None = None
         self._last_injection_time: float = 0
+        self._problem_id = ""
+        self._workloads: list[str] | None = None  # possible targets, fixed before the fault
+        self._window = 0  # start() calls for this problem: one per stage
+        self._cycle = 0  # injections since the last start()
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -70,6 +78,14 @@ class NoiseManager:
 
     def set_problem_context(self, context: dict[str, Any]):
         self.target_namespace = context.get("namespace")
+        self._problem_id = context.get("problem_id") or ""
+        self._window = 0
+        self._workloads = None
+        if self.target_namespace:
+            try:
+                self._workloads = sorted(self._list_workload_pods(include_pending=True))
+            except Exception as e:
+                logger.warning(f"Could not list noise targets; Chaos Mesh will pick a random pod: {e}")
         logger.info(f"Noise target namespace: {self.target_namespace}")
 
     # ── Lifecycle ─────────────────────────────────────────────────────
@@ -82,6 +98,10 @@ class NoiseManager:
             if self._background_thread is not None:
                 raise RuntimeError("Previous noise worker must be stopped before restarting noise")
             self._stop_event.clear()
+            # Count by stage, not by total injections: how long an agent spends on
+            # diagnosis must not change the noise it meets during mitigation.
+            self._window += 1
+            self._cycle = 0
             self._ensure_chaos_mesh_installed()
             if self._stop_event.is_set():
                 return
@@ -133,22 +153,92 @@ class NoiseManager:
         if now - self._last_injection_time < COOLDOWN:
             return
 
-        n = min(MAX_CONCURRENT, len(EXPERIMENT_CATALOG))
-        selected = random.sample(EXPERIMENT_CATALOG, n)
+        if self._workloads == []:
+            logger.warning(f"Skipping noise cycle: {self.target_namespace} has no target workloads")
+            self._cycle += 1
+            self._last_injection_time = now
+            return
 
-        for template in selected:
+        rng = random.Random(f"{self._problem_id}:{self._window}:{self._cycle}")
+        n = min(MAX_CONCURRENT, len(EXPERIMENT_CATALOG))
+        selected = rng.sample(EXPERIMENT_CATALOG, n)
+
+        # Resolve every target first: pod-kill changes which pods exist.
+        for template, (workload, pod) in [(template, self._choose_target(rng)) for template in selected]:
             if self._stop_event.is_set():
                 break
-            self._apply_experiment(template)
+            if workload and not pod:
+                # Another workload would give this attempt different noise.
+                logger.warning(f"Skipping noise experiment {template['name']}: {workload} has no pods")
+                continue
+            self._apply_experiment(template, pod)
 
+        self._cycle += 1
         self._last_injection_time = now
+
+    def _list_workload_pods(self, *, include_pending: bool = False) -> dict[str, list[str]]:
+        """Map each workload in the target namespace to its running pods."""
+        selector = "" if include_pending else " --field-selector=status.phase=Running"
+        output = self.kubectl.exec_command_checked(
+            f"kubectl get pods -n {self.target_namespace}{selector} -o json",
+            timeout=30,
+        )
+        phases = {"Pending", "Running"} if include_pending else {"Running"}
+        workloads: dict[str, list[str]] = {}
+        for pod in json.loads(output)["items"]:
+            phase = (pod.get("status") or {}).get("phase")
+            if phase not in phases:
+                continue
+            metadata = pod["metadata"]
+            owners = metadata.get("ownerReferences") or []
+            # Whether a Job's pod still exists depends on timing.
+            if any(owner.get("kind") == "Job" for owner in owners):
+                continue
+            statefulset = next(
+                (owner["name"] for owner in owners if owner.get("kind") == "StatefulSet" and owner.get("name")),
+                None,
+            )
+            if statefulset:
+                workload = statefulset
+            else:
+                # Drop the template hash, which changes when an agent edits a Deployment.
+                template_hash = (metadata.get("labels") or {}).get("pod-template-hash")
+                workload = metadata.get("generateName") or metadata["name"]
+                if template_hash:
+                    workload = workload.removesuffix(f"{template_hash}-")
+                workload = workload.removesuffix("-")
+            pods = workloads.setdefault(workload, [])
+            if phase == "Running" and not metadata.get("deletionTimestamp"):
+                pods.append(metadata["name"])
+        return workloads
+
+    def _choose_target(self, rng: random.Random) -> tuple[str | None, str | None]:
+        """Choose a workload and one of its current pods.
+
+        The workload comes from the list fixed at the start of the problem, so what
+        happens to the application later cannot change the choice. Returns no pod
+        if the workload has none, and neither if targets cannot be listed.
+        """
+        # Draw even if the lookup fails, so that later draws in this cycle do not shift.
+        draw = rng.random()
+        if not self._workloads:
+            return None, None
+        try:
+            pods = self._list_workload_pods()
+        except Exception as e:
+            logger.warning(f"Could not list noise targets; Chaos Mesh will pick a random pod: {e}")
+            return None, None
+        workload = self._workloads[int(draw * len(self._workloads))]
+        return workload, min(pods.get(workload) or [], default=None)
 
     # ── Experiment application ────────────────────────────────────────
 
-    def _apply_experiment(self, template: dict):
+    def _apply_experiment(self, template: dict, target_pod: str | None = None):
         spec = copy.deepcopy(template["spec"])
         duration_str = f"{DURATION}s"
         self._format_placeholders(spec, self.target_namespace or "default", duration_str)
+        if target_pod:
+            spec["selector"] = {"pods": {self.target_namespace: [target_pod]}}
 
         timestamp = int(time.time())
         rand_suffix = random.randint(100, 999)
@@ -172,7 +262,7 @@ class NoiseManager:
 
             out = self.kubectl.exec_command(f"kubectl apply -f {tmp_path}")
             os.remove(tmp_path)
-            logger.info(f"Applied noise experiment {name}: {out}")
+            logger.info(f"Applied noise experiment {name} to {target_pod or 'a random pod'}: {out}")
 
             with self._lock:
                 self.active_experiments.append({"name": name, "kind": kind})
