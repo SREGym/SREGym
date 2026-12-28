@@ -550,14 +550,36 @@ def test_non_running_pods_are_not_targets(noise):
     noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
     noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
 
+    assert noise._choose_target(random.Random(0)) == ("cart", "cart-7f9-zzzzz")
     command = noise.kubectl.exec_command_checked.call_args.args[0]
     assert "--field-selector=status.phase=Running" in command
-    assert noise._choose_target(random.Random(0)) == ("cart", "cart-7f9-zzzzz")
 
     # If only non-running pods remain, the experiment is skipped.
     listing[0] = json.dumps({"items": pods["items"][:2]})
     noise._maybe_inject()
     assert noise.active_experiments == []
+
+
+def test_pending_workloads_at_context_capture_become_targets_once_running(noise):
+    pending = json.loads(_pods("flagd", phase="Pending"))
+    pending["items"].extend(json.loads(_pods("stale", phase="Failed"))["items"])
+    pending["items"].extend(json.loads(_pods("done", phase="Succeeded"))["items"])
+    listing = [json.dumps(pending)]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+
+    capture_command = noise.kubectl.exec_command_checked.call_args.args[0]
+    assert "--field-selector=status.phase=Running" not in capture_command
+    assert noise._workloads == ["flagd"]
+
+    noise._maybe_inject()
+    assert noise.active_experiments == []
+
+    listing[0] = _pods("flagd", phase="Running")
+    noise._last_injection_time = 0
+    noise._maybe_inject()
+    assert len(noise.active_experiments) == 2
+    assert noise._choose_target(random.Random(0)) == ("flagd", "flagd-7f9-aaaaa")
 
 
 def test_failed_initial_listing_does_not_adopt_later_workloads(noise):

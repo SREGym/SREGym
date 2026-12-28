@@ -83,7 +83,7 @@ class NoiseManager:
         self._workloads = None
         if self.target_namespace:
             try:
-                self._workloads = sorted(self._list_workload_pods())
+                self._workloads = sorted(self._list_workload_pods(include_pending=True))
             except Exception as e:
                 logger.warning(f"Could not list noise targets; Chaos Mesh will pick a random pod: {e}")
         logger.info(f"Noise target namespace: {self.target_namespace}")
@@ -176,15 +176,18 @@ class NoiseManager:
         self._cycle += 1
         self._last_injection_time = now
 
-    def _list_workload_pods(self) -> dict[str, list[str]]:
+    def _list_workload_pods(self, *, include_pending: bool = False) -> dict[str, list[str]]:
         """Map each workload in the target namespace to its running pods."""
+        selector = "" if include_pending else " --field-selector=status.phase=Running"
         output = self.kubectl.exec_command_checked(
-            f"kubectl get pods -n {self.target_namespace} --field-selector=status.phase=Running -o json",
+            f"kubectl get pods -n {self.target_namespace}{selector} -o json",
             timeout=30,
         )
+        phases = {"Pending", "Running"} if include_pending else {"Running"}
         workloads: dict[str, list[str]] = {}
         for pod in json.loads(output)["items"]:
-            if (pod.get("status") or {}).get("phase") != "Running":
+            phase = (pod.get("status") or {}).get("phase")
+            if phase not in phases:
                 continue
             metadata = pod["metadata"]
             owners = metadata.get("ownerReferences") or []
@@ -205,7 +208,7 @@ class NoiseManager:
                     workload = workload.removesuffix(f"{template_hash}-")
                 workload = workload.removesuffix("-")
             pods = workloads.setdefault(workload, [])
-            if not metadata.get("deletionTimestamp"):
+            if phase == "Running" and not metadata.get("deletionTimestamp"):
                 pods.append(metadata["name"])
         return workloads
 
