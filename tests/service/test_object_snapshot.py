@@ -17,6 +17,7 @@ class FakeApi:
     def __init__(self):
         self.store = {}
         self.immutable = set()
+        self.failures = {}  # method -> number of requests still to fail
         self.calls = []
 
     def add(self, collection, name, owned=False, **content):
@@ -28,6 +29,9 @@ class FakeApi:
     def call_api(self, path, method, body=None, **_):
         if method != "GET":
             self.calls.append((method, path))
+        if self.failures.get(method):
+            self.failures[method] -= 1
+            raise ApiException(status=503)
         if method == "GET" and path not in self.store:
             items = [item for key, item in self.store.items() if key.rpartition("/")[0] == path]
             return SimpleNamespace(data=json.dumps({"items": items}))
@@ -157,3 +161,40 @@ def test_a_failed_read_raises_instead_of_looking_empty(api, snapshotter, monkeyp
     monkeypatch.setattr(api, "call_api", fail)
     with pytest.raises(ApiException):
         snapshotter.capture()
+
+
+@pytest.mark.parametrize(
+    ("collection", "name"),
+    [
+        (f"{DEFAULT}/configmaps", "chaos-mesh-notes"),
+        (f"{DEFAULT}/configmaps", "metrics-server"),
+        ("/apis/apps/v1/namespaces/default/deployments", "metrics-server"),
+        (PRIORITY, "chaos-mesh"),
+    ],
+)
+def test_infrastructure_names_do_not_hide_unrelated_leftovers(api, snapshotter, collection, name):
+    baseline = snapshotter.capture()
+    api.add(collection, name, spec=_workload())
+
+    assert _restored(snapshotter, baseline)
+    assert f"{collection}/{name}" not in api.store
+
+
+def test_recreating_a_deleted_config_map_restarts_its_users(api, snapshotter):
+    baseline = snapshotter.capture()
+    del api.store[f"{KUBE_SYSTEM}/configmaps/kube-proxy"]
+
+    assert _restored(snapshotter, baseline)
+    assert [path for method, path in api.calls if method == "PATCH"] == [f"{APPS}/daemonsets/kube-proxy"]
+
+
+def test_a_failed_restart_is_a_difference_until_a_retry_succeeds(api, snapshotter):
+    baseline = snapshotter.capture()
+    api.store[f"{KUBE_SYSTEM}/configmaps/kube-proxy"]["data"] = {"config.conf": "agent"}
+    api.failures["PATCH"] = 1
+
+    snapshotter.restore(baseline)
+    assert snapshotter.differences(baseline) == [("restart users of", "ConfigMap", "kube-system/kube-proxy")]
+
+    assert _restored(snapshotter, baseline)
+    assert [method for method, _ in api.calls].count("PATCH") == 2

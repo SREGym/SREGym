@@ -77,10 +77,10 @@ _PRESERVED_INFRA_RESOURCES = {
     "CustomResourceDefinition": frozenset({"blockdevices.openebs.io", "blockdeviceclaims.openebs.io"}),
     "StorageClass": frozenset({"openebs-hostpath", "openebs-device"}),
     # metrics-server is installed into kube-system after the baseline capture.
-    "ServiceAccount": frozenset({"metrics-server"}),
-    "RoleBinding": frozenset({"metrics-server-auth-reader"}),
-    "Service": frozenset({"metrics-server"}),
-    "Deployment": frozenset({"metrics-server"}),
+    "ServiceAccount": frozenset({"kube-system/metrics-server"}),
+    "RoleBinding": frozenset({"kube-system/metrics-server-auth-reader"}),
+    "Service": frozenset({"kube-system/metrics-server"}),
+    "Deployment": frozenset({"kube-system/metrics-server"}),
 }
 
 # How long asynchronous deletions and controller updates may take to settle
@@ -97,8 +97,21 @@ def _is_preserved_infra_resource(kind: str, name: str) -> bool:
     return name in _PRESERVED_INFRA_RESOURCES.get(kind, ())
 
 
-def _is_preserved_object(kind: str, name: str) -> bool:
-    return _is_chaos_mesh_resource(name) or _is_preserved_infra_resource(kind, name)
+# The cluster-scoped kinds in the Chaos Mesh chart. Its other objects are in its own namespace.
+_CHAOS_MESH_KINDS = frozenset(
+    {
+        "ClusterRole",
+        "ClusterRoleBinding",
+        "CustomResourceDefinition",
+        "MutatingWebhookConfiguration",
+        "ValidatingWebhookConfiguration",
+    }
+)
+
+
+def _is_preserved_object(kind: str, key: str) -> bool:
+    """True for infrastructure kept between problems. ``key`` is "name" or "namespace/name"."""
+    return (kind in _CHAOS_MESH_KINDS and _is_chaos_mesh_resource(key)) or _is_preserved_infra_resource(kind, key)
 
 
 @dataclass

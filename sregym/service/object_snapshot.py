@@ -150,13 +150,15 @@ Snapshot = dict[str, dict[str, dict | None]]
 class ObjectSnapshotter:
     """Read and restore the objects listed in OBJECT_KINDS.
 
-    ``is_preserved(kind, name)`` marks objects the conductor installs after the
+    ``is_preserved(kind, key)`` marks objects the conductor installs after the
     baseline and keeps between problems. They are neither recorded nor touched.
     """
 
     def __init__(self, is_preserved: Callable[[str, str], bool], api_client: client.ApiClient | None = None):
         self._api = api_client or client.ApiClient()
         self._is_preserved = is_preserved
+        # Restored ConfigMaps whose workloads have not all been restarted yet.
+        self._pending_restarts: set[str] = set()
 
     def capture(self) -> Snapshot:
         """Read every tracked object. Raises rather than return a partial snapshot."""
@@ -168,9 +170,9 @@ class ObjectSnapshotter:
                     metadata = item["metadata"]
                     # An owner's controller creates and removes owned objects
                     # itself; restoring the owner is what restores them.
-                    if metadata.get("ownerReferences") or self._is_preserved(kind.kind, metadata["name"]):
-                        continue
                     key = f"{namespace}/{metadata['name']}" if namespace else metadata["name"]
+                    if metadata.get("ownerReferences") or self._is_preserved(kind.kind, key):
+                        continue
                     # kubeadm edits kube-public/cluster-info when join tokens expire.
                     restorable = kind.restorable and namespace not in ("kube-public", "kube-node-lease")
                     snapshot[kind.kind][key] = desired_state(kind, item) if restorable else None
@@ -179,7 +181,8 @@ class ObjectSnapshotter:
     def differences(self, baseline: Snapshot) -> list[tuple[str, str, str]]:
         """Compare the cluster with a snapshot as (action, kind, key), in restore order.
 
-        ``action`` is what would undo the difference: delete, create or replace.
+        ``action`` is what would undo the difference: delete, create or replace, or
+        "restart users of" for a restored ConfigMap that workloads may not have loaded.
         """
         current = self.capture()
         result = []
@@ -199,7 +202,7 @@ class ObjectSnapshotter:
                 for key in sorted(before.keys() & now.keys())
                 if before[key] and before[key] != now[key]
             ]
-        return result
+        return result + [("restart users of", "ConfigMap", key) for key in sorted(self._pending_restarts)]
 
     def restore(self, baseline: Snapshot) -> list[str]:
         """Undo every difference once and return what was attempted.
@@ -208,6 +211,8 @@ class ObjectSnapshotter:
         """
         changes = []
         for action, kind_name, key in self.differences(baseline):
+            if action == "restart users of":
+                continue  # Handled below, together with those this call adds.
             kind = _KINDS[kind_name]
             description = f"{action} {kind_name} {key}"
             logger.info(f"Restoring baseline: {description}")
@@ -216,12 +221,25 @@ class ObjectSnapshotter:
                 if action == "delete":
                     self._delete(kind, key)
                 elif action == "create":
-                    self._request("POST", self._path(kind, key, collection=True), baseline[kind_name][key])
+                    self._create(kind, key, baseline[kind_name][key] or {})
                 else:
                     self._replace(kind, key, baseline[kind_name][key] or {})
             except ApiException as error:
                 logger.warning(f"Failed to {description}: {error.status} {error.reason}")
+        # Last, so that restarted workloads start from their restored specs.
+        for key in sorted(self._pending_restarts):
+            try:
+                self._restart_config_map_users(*key.split("/"))
+                self._pending_restarts.remove(key)
+            except ApiException as error:
+                logger.warning(f"Failed to restart users of ConfigMap {key}: {error.status} {error.reason}")
         return changes
+
+    def _create(self, kind: ObjectKind, key: str, desired: dict) -> None:
+        self._request("POST", self._path(kind, key, collection=True), desired)
+        if kind.kind == "ConfigMap":
+            # Its previous contents are unknown, and workloads may still run with them.
+            self._pending_restarts.add(key)
 
     def _replace(self, kind: ObjectKind, key: str, desired: dict) -> None:
         path = self._path(kind, key)
@@ -236,9 +254,9 @@ class ObjectSnapshotter:
             # Immutable fields such as a PriorityClass value need a new object.
             logger.info(f"{kind.kind} {key} cannot be updated in place; recreating it")
             self._delete(kind, key)
-            self._request("POST", self._path(kind, key, collection=True), desired)
+            self._create(kind, key, desired)
         if kind.kind == "ConfigMap" and any(live.get(f) != desired.get(f) for f in ("data", "binaryData")):
-            self._restart_config_map_users(*key.split("/"))
+            self._pending_restarts.add(key)
 
     def _restart_config_map_users(self, namespace: str, name: str) -> None:
         """Restart workloads that may still run with the replaced configuration."""
