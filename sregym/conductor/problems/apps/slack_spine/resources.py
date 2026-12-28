@@ -180,6 +180,10 @@ class WorkloadImbalanceSlack(Problem):
 
     def __init__(self, app_name: str = "slack_spine", faulty_service: str = "svc-message"):
         super().__init__(app=make_app(app_name))
+        # With 128 clients the database saturates at the chart's one-CPU
+        # limit even after routing has recovered. Give every attempt the
+        # same headroom before baseline, including both reference controls.
+        self.app.configure({"resources": {"db": {"limits": {"cpu": "6"}}}})
         self.faulty_service = [faulty_service]
         self.faulty_daemon_set = KUBE_PROXY_DAEMON_SET
         # Capacity the agent is handed; grading rejects a drop below it.
@@ -303,6 +307,12 @@ class WorkloadImbalanceSlack(Problem):
             f"kubectl rollout status deployment/{self.SURGE_NAME} -n {self.namespace} --timeout=300s", timeout=330
         )
         time.sleep(30)
+
+    @mark_fault_injected(strict=True)
+    def recover_for_grading(self):
+        """Restore routing while keeping the surge and all five replicas for verification."""
+        if not self.injector.recover_daemon_set_image_replacement(daemon_set_name="kube-proxy"):
+            raise RuntimeError("The saved kube-proxy image is missing")
 
     @mark_fault_injected
     def recover_fault(self):

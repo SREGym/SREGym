@@ -98,3 +98,36 @@ def test_recovery_removes_both_surge_objects(problem):
     commands = [call.args[0] for call in problem.kubectl.exec_command.call_args_list]
     assert f"kubectl delete deployment {problem.SURGE_NAME} -n slack-spine --ignore-not-found" in commands
     assert f"kubectl delete configmap {problem.SURGE_SCRIPT_CONFIGMAP} -n slack-spine --ignore-not-found" in commands
+
+
+def test_database_headroom_is_applied_before_the_surge(monkeypatch):
+    from sregym.conductor.problems.apps.slack_spine import resources
+
+    app = Mock(namespace="slack-spine")
+    monkeypatch.setattr(resources, "make_app", lambda name: app)
+    monkeypatch.setattr(resources, "configure_port", Mock())
+    monkeypatch.setattr(resources, "VirtualizationFaultInjector", Mock())
+    problem = WorkloadImbalanceSlack()
+    app.configure.assert_called_once_with({"resources": {"db": {"limits": {"cpu": "6"}}}})
+    assert problem.SURGE_THREADS == 128
+    assert problem.injected_replicas == 5
+
+
+def test_reference_repair_preserves_the_surge_and_capacity(problem):
+    problem.injector = Mock()
+    problem.injector_for_scale = Mock()
+    problem.fault_injected = True
+    problem.recover_for_grading()
+    problem.injector.recover_daemon_set_image_replacement.assert_called_once_with(daemon_set_name="kube-proxy")
+    assert not problem.injector_for_scale.mock_calls
+    assert not problem.kubectl.mock_calls
+    assert not problem.fault_injected
+
+
+def test_failed_reference_repair_is_reported(problem):
+    problem.injector = Mock()
+    problem.injector.recover_daemon_set_image_replacement.return_value = False
+    problem.fault_injected = True
+    with pytest.raises(RuntimeError, match="saved kube-proxy image"):
+        problem.recover_for_grading()
+    assert problem.fault_injected
