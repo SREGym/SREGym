@@ -584,3 +584,46 @@ def test_the_reference_fix_does_not_report_its_cache_as_disabled():
 def test_the_root_cause_rubric_describes_the_cause_not_the_repair():
     assert "recommendation_server.py" not in problem_module.ROOT_CAUSE
     assert "no graceful" in problem_module.ROOT_CAUSE
+
+
+@pytest.mark.parametrize("count", [25, 137])
+def test_delayed_recovery_drains_large_backlogs_without_repeated_deletes(problem, monkeypatch, count):
+    clock = Clock()
+    monkeypatch.setattr(problem_module, "time", clock)
+    children = [f"networkchaos.chaos-mesh.org/catalog-latency-{i}" for i in range(count)]
+    late = "networkchaos.chaos-mesh.org/catalog-latency-late"
+    deleted = []
+
+    def run(command, **kwargs):
+        if "get crd" in command:
+            return CRDS
+        if command.startswith("kubectl get"):
+            if clock.now >= 120:
+                return ""
+            return "\n".join(children + ([late] if clock.now >= 64 else []))
+        assert command.startswith("kubectl delete ")
+        names = command.split(" -n ")[0].split()[2:]
+        assert 1 <= len(names) <= 16
+        deleted.extend(names)
+        return ""
+
+    problem.kubectl.exec_command_checked.side_effect = run
+    problem._delete_chaos()
+    assert deleted == [*children, late]
+    assert clock.now == 120
+
+
+def test_cleanup_observes_recovery_at_the_deadline(problem, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(problem_module, "time", clock)
+
+    def run(command, **kwargs):
+        if "get crd" in command:
+            return CRDS
+        if command.startswith("kubectl get") and clock.now < 60:
+            return "networkchaos.chaos-mesh.org/catalog-latency"
+        return ""
+
+    problem.kubectl.exec_command_checked.side_effect = run
+    problem._delete_chaos()
+    assert clock.now == 60

@@ -23,6 +23,7 @@ import re
 import shlex
 import string
 import time
+from itertools import batched
 from pathlib import Path
 
 import yaml
@@ -771,10 +772,21 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
         """Stop the Schedule and let Chaos Mesh recover every generated delay before deletion completes."""
         if not self._chaos_crds_installed():
             return
-        deadline = time.monotonic() + 60
         left = self._chaos_objects()
+        # After a full attempt there can be over a hundred children waiting
+        # for the controller to undo their network changes. A single, steady
+        # grading delay still uses the shorter recovery budget.
+        budget_s = 180 if len(left) > 1 else 60
+        deadline = time.monotonic() + budget_s
+        requested: set[str] = set()
         while left:
-            for name in left:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"chaos objects named {self.CHAOS_NAME}* still present after {budget_s}s: {left}")
+            # Stop the producer before deleting children. A last reconciliation
+            # can still add children, so issue deletes for newly observed names.
+            requested.intersection_update(left)
+            new = [name for name in left if name not in requested]
+            for name in new:
                 if not name.startswith("schedule.chaos-mesh.org/"):
                     continue
                 try:
@@ -785,16 +797,19 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
                 except RuntimeError as exc:
                     if "NotFound" not in str(exc):
                         raise
-            # Delete children explicitly, independent of garbage collection of the Schedule. Children may outlive
-            # a previously deleted Schedule or appear during its last reconciliation. Keep their recovery finalizers.
-            self.kubectl.exec_command_checked(
-                f"kubectl delete {' '.join(left)} -n {self.namespace} "
-                "--ignore-not-found --cascade=background --wait=false",
-                timeout=30,
-            )
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"chaos objects named {self.CHAOS_NAME}* still present after 60s: {left}")
+            # Limit each kubectl invocation and avoid resubmitting every delete
+            # while the controller processes its recovery finalizers.
+            for batch in batched(new, 16):
+                if time.monotonic() >= deadline:
+                    break
+                self.kubectl.exec_command_checked(
+                    f"kubectl delete {' '.join(batch)} -n {self.namespace} "
+                    "--ignore-not-found --cascade=background --wait=false",
+                    timeout=30,
+                )
+                requested.update(batch)
             time.sleep(2)
+            # Always make a fresh observation before declaring a timeout.
             left = self._chaos_objects()
 
     def _chaos_objects(self) -> list[str]:
