@@ -18,6 +18,8 @@
   "slack-spine-pgbouncer": "ghcr.io/sregym/slack-spine:20261014-pgbouncer@sha256:fe2beb2cd9731690b7630134eed47412900c9b7c519bdffbbd008072e74cb86c",
   "slack-spine-python": "ghcr.io/sregym/slack-spine:20261014-python@sha256:5951f314f564b3258416884f553a0d3a4cd52cd328cd73d6472b9b7d3b159d80",
   "slack-spine-toolbox": "ghcr.io/sregym/slack-spine:20261014-toolbox@sha256:75bccb38739742c94472d8a1917f22d6d9d87f992d9260ae7ce05a659f05b55b",
+  "larkbank": "ghcr.io/sregym/larkbank:20261221@sha256:9f49b0c4eea8f113675ae33a1ba0f2d6c5de70a38649cdd0b1f02d245b509ad3",
+  "larkbank-hidden": "ghcr.io/sregym/larkbank:20261221-hidden@sha256:52305b2f7956f5adf955fdd5e3000b223d380e8a9d627c1d33e6322dea214749",
   "mattermost-server": "ghcr.io/sregym/mattermost:11.7.0@sha256:82b758dbf24caecc7690097fa7b6a33216b2e9e4e5527fbf67033009969f4875",
   "stripe-backend": "ghcr.io/sregym/stripe-marathon:20261010@sha256:2bb5997c3fa8177e77045e59ff17d66ca20e8040a666e28848ca4b8bd9406cc9",
   "openwhisk-controller": "ghcr.io/sregym/openwhisk:20260913-controller@sha256:5e0192aa01f0f1dd01aeec01a4ca94880060afd5a1507b8bc5420e8af6fdce36",
