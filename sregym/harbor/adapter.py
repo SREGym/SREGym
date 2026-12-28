@@ -347,10 +347,9 @@ def inspect_problems(problem_ids: list[str] | None = None) -> Inspection:
     )
 
 
-# Paths an overlay may carry: the package the backend imports and the image pins
-# it resolves at import time. Everything else in the image (charts, Docker
-# build files, dependencies) must match the base image.
-OVERLAY_PATHS = ("sregym", "docker/images.lock.json")
+# Keep the MCP entrypoint's pod-policy handshake in sync with the backend.
+# Other MCP files, charts, build files and dependencies stay in the base image.
+OVERLAY_PATHS = ("sregym", "mcp_server/sregym_mcp_server.py", "docker/images.lock.json")
 OVERLAY_DIR = "overlay"
 OVERLAY_DELETIONS = ".overlay-deleted"
 _OVERLAY_DOCKERFILE = f"""
@@ -654,8 +653,8 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--overlay-base",
         default=None,
-        help="Commit the --backend-image was built from. Each task then carries the files under sregym/ that "
-        "changed since, so tasks for problems not in the published image (e.g. a private dataset) build on it",
+        help="Commit the --backend-image was built from. Each task carries changes since that commit to "
+        "sregym/, the MCP server entrypoint and docker/images.lock.json",
     )
     args = parser.parse_args(argv)
 
