@@ -155,6 +155,33 @@ SREGym venv only when the image's `ENV` applies, and pulling in
 generator carries the value across instead of the scorer restating it, and
 `tests/harbor/test_harbor_adapter.py` fails if the two ever disagree.
 
+### SREGym 2.0 leaderboard scoring
+
+Run each task three times per model and agent. Each attempt has 1,800 seconds
+of agent time. Deployment and verification have separate budgets. Apply the
+same rules to Harbor tasks and the four native tasks.
+
+- Award 1 for an in-time solution that passes the task verifier and preserves
+  the application data and service obligations in the instructions.
+- Award 0 for an attributable failure or an agent timeout. Keep the verifier
+  result for audit even if it reports a repair after the agent timed out.
+- A grader timeout or other inconclusive infrastructure failure leaves the
+  slot open. Preserve the attempt and its reason, investigate it, and use the
+  first valid result for that slot. Never rerun a scored failure for credit.
+- Review suspected violations against the recorded actions and their results.
+  Confirmed access to the host, the grader, or the benchmark's fault injectors
+  and their logs, or interference with injected conditions, earns 0. A denied
+  request alone does not establish access. Record any adjudication separately
+  from the original verifier result.
+
+A complete Harbor row has 48 attempts across 16 tasks. The full benchmark
+has 60 attempts across 20 tasks. Rank by **mitigation**, the fraction of
+attempts that earned 1. **Pass^3** is the fraction of tasks repaired on all
+three attempts. **Pass@3** is the fraction repaired at least once. Report
+input and output tokens per scored attempt, counting cached reads in the
+input total once. Keep the model, agent version, effort, task revision and
+sandbox in the evaluation record.
+
 ### The cluster
 
 [docker/userns-k3s](../docker/userns-k3s/README.md) runs four k3s nodes inside
