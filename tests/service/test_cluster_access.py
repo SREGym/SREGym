@@ -11,6 +11,7 @@ def make_runner(tmp_path, **kwargs):
     kubeconfig = tmp_path / "agent.kubeconfig"
     kubeconfig.write_text("apiVersion: v1\nkind: Config\n")
     kwargs.setdefault("internet_policy", InternetPolicy.from_mode("filtered"))
+    kwargs.setdefault("codex_auth", "none")
     runner = ContainerRunner(ContainerConfig(kubeconfig_path=kubeconfig, harden_container=False, **kwargs))
     # Stand-ins for a started egress proxy, so no Docker is needed.
     runner._egress._network_name = "private-network"
