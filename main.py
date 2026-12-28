@@ -61,6 +61,25 @@ AGENT_REAP_GRACE_SECONDS = 60
 CLEANUP_DRAIN_TIMEOUT_SECONDS = float(os.environ.get("SREGYM_CLEANUP_DRAIN_TIMEOUT_S", "600"))
 
 
+def _max_deploy_retries() -> int:
+    """Deploy attempts allowed per benchmark attempt, counting the first.
+
+    From $SREGYM_MAX_DEPLOY_RETRIES; 1 disables retrying.
+    """
+    raw = os.environ.get("SREGYM_MAX_DEPLOY_RETRIES", "3")
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise ValueError(f"SREGYM_MAX_DEPLOY_RETRIES must be a whole number of at least 1, got {raw!r}")
+    return value
+
+
+# Read at import so a bad value stops the run before anything is deployed.
+MAX_DEPLOY_RETRIES = _max_deploy_retries()
+
+
 def problem_cleanup_timeout(conductor) -> float:
     """Allow stateful reference recovery its own budget after agent grading."""
     problem = getattr(conductor, "problem", None)
@@ -517,8 +536,7 @@ def driver_loop(
                     judge_backend=judge_backend,
                 )
 
-                # Retry start_problem up to 3 times to handle transient deploy failures
-                max_deploy_retries = 3
+                # Retry start_problem to handle transient deploy failures
                 result = None
                 deploy_cleanup_failed = False
                 # How many deploys this attempt cost. Recorded on the result
@@ -527,7 +545,7 @@ def driver_loop(
                 # the retry then tears down and redeploys the whole problem.
                 deploy_attempts = 0
                 hook_failed = ""
-                for deploy_attempt in range(1, max_deploy_retries + 1):
+                for deploy_attempt in range(1, MAX_DEPLOY_RETRIES + 1):
                     check_interrupted()
                     deploy_attempts = deploy_attempt
                     try:
@@ -536,7 +554,7 @@ def driver_loop(
                     except Exception as e:
                         console.log(
                             f"❌ start_problem failed for '{pid}' "
-                            f"(deploy attempt {deploy_attempt}/{max_deploy_retries}): {e}"
+                            f"(deploy attempt {deploy_attempt}/{MAX_DEPLOY_RETRIES}): {e}"
                         )
                         if isinstance(e, ContainerPlatformError):
                             console.log(
@@ -547,7 +565,7 @@ def driver_loop(
                             hook_failed = str(e)
                             console.log("⛔ A hook refused the attempt; redeploying would not change that")
                             break
-                        if deploy_attempt < max_deploy_retries:
+                        if deploy_attempt < MAX_DEPLOY_RETRIES:
                             console.log("🧹 Cleaning up before retry...")
                             cleanup_succeeded = await finish_problem_with_deadline(
                                 "cleanup_timeout_after_deploy_failure"
@@ -559,7 +577,7 @@ def driver_loop(
                             console.log(f"🔄 Retrying start_problem for '{pid}'...")
                         else:
                             console.log(
-                                f"⛔ All {max_deploy_retries} deploy attempts failed for '{pid}', skipping this attempt"
+                                f"⛔ All {MAX_DEPLOY_RETRIES} deploy attempts failed for '{pid}', skipping this attempt"
                             )
                             result = None
 
