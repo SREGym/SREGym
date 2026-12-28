@@ -33,5 +33,5 @@ level, because test collection is always blocked.
   setup or the conductor, start it by hand from `main`:
 
   ```sh
-  gh workflow run smoke-test.yml -f pr_number=<number>
+  gh workflow run smoke-test-manual.yml -f pr_number=<number>
   ```

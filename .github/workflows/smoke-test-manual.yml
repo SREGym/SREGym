@@ -1,0 +1,25 @@
+name: Manual Smoke Test
+
+# Runs the integration smoke test on a pull request before it is queued.
+#
+# GitHub attaches a manual run's checks to the branch it was started from, usually
+# main, not to the pull request. Calling the workflow from here names its check
+# "manual / smoke-test", so it can't replace the required "smoke-test" result.
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to test"
+        required: true
+        type: string
+
+run-name: "Smoke test for PR #${{ inputs.pr_number }}"
+
+permissions:
+  contents: read
+
+jobs:
+  manual:
+    uses: ./.github/workflows/smoke-test.yml
+    with:
+      pr_number: ${{ inputs.pr_number }}

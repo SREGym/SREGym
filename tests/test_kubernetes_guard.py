@@ -28,7 +28,9 @@ for owner in (config, kube_config, incluster_config):
 original_popen_init = subprocess.Popen.__init__
 @functools.wraps(original_popen_init)
 def inert_cluster_command(self, args, *rest, **kwargs):
-    if any(tool in str((args, rest, kwargs)) for tool in ("kubectl", "helm")):
+    # Leave out env: PATH can name a helm directory, as it does in CI.
+    command = (args, rest, {key: value for key, value in kwargs.items() if key != "env"})
+    if any(tool in str(command) for tool in ("kubectl", "helm")):
         return original_popen_init(self, [sys.executable, "-c", "print('inert command')"],
                                    stdout=kwargs.get("stdout"), stderr=kwargs.get("stderr"), text=kwargs.get("text"))
     return original_popen_init(self, args, *rest, **kwargs)

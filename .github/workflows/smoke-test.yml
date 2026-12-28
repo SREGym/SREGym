@@ -4,8 +4,8 @@ name: Integration Smoke Test
 # on main. Until main has a merge queue rule, it runs on pull requests and pushes
 # to main instead, so there is never a gap in coverage.
 #
-# To run it on a pull request before it is queued, start this workflow by hand and
-# give the pull request number.
+# To run it on a pull request before it is queued, use smoke-test-manual.yml, which
+# calls this workflow.
 #
 # "smoke-test" is a required check, so do not add path filters: a filtered-out
 # workflow never reports and blocks the merge. A skipped job counts as passing.
@@ -16,17 +16,18 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
-  workflow_dispatch:
+  workflow_call:
     inputs:
       pr_number:
-        description: "Pull request number to test (default: the selected branch)"
-        required: false
+        description: "Pull request number to test"
+        required: true
         type: string
 
 permissions:
   contents: read
 
 concurrency:
+  # In a called workflow, github.workflow is the caller's name.
   group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.pr_number }}
   cancel-in-progress: true
 
