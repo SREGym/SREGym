@@ -231,6 +231,15 @@ phase, so a slow diagnosis otherwise eats into mitigation's share.
 Naming a stage the problem has no oracle for is an error rather than a silent skip, so
 a typo cannot produce a run that reports success having measured nothing.
 
+#### Deploy Retries
+
+A problem that fails to deploy is cleaned up and redeployed. `SREGYM_MAX_DEPLOY_RETRIES`
+(default `3`) sets the total number of deploy attempts; `1` disables retrying.
+
+```bash
+SREGYM_MAX_DEPLOY_RETRIES=5 uv run main.py --suite sregym-lite
+```
+
 #### Container Isolation
 
 Agents always run in isolated Docker containers, preventing access to SREGym internals like problem definitions and grading logic. The image is built automatically on first run.
