@@ -47,7 +47,9 @@ def test_kube_proxy_release_name_does_not_disclose_the_fault():
 def test_workload_imbalance_uses_the_multiarch_proxy_release():
     module = importlib.import_module("sregym.conductor.problems.workload_imbalance")
     with (
-        patch.object(module, "AstronomyShop", return_value=Mock(namespace="astronomy-shop")),
+        patch.object(
+            module, "AstronomyShop", return_value=Mock(namespace="astronomy-shop", description="Astronomy Shop")
+        ),
         patch.object(module, "KubeCtl"),
         patch.object(module, "LLMAsAJudgeOracle"),
         patch.object(module, "VirtualizationFaultInjector") as injector,
