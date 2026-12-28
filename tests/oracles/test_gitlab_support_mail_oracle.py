@@ -696,3 +696,17 @@ def test_a_held_scan_can_finish_after_the_release_response_without_a_due_retry(m
         "accepted_while_slow": [200],
         "retried_while_slow": [],
     }
+
+
+@pytest.mark.parametrize(
+    ("retries", "pause"),
+    [
+        ({}, 6),
+        ({"already_due": 999.0, "later": 1010.0}, 0),
+        ({"near": 1005.5}, 0),
+        ({"later": 1012.0, "near": 1008.5}, 2.5),
+        ({"backoff": 1100.0}, 20),
+    ],
+)
+def test_probe_waits_for_the_earliest_retry_without_a_fixed_initial_pause(retries, pause):
+    assert M._next_probe_delay(retries, now=1000.0) == pause

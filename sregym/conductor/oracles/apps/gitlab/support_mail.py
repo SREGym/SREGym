@@ -236,6 +236,16 @@ def _probe_retries(app, issue_ids):
     return retries
 
 
+def _next_probe_delay(retries: dict[str, float], now: float) -> float:
+    """Align the next episode with an actual pending retry, after the previous delay recovered."""
+    if not retries:
+        return 6.0  # Normal spacing when there is nothing to align with.
+    # Opening the issue, holding its messages and installing the delay took
+    # about five seconds on CloudLab. Leave a second for the first observation.
+    # An overdue job that is still in Redis can be picked up at any moment.
+    return max(0.0, min(20.0, min(retries.values()) - now - 6.0))
+
+
 def _probe_overlap(app, issue_ids, held, retries, started, ends, released):
     """Witness a deferred job leave Redis and a held SMTP attempt complete during the delay.
 
@@ -479,11 +489,10 @@ class GitLabSupportMailOracle(Oracle):
         start = time.time()
         for index in range(episodes):
             if events:
-                # Start the next issue shortly before a retry comes due, as in the incident.
-                due = _probe_retries(app, [e["id"] for e in events]).values()
-                future = [t for t in due if t > time.time()]
-                if future:
-                    time.sleep(max(0, min(self._left(20), min(future) - time.time() - 5)))
+                # Inspect the queue as soon as stall() has confirmed recovery.
+                # A fixed sleep before this read can miss the entire retry.
+                retries = _probe_retries(app, [e["id"] for e in events])
+                time.sleep(self._left(_next_probe_delay(retries, time.time())))
             author = rng_members[(self.probe_rounds * 3 + index) % len(rng_members)]
             others = [m for m in TEAM if m != author]
             deferred = [email(m) for m in others[:2]] if index < episodes - 1 else []
@@ -516,7 +525,7 @@ class GitLabSupportMailOracle(Oracle):
             else:
                 episode = {"slowed": False, "released": app.provider_ctl("release")}
             records.append({"issue": issue["id"], "held": len(held), "busy": busy, **episode})
-            time.sleep(6)
+        time.sleep(self._left(6))
         app.provider_ctl(
             "policy",
             json.dumps(
