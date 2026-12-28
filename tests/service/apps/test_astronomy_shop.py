@@ -198,3 +198,21 @@ def test_busybox_init_containers_reuse_the_node_image():
         chart = upstream.get(name, {}).get("initContainers")
         assert chart, f"{name}: the chart dropped this init container, drop the override"
         assert containers == [{**c, "imagePullPolicy": "IfNotPresent"} for c in chart], name
+
+
+def test_postgres_capacity_is_scoped_to_the_requested_deployment():
+    for limit in (None, "512Mi"):
+        app = _app({"amd64"})
+        if limit:
+            app.postgres_memory_limit = limit
+        with (
+            patch.object(astronomy_shop, "is_svelte", return_value=False),
+            patch.object(Helm, "add_repo"),
+            patch.object(Helm, "install") as install,
+            patch.object(Helm, "assert_if_deployed"),
+        ):
+            app.deploy()
+
+        args = install.call_args.kwargs["extra_args"]
+        overrides = [a for a in args if a.startswith("components.postgresql.resources.limits.memory=")]
+        assert overrides == (["components.postgresql.resources.limits.memory=512Mi"] if limit else [])

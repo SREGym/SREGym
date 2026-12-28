@@ -22,6 +22,10 @@ class WorkloadImbalance(Problem):
     def __init__(self):
         self.kubectl = KubeCtl()
         super().__init__(app=AstronomyShop())
+        # The 500-user surge can exhaust the chart's 100 MiB limit. An OOM
+        # replaces the ephemeral order database before a repair can be graded.
+        self.app.postgres_memory_limit = "512Mi"
+        self.app.description += " Preserve existing orders and new orders placed during the incident."
         self.faulty_service = ["frontend"]
         self.faulty_daemon_set = KUBE_PROXY_DAEMON_SET
         # Capacity the agent is handed. Grading rejects a drop below it: the
