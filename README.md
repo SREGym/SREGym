@@ -74,7 +74,9 @@ SREGym is used by researchers and engineers at organizations including:
 
 <p align="center">
   <a href="https://efresur.cn/#gh-light-mode-only"><img src="assets/who-uses/light/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a><a href="https://efresur.cn/#gh-dark-mode-only"><img src="assets/who-uses/dark/enterpriseflow.png" alt="EnterpriseFlow" height="25"></a>&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://www.splunk.com/#gh-light-mode-only"><img src="assets/who-uses/light/splunk.png" alt="Splunk" height="40"></a><a href="https://www.splunk.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/splunk.png" alt="Splunk" height="40"></a>
+  <a href="https://www.splunk.com/#gh-light-mode-only"><img src="assets/who-uses/light/splunk.png" alt="Splunk" height="40"></a><a href="https://www.splunk.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/splunk.png" alt="Splunk" height="40"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://clickhouse.com/#gh-light-mode-only"><img src="assets/who-uses/light/clickhouse.png" alt="ClickHouse" height="34"></a><a href="https://clickhouse.com/#gh-dark-mode-only"><img src="assets/who-uses/dark/clickhouse.png" alt="ClickHouse" height="34"></a>&nbsp;&nbsp;&nbsp;&nbsp;
+  <a href="https://www.cncf.io/projects/holmesgpt/#gh-light-mode-only"><img src="assets/who-uses/light/holmesgpt.png" alt="HolmesGPT" height="33"></a><a href="https://www.cncf.io/projects/holmesgpt/#gh-dark-mode-only"><img src="assets/who-uses/dark/holmesgpt.png" alt="HolmesGPT" height="33"></a>
 </p>
 
 <p align="center">
