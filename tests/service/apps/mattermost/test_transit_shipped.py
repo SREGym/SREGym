@@ -59,20 +59,24 @@ def app():
     return MattermostTransitFleetsApplication()
 
 
+def checked_program(name, source):
+    tree = ast.parse(source)
+    bare = [
+        node.value.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+    ]
+    assert not bare, (name, bare)
+    comments = [t.string for t in tokenize.generate_tokens(io.StringIO(source).readline) if t.type == tokenize.COMMENT]
+    assert not comments, (name, comments)
+    return tree
+
+
 def test_shipped_programs_hold_no_bare_strings_or_comments(app):
     programs = python_programs(app)
     assert programs
     for name, source in programs.items():
-        bare = [
-            node.value.value
-            for node in ast.walk(ast.parse(source))
-            if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
-        ]
-        assert not bare, (name, bare)
-        comments = [
-            t.string for t in tokenize.generate_tokens(io.StringIO(source).readline) if t.type == tokenize.COMMENT
-        ]
-        assert not comments, (name, comments)
+        checked_program(name, source)
 
 
 def test_nothing_the_agent_reads_explains_the_mechanism(app):
@@ -96,12 +100,37 @@ def test_shipped_drops_strings_standing_alone_anywhere():
 # ---- images ------------------------------------------------------------
 
 
+def comparable_context(context):
+    # Only these programs pass through ast.unparse, whose f-string quotes vary across Python releases.
+    result = context.copy()
+    for name in context.keys() & {"srv/scaler", "srv/provisioner"}:
+        result[name] = ast.dump(checked_program(name, context[name]))
+    return result
+
+
+def test_build_context_ignores_python_quote_style_but_not_code_changes():
+    expected = comparable_context({"srv/scaler": "return_value = f'{value}%'"})
+    assert comparable_context({"srv/scaler": 'return_value = f"{value}%"'}) == expected
+    assert comparable_context({"srv/scaler": "return_value = f'{value + 1}%'"}) != expected
+
+
+@pytest.mark.parametrize("note", ["# hint", '"""hint"""'])
+def test_build_context_rejects_authors_notes(note):
+    with pytest.raises(AssertionError, match="hint"):
+        comparable_context({"srv/provisioner": f"{note}\nimport os\n"})
+
+
+@pytest.mark.parametrize("name", ["Dockerfile", "srv/start"])
+def test_build_context_compares_non_python_files_exactly(name):
+    assert comparable_context({name: "x='a'"}) != comparable_context({name: 'x="a"'})
+
+
 def test_committed_build_contexts_match_the_runtime_sources():
     """Contexts are generated; a changed program must be regenerated and its image published again."""
     from sregym.service.apps.mattermost import in_house
 
     for image in in_house.all_images():
-        assert in_house.committed_context(image) == image.context(), (
+        assert comparable_context(in_house.committed_context(image)) == comparable_context(image.context()), (
             f"docker/apps/mattermost/{image.name} is stale: run "
             "`uv run python -m sregym.service.apps.mattermost.in_house` and republish the image"
         )
