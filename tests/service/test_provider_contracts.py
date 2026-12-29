@@ -29,6 +29,7 @@ def test_registered_container_agents_have_credential_coverage():
         "claudecode_radar",
         "gemini",
         "cursor",
+        "holmesgpt",
     }
 
 

@@ -150,6 +150,7 @@ def run_preflight_check(
         "gemini": "clients.geminicli.driver",
         "cursor": "clients.cursor.driver",
         "mini-sre": "clients.mini_sre.driver",
+        "holmesgpt": "clients.holmesgpt.driver",
     }
     module_path = agent_driver_modules.get(agent_name)
     if not module_path:

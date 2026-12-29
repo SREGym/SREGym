@@ -83,6 +83,8 @@ LITELLM_PROVIDERS = {
     for prefix in ((name,) if endpoint.litellm_prefixes is None else endpoint.litellm_prefixes)
 }
 
+# Clients that call the model through LiteLLM, with its model names and environment variables.
+LITELLM_AGENTS = {"stratus", "mini-sre", "holmesgpt"}
 # Agent CLIs that talk to one provider whatever the model is called.
 AGENT_PROVIDERS = {
     "claudecode": "claude-code",
@@ -97,7 +99,7 @@ AGENT_PROVIDERS = {
 def uses_agent_api(agent: str, model: str) -> bool:
     """Only these drivers consume AGENT_API_BASE and AGENT_API_KEY."""
     return (
-        agent in {"stratus", "mini-sre"}
+        agent in LITELLM_AGENTS
         or (agent == "codex" and not is_bedrock_model(model))
         or (agent == "opencode" and model.startswith("local/"))
     )
@@ -147,7 +149,7 @@ def agent_provider(agent: str, model: str, environment: Mapping[str, str]) -> st
         return {"local": "custom", "amazon-bedrock": "bedrock", "google": "gemini"}.get(provider, provider)
     # A third-party CLI can serve Claude or Gemini under its own login. Only
     # infer a provider from a bare model for our model-driven clients.
-    if agent and agent not in AGENT_PROVIDERS and agent not in {"stratus", "mini-sre"} and "/" not in model:
+    if agent and agent not in AGENT_PROVIDERS and agent not in LITELLM_AGENTS and "/" not in model:
         raise ValueError(f"Cannot infer credentials for agent '{agent}' from a bare model")
     # Choose an explicit endpoint before interpreting the model. A compatible
     # server may serve arbitrary names, even ones that look like another vendor.
@@ -170,7 +172,7 @@ def agent_credential_vars(
     agent: str, model: str, environment: Mapping[str, str], provider: str | None, candidates: list[str]
 ) -> set[str]:
     """Select host variables according to the driver's actual authentication precedence."""
-    litellm = agent in {"stratus", "mini-sre"}
+    litellm = agent in LITELLM_AGENTS
     custom_base = uses_agent_api(agent, model) and _first_value(environment, "AGENT_API_BASE")
     dedicated_key = litellm and provider != "bedrock" and _first_value(environment, "AGENT_API_KEY")
     if custom_base or dedicated_key:
@@ -295,7 +297,7 @@ def provider_endpoint_rules(
         if provider == "local":
             return _required_custom_base(environment, agent, model)
         return _provider_rules(provider, environment)
-    if agent in {"stratus", "mini-sre"}:
+    if agent in LITELLM_AGENTS:
         if _configured_url(environment, "AGENT_API_BASE"):
             return _required_custom_base(environment, agent, model)
         return _provider_rules(_provider_from_model(model), environment)

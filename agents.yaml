@@ -131,3 +131,10 @@ agents:
       MINI_SRE_DIAGNOSIS_SHARE: "0.667"  # share of --agent-timeout diagnosis may use; mitigation has the rest
     install_script: null
     agent_version: null
+  - name: holmesgpt
+    kickoff_command: python -m clients.holmesgpt.driver
+    kickoff_workdir: .
+    kickoff_env:
+      HOLMES_MAX_STEPS: "60" # model calls per stage
+    install_script: install-holmesgpt.sh
+    agent_version: "0.50.0"

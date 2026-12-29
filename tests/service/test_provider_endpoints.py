@@ -147,8 +147,9 @@ def test_stratus_provider_allowlist_is_derived_from_selected_model(model, enviro
         ("openai/deepseek-flash", {"AGENT_API_BASE": "https://api.deepseek.com/v1"}, {"api.deepseek.com"}),
     ],
 )
-def test_mini_sre_allowlist_is_its_model_endpoint(model, environment, expected_hosts):
-    policy = InternetPolicy.from_mode("filtered", agent_name="mini-sre", model_id=model)
+@pytest.mark.parametrize("agent", ["mini-sre", "holmesgpt"])
+def test_litellm_client_allowlist_is_its_model_endpoint(agent, model, environment, expected_hosts):
+    policy = InternetPolicy.from_mode("filtered", agent_name=agent, model_id=model)
 
     rules = provider_endpoint_rules(policy, environment)
 

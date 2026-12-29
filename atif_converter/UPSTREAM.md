@@ -22,7 +22,7 @@ SREGym.
 | `opencode.py` | Harbor's `opencode.py` |
 | `copilot.py` | Harbor's `copilot_cli.py` |
 | `gemini.py` | Harbor's `gemini_cli.py` |
-| `cloudthinker.py`, `mini_sre.py`, `stratus.py` | SREGym adapters |
+| `cloudthinker.py`, `holmesgpt.py`, `mini_sre.py`, `stratus.py` | SREGym adapters |
 
 Stratus writes cumulative LangGraph snapshots. The adapter reads the last
 snapshot for each stage and combines the stages into one trajectory.

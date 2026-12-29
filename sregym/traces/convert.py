@@ -22,7 +22,7 @@ from atif.v2.documents import AtifTrajectoriesDocument
 
 from atif_converter import SUPPORTED_AGENTS, AtifConverterError
 from atif_converter import convert as convert_session
-from atif_converter.adapters import claudecode, cloudthinker, stratus
+from atif_converter.adapters import claudecode, cloudthinker, holmesgpt, stratus
 from sregym.traces.atif_v2 import SREGYM_EXTENSION, RunOutcome, root_entry, set_outcome
 
 logger = logging.getLogger(__name__)
@@ -153,6 +153,9 @@ def _find_session_file(run_dir: Path, tool: str) -> Path | None:
     if tool == "opencode":
         candidates = sorted((run_dir / "sessions").rglob("session-*.json"))
         return candidates[0] if candidates else None
+    if tool == "holmesgpt":
+        path = run_dir / holmesgpt.TRANSCRIPT_NAME
+        return path if path.is_file() else None
     if tool == "mini-sre":
         path = run_dir / "mini_sre_transcript.jsonl"
         return path if path.is_file() else None
@@ -358,11 +361,15 @@ def convert_run(
         return None
     root = root_entry(doc).trajectory
 
-    # Stratus and CloudThinker keep their stage metadata in their own extension.
+    # Stratus, CloudThinker and HolmesGPT keep their stage metadata in their own extension.
     # SREGym owns the run's metadata, so fold it into SREGym's extension here;
     # the convert-level meta (path, application, result-JSON submitted) wins.
     extensions = dict(root.extensions or {})
-    for adapter_extension in (stratus.STRATUS_EXTENSION, cloudthinker.CLOUDTHINKER_EXTENSION):
+    for adapter_extension in (
+        stratus.STRATUS_EXTENSION,
+        cloudthinker.CLOUDTHINKER_EXTENSION,
+        holmesgpt.HOLMESGPT_EXTENSION,
+    ):
         adapter_meta = extensions.pop(adapter_extension, None)
         if isinstance(adapter_meta, dict):
             sregym_meta = {**adapter_meta, **sregym_meta}
