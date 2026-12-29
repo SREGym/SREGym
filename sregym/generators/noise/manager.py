@@ -14,10 +14,8 @@ import contextlib
 import copy
 import json
 import logging
-import os
 import random
 import shlex
-import tempfile
 import threading
 import time
 from pathlib import Path
@@ -36,6 +34,11 @@ MAX_CONCURRENT = 2  # experiments per injection cycle
 DURATION = 120  # seconds each experiment lives
 COOLDOWN = 300  # seconds between injection cycles
 STOP_TIMEOUT = 30  # seconds to wait for outstanding noise work
+APPLY_TIMEOUT = 20  # seconds to create one experiment; below STOP_TIMEOUT so stop() can wait for it
+
+
+class NoiseStartError(RuntimeError):
+    """Noise was requested but cannot be injected."""
 
 
 class NoiseManager:
@@ -69,6 +72,9 @@ class NoiseManager:
         self._lifecycle_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._chaos_mesh_ready = False
+        self._chaos_mesh_error = ""  # why the last readiness check failed
+        self.experiments_applied = 0  # for the current problem
+        self.experiments_failed = 0
 
     # ── Context from Conductor ────────────────────────────────────────
 
@@ -80,6 +86,8 @@ class NoiseManager:
         self.target_namespace = context.get("namespace")
         self._problem_id = context.get("problem_id") or ""
         self._window = 0
+        self.experiments_applied = 0
+        self.experiments_failed = 0
         self._workloads = None
         if self.target_namespace:
             try:
@@ -91,7 +99,11 @@ class NoiseManager:
     # ── Lifecycle ─────────────────────────────────────────────────────
 
     def start(self):
-        """Start the background noise injection loop."""
+        """Start the background noise injection loop.
+
+        Raises NoiseStartError if Chaos Mesh is not usable. Returns without
+        starting if stop() is called in the meantime.
+        """
         with self._lifecycle_lock:
             if self.running:
                 return
@@ -106,8 +118,7 @@ class NoiseManager:
             if self._stop_event.is_set():
                 return
             if not self._chaos_mesh_ready:
-                logger.warning("Chaos Mesh is not ready; noise will not be injected.")
-                return
+                raise NoiseStartError(f"Chaos Mesh is not ready: {self._chaos_mesh_error or 'unknown reason'}")
             self.running = True
             self._background_thread = threading.Thread(target=self._background_loop, daemon=True)
             self._background_thread.start()
@@ -256,18 +267,20 @@ class NoiseManager:
         }
 
         try:
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False) as tmp:
-                yaml.dump(crd, tmp)
-                tmp_path = tmp.name
-
-            out = self.kubectl.exec_command(f"kubectl apply -f {tmp_path}")
-            os.remove(tmp_path)
+            out = self.kubectl.exec_command_checked(
+                ["kubectl", "apply", "-f", "-"], input_data=yaml.safe_dump(crd), timeout=APPLY_TIMEOUT
+            )
+            self.experiments_applied += 1
             logger.info(f"Applied noise experiment {name} to {target_pod or 'a random pod'}: {out}")
 
             with self._lock:
                 self.active_experiments.append({"name": name, "kind": kind})
         except Exception as e:
+            self.experiments_failed += 1
             logger.error(f"Failed to apply noise experiment {name}: {e}")
+            # A timed-out request may still have created it.
+            with self._lock:
+                self.active_experiments.append({"name": name, "kind": kind})
 
     @staticmethod
     def _format_placeholders(d: dict, target_namespace: str, duration: str):
@@ -431,8 +444,12 @@ class NoiseManager:
             time.sleep(2)
 
     def _ensure_chaos_mesh_installed(self):
-        """Check if Chaos Mesh is installed; install if missing."""
+        """Check if Chaos Mesh is installed; install if missing.
+
+        Sets _chaos_mesh_ready, or _chaos_mesh_error when it is not ready.
+        """
         self._chaos_mesh_ready = False
+        self._chaos_mesh_error = ""
         try:
             ns_check = self.kubectl.exec_command(f"kubectl get ns {CHAOS_NAMESPACE}")
             if "Active" in ns_check:
@@ -480,12 +497,14 @@ class NoiseManager:
             )
             result = self.kubectl.exec_command(install_cmd)
             if "Error" in result and "has no deployed releases" not in result:
+                self._chaos_mesh_error = f"installation failed: {result.strip()}"
                 logger.error(f"Failed to install Chaos Mesh: {result}")
                 return
 
             self.wait_for_chaos_mesh_ready()
             logger.info("Chaos Mesh installed successfully.")
         except Exception as e:
+            self._chaos_mesh_error = str(e)
             logger.error(f"Error ensuring Chaos Mesh installation: {e}")
 
 
