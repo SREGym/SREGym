@@ -239,6 +239,8 @@ def build(theme):
                 "splunk.svg", 170, 62, replacements=(("<svg ", f'<svg fill="{ink}" '),)
             ),
         ),
+        "clickhouse": (HEIGHT, centered_logo(f"clickhouse-{theme}.svg", 168, 52)),
+        "holmesgpt": (HEIGHT, centered_logo(f"holmesgpt-{theme}.svg", 187, 48)),
         "washington": (HEIGHT, washington_logo(dark, ink, muted)),
         "illinois": (
             HEIGHT,

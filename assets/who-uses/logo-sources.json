@@ -61,5 +61,9 @@
   "seylo-dark.svg": "https://seylo.in/assets/brand/2026-11/lockup-horizontal-dark.svg (official horizontal logo for dark backgrounds)",
   "enterpriseflow-mark.svg": "https://efresur.cn/logo-ef-key-dark.svg (official EF pixel-key symbol)",
   "enterpriseflow.svg": "Official symbol plus EnterpriseFlow header wordmark from https://efresur.cn/ and https://efresur.cn/styles.css. Native macOS system lettering outlined at weight 750, optical size 17, font size 16, and -0.025em tracking. Version subtitle omitted; light PNG changes white fills to dark and preserves the blue gradient.",
-  "splunk.svg": "https://www.splunk.com/content/dam/splunk2/en_us/images/logos/logo-splunk-by-cisco-k.svg (official Splunk by Cisco header wordmark; original paths preserved, prepared PNGs use dark or light fills for each theme)"
+  "splunk.svg": "https://www.splunk.com/content/dam/splunk2/en_us/images/logos/logo-splunk-by-cisco-k.svg (official Splunk by Cisco header wordmark; original paths preserved, prepared PNGs use dark or light fills for each theme)",
+  "clickhouse-light.svg": "https://clickhouse.com/static/brand-assets/clickhouse-logo.zip (clickhouse-logo-black.svg)",
+  "clickhouse-dark.svg": "https://clickhouse.com/static/brand-assets/clickhouse-logo.zip (clickhouse-logo-white.svg)",
+  "holmesgpt-light.svg": "https://github.com/cncf/artwork/blob/main/projects/holmesgpt/horizontal/color/holmesgpt-horizontal-color.svg",
+  "holmesgpt-dark.svg": "https://github.com/cncf/artwork/blob/main/projects/holmesgpt/horizontal/white/holmesgpt-horizontal-white.svg"
 }
