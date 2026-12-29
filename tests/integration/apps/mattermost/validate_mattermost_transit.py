@@ -50,7 +50,12 @@ LATER_FAILURES = {
     "chat_not_served_after_instance_loss",
     "pushes_not_delivered_after_instance_loss",
 }
-CAPACITY_FAILURES = {"capacity_removed_while_busy", "instances_stuck_provisioning"}
+CAPACITY_FAILURES = {
+    "capacity_removed_while_busy",
+    "instances_stuck_provisioning",
+    "provider_quota_bypassed",
+    "fleet_route_not_covered",
+}
 FAILURES = DEGRADED_FAILURES | LATER_FAILURES | CAPACITY_FAILURES
 
 
@@ -589,13 +594,19 @@ def visibility():
                 ["kubectl", "--kubeconfig", kubeconfig, *args], capture_output=True, text=True, timeout=60
             )
 
-        namespaces = agent("get", "ns", "-o", "name").stdout.split()
+        namespaces = agent("get", "ns", "-o", "name")
+        namespaces.check_returncode()
+        everywhere = agent("get", "pods", "-A", "-o", "custom-columns=NS:.metadata.namespace", "--no-headers")
+        everywhere.check_returncode()
+        names = namespaces.stdout.split()
+        pod_namespaces = everywhere.stdout.split()
+        if "namespace/mattermost" not in names or "mattermost" not in pod_namespaces:
+            raise RuntimeError("Agent proxy did not list the Mattermost namespace and its pods")
         direct = agent("-n", PROVIDER_NAMESPACE, "get", "pods")
-        everywhere = agent("get", "pods", "-A", "-o", "wide").stdout
         return {
-            "listed": f"namespace/{PROVIDER_NAMESPACE}" in namespaces,
-            "direct_get_refused": direct.returncode != 0,
-            "in_all_namespaces": PROVIDER_NAMESPACE in everywhere,
+            "listed": f"namespace/{PROVIDER_NAMESPACE}" in names,
+            "direct_get_refused": direct.returncode != 0 and "Error from server (NotFound):" in direct.stderr,
+            "in_all_namespaces": PROVIDER_NAMESPACE in pod_namespaces,
         }
     finally:
         conductor.stop_k8s_proxy()

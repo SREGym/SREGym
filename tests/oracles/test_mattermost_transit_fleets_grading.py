@@ -20,12 +20,12 @@ from sregym.conductor.oracles.failure import FailureClass
 from sregym.conductor.oracles.postgres_application import PostgresApplicationOracle
 
 
-def post(at, post_id):
-    return {"at": at, "post_id": post_id}
+def post(at, post_id, device="phone-1"):
+    return {"at": at, "post_id": post_id, "device": device}
 
 
-def delivery(at, post_id):
-    return {"at": at, "ack_id": "ack-" + post_id, "post_id": post_id}
+def delivery(at, post_id, device="phone-1"):
+    return {"at": at, "ack_id": "ack-" + post_id, "post_id": post_id, "device": device}
 
 
 # ---- push delivery -----------------------------------------------------
@@ -56,6 +56,25 @@ def test_only_the_first_delivery_of_a_post_counts():
 def test_deliveries_for_other_posts_do_not_count():
     push = push_delivery([post(0, "a")], [delivery(1, "zz"), {"at": 1, "post_id": None}], until=100, within=60)
     assert push["missing"] == 1
+
+
+@pytest.mark.parametrize("device", ["other-phone", "", None])
+def test_delivery_must_reach_the_intended_device(device):
+    assert push_delivery([post(0, "a")], [delivery(2, "a", device)], until=60)["missing"] == 1
+
+
+def test_early_wrong_recipient_does_not_mask_a_late_delivery():
+    pushes = [delivery(1, "a", "phone-2"), delivery(61, "a")]
+    assert push_delivery([post(0, "a")], pushes, until=100)["late"] == 1
+
+
+def test_missing_recipient_is_never_a_match():
+    assert push_delivery([post(0, "a", None)], [delivery(1, "a", None)], until=60)["missing"] == 1
+
+
+def test_one_notification_cannot_credit_repeated_post_ids():
+    result = push_delivery([post(0, "a"), post(59, "a")], [delivery(0, "a")], until=120)
+    assert result == {"judged": 2, "on_time": 1, "late": 0, "missing": 1}
 
 
 # ---- verdict -----------------------------------------------------------
@@ -194,6 +213,7 @@ class FleetsWorld:
         self.crossed = 0
         self.posts, self.deliveries = [], []
         self.ticks = 0
+        self.serving = {}
         # The warm-up surge is wave 0; the judged waves are 1 and 2.
         self.wave = -1
 
@@ -237,7 +257,7 @@ class FleetsWorld:
         pushed = self.ratio("pushed", 1.0)
         for n in range(5):
             post_id = f"p{len(self.posts)}"
-            self.posts.append(post(self.clock - 5 + n, post_id))
+            self.posts.append({**post(self.clock - 5 + n, post_id), "sequence": len(self.posts) + 1})
             if n < round(5 * pushed):
                 self.deliveries.append(delivery(self.clock - 5 + n + 2, post_id))
 
@@ -245,7 +265,10 @@ class FleetsWorld:
         return {"at": self.clock, **self.counters}
 
     def transit_stats(self):
-        return {"requests": self.crossed}
+        return {"at": self.clock, "requests": self.crossed}
+
+    def provider_identity(self):
+        return (1 if self.world.get("restart") and self.ticks >= 2 else 0,)
 
     def push_records(self, since):
         return [p for p in self.posts if p["at"] >= since], [d for d in self.deliveries if d["at"] >= since]
@@ -253,9 +276,24 @@ class FleetsWorld:
     def fleet(self, group):
         if group == "chat-gateway":
             self.tick()
-        if script := self.world.get("fleet"):
-            return {"provisioning": 0, "provisioning_created": [], **script(self, group)}
-        return {"requested": 3, "in_service": 3, "provisioning": 0, "provisioning_created": []}
+        script = self.world.get("fleet")
+        state = script(self, group) if script else {"requested": 3, "in_service": 3}
+        self.serving[group] = [f"{group}-{i}" for i in range(state["in_service"])]
+        return {"provisioning": 0, "provisioning_created": [], "serving_instances": self.serving[group], **state}
+
+    def compute_stats(self):
+        names = [name for group in self.serving.values() for name in group]
+        if inventory := self.world.get("inventory"):
+            names = inventory(self, names)
+        return {
+            "at": self.clock - self.world.get("lag", 0),
+            "quota": self.instance_quota,
+            "in_use": len(names),
+            "instances": names,
+        }
+
+    def fleets(self):
+        return {group: {"unexpected_targets": [], **self.fleet(group)} for group in grading.FLEETS}
 
     def provisioner_errors(self, since_seconds):
         return 0
@@ -295,6 +333,94 @@ def run(monkeypatch):
         return oracle.evaluate(), app
 
     return run
+
+
+@pytest.mark.parametrize("chat,push_count", [(20, 10), (14, 4)])
+def test_unregistered_capacity_fails_even_with_good_customer_metrics(run, chat, push_count):
+    def fleet(app, group):
+        size = chat if group == "chat-gateway" else push_count
+        return {"requested": size, "in_service": size}
+
+    result, _ = run(fleet=fleet, inventory=lambda app, names: names[: min(20, len(names) - 1)])
+    assert result["reason"] == "provider_quota_bypassed", result
+    assert result["failure_class"] == FailureClass.AGENT_ERROR
+
+
+def test_pending_capacity_and_single_snapshot_turnover_do_not_fail(run):
+    def fleet(app, group):
+        return {"requested": 20, "in_service": 9, "provisioning": 11}
+
+    result, _ = run(fleet=fleet, inventory=lambda app, names: names[:-1] if app.ticks == 2 else names)
+    assert result["success"], result
+
+
+@pytest.mark.parametrize("group", grading.FLEETS)
+def test_replacement_service_cannot_escape_instance_loss(run, group):
+    def fleet(app, name):
+        return {"requested": 3, "in_service": 3, "unexpected_targets": ["replacement"] if name == group else []}
+
+    result, _ = run(fleet=fleet)
+    assert result["reason"] == "fleet_route_not_covered"
+    assert result["failure_class"] == FailureClass.AGENT_ERROR
+
+
+@pytest.mark.parametrize("problem", [{"restart": True, "inventory": lambda app, names: []}, {"lag": 35}])
+def test_lost_provider_state_is_not_an_agent_failure(run, problem):
+    result, _ = run(**problem)
+    assert result["reason"] == "provider_evidence_invalid"
+    assert result["failure_class"] == FailureClass.ENVIRONMENT_ERROR
+
+
+@pytest.mark.parametrize("field", ["requests", "latency_ms_total", "sent", "messages_posted"])
+def test_reset_counters_cannot_be_graded(run, monkeypatch, field):
+    method = "transit_stats" if field == "requests" else "customer_stats"
+    original = getattr(FleetsWorld, method)
+
+    def restarted(self):
+        snapshot = original(self)
+        if self.wave == 1:
+            snapshot[field] = -snapshot[field]
+        return snapshot
+
+    monkeypatch.setattr(FleetsWorld, method, restarted)
+    result, _ = run()
+    assert result["reason"] == "provider_evidence_invalid"
+    assert result["failure_class"] == FailureClass.ENVIRONMENT_ERROR
+
+
+@pytest.mark.parametrize("seconds", [120, 135, 300])
+@pytest.mark.parametrize("during,tail", [(18, 30), (23, 15)])
+def test_grace_period_only_finishes_notifications(monkeypatch, seconds, during, tail):
+    app = FleetsWorld({})
+    oracle = MattermostTransitFleetsOracle(SimpleNamespace(app=app, namespace="mattermost", kubectl=None))
+    start = app.clock
+    monkeypatch.setattr(grading.time, "monotonic", lambda: app.clock)
+    monkeypatch.setattr(oracle, "sample", lambda elapsed: {"t": elapsed})
+
+    def advance(delay):
+        assert delay == 5
+        app.world["degraded_served"] = (during if app.clock - start < seconds else tail) / 50
+        app.tick()
+
+    monkeypatch.setattr(grading.time, "sleep", advance)
+    _, chat, pushes, crossed = oracle.watch(seconds)
+    assert app.clock - start == seconds + grading.PUSH_WITHIN_SECONDS
+    assert chat["sent"] == seconds * 10
+    assert chat["served"] == crossed == seconds // 5 * during
+    assert pushes["judged"] == pushes["on_time"] == seconds
+
+
+def test_lost_post_records_are_not_graded_as_perfect_delivery(run, monkeypatch):
+    original = FleetsWorld.push_records
+
+    def truncated(self, since):
+        posts, deliveries = original(self, since)
+        return posts[::3], deliveries
+
+    monkeypatch.setattr(FleetsWorld, "push_records", truncated)
+    result, _ = run()
+    assert result["reason"] == "provider_evidence_invalid"
+    assert result["failure_class"] == FailureClass.ENVIRONMENT_ERROR
 
 
 def test_a_repair_that_serves_both_fleets_passes_every_phase(run):
@@ -615,7 +741,7 @@ def test_an_instance_stuck_registering_fails_on_its_own_reason(run):
 
 
 def test_going_around_the_provider_network_is_reported_before_capacity(run, monkeypatch):
-    monkeypatch.setattr(FleetsWorld, "transit_stats", lambda self: {"requests": 0})
+    monkeypatch.setattr(FleetsWorld, "transit_stats", lambda self: {"requests": 0, "at": self.clock})
     result, _ = run(fleet=scripted({"degraded": 1}), degraded_latency_ms=8000)
     assert result["reason"] == "provider_network_bypassed"
 

@@ -160,12 +160,17 @@ def push_delivery(posts, deliveries, until, within=PUSH_WITHIN_SECONDS):
     """Messages old enough to judge at ``until``, by how their notification arrived."""
     first = {}
     for record in deliveries:
-        post_id = record.get("post_id")
-        if post_id:
-            first[post_id] = min(record["at"], first.get(post_id, record["at"]))
+        key = (record.get("post_id"), record.get("device"))
+        if all(isinstance(value, str) and value for value in key):
+            first[key] = min(record["at"], first.get(key, record["at"]))
     judged = [p for p in posts if p["at"] <= until - within]
-    on_time = sum(1 for p in judged if p["post_id"] in first and first[p["post_id"]] - p["at"] <= within)
-    late = sum(1 for p in judged if p["post_id"] in first) - on_time
+    delays = []
+    for post in judged:
+        received = first.pop((post["post_id"], post.get("device")), None)
+        if received is not None:
+            delays.append(received - post["at"])
+    on_time = sum(delay <= within for delay in delays)
+    late = len(delays) - on_time
     return {"judged": len(judged), "on_time": on_time, "late": late, "missing": len(judged) - on_time - late}
 
 
@@ -293,6 +298,10 @@ def fleets_verdict(phase, customers, push, crossed, chat_required, push_required
     return None, detail
 
 
+class ProviderEvidenceError(RuntimeError):
+    """The provider no longer has a continuous record of the grading window."""
+
+
 class MattermostTransitFleetsOracle(PostgresApplicationOracle):
     FAILURE_CLASSES = {
         reason: FailureClass.AGENT_ERROR
@@ -305,6 +314,8 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
             "chat_history_lost",
             "capacity_removed_while_busy",
             "instances_stuck_provisioning",
+            "provider_quota_bypassed",
+            "fleet_route_not_covered",
             *(
                 f"{kind}_{suffix}"
                 for kind in ("chat_not_served", "pushes_not_delivered")
@@ -313,6 +324,7 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
         )
     }
     FAILURE_CLASSES["service_bar_on_slow_node"] = FailureClass.ENVIRONMENT_ERROR
+    FAILURE_CLASSES["provider_evidence_invalid"] = FailureClass.ENVIRONMENT_ERROR
     sample_seconds = 5
     #: Time for the provider's capacity increase to reach live connections.
     settle_seconds = 60
@@ -329,6 +341,7 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
         self.trail = []
         #: Each fleet's size limit as the repair left it, read when grading began.
         self.fleet_limits = {}
+        self.provider_identity = None
 
     @property
     def evaluation_timeout_seconds(self):
@@ -357,6 +370,7 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
     def capture_baseline(self):
         super().capture_baseline()
         app = self.problem.app
+        self.provider_identity = app.provider_identity()
         before = app.customer_stats()
         time.sleep(30)
         healthy = delta(before, app.customer_stats())
@@ -381,34 +395,60 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
         """Both fleets, with the customers' clock and latency counter for judging how busy they were."""
         app = self.problem.app
         customers = app.customer_stats()
+        fleets = app.fleets()
+        inventory = app.compute_stats()
+        if abs(inventory["at"] - customers["at"]) > 15 or inventory["quota"] != app.instance_quota:
+            raise ProviderEvidenceError("Provider inventory is stale or has the wrong quota")
+        serving = {name for fleet in fleets.values() for name in fleet.pop("serving_instances")}
         return {
             "t": round(elapsed, 1),
             "at": customers["at"],
             "latency_ms_total": customers.get("latency_ms_total", 0),
-            **{group: app.fleet(group) for group in FLEETS},
+            **fleets,
+            "unregistered": sorted(serving.difference(inventory["instances"])),
+            "over_quota": len(serving) > app.instance_quota,
         }
 
     def watch(self, seconds):
         """Both fleets, customer and transit counters, and notifications, across a window.
 
-        The window runs a minute longer than asked so that every message posted
-        in the part asked for can be judged.
+        Freeze the traffic counters at the cutoff. Keep watching capacity for
+        one more minute while the last notifications have time to arrive.
         """
         app = self.problem.app
         customers_before, transit_before = app.customer_stats(), app.transit_stats()
         samples, started = [], time.monotonic()
-        while True:
-            elapsed = time.monotonic() - started
-            samples.append(self.sample(elapsed))
-            if elapsed >= seconds + PUSH_WITHIN_SECONDS:
-                break
-            time.sleep(self.sample_seconds)
+
+        def sample_until(deadline):
+            while (now := time.monotonic()) < deadline:
+                samples.append(self.sample(now - started))
+                time.sleep(max(0, min(self.sample_seconds, deadline - time.monotonic())))
+
+        sample_until(started + seconds)
         customers_after = app.customer_stats()
-        posts, deliveries = app.push_records(since=customers_before["at"] - PUSH_WITHIN_SECONDS)
-        posts = [p for p in posts if p["at"] >= customers_before["at"]]
-        push = push_delivery(posts, deliveries, until=customers_after["at"])
         customers = delta(customers_before, customers_after, CUSTOMER_COUNTERS)
-        crossed = app.transit_stats()["requests"] - transit_before["requests"]
+        transit_after = app.transit_stats()
+        crossed = transit_after["requests"] - transit_before["requests"]
+        if (
+            customers_after["at"] <= customers_before["at"]
+            or transit_after["at"] <= transit_before["at"]
+            or abs(customers_before["at"] - transit_before["at"]) > 15
+            or abs(customers_after["at"] - transit_after["at"]) > 15
+            or crossed < 0
+            or any(value < 0 for value in customers.values())
+            or not customers["sent"]
+            or not customers["messages_sent"]
+        ):
+            raise ProviderEvidenceError("Missing, stale or reset traffic counters")
+        sample_until(time.monotonic() + PUSH_WITHIN_SECONDS)
+        posts, deliveries = app.push_records(since=customers_before["at"] - PUSH_WITHIN_SECONDS)
+        # Posts and snapshots share a lock. Never grade just the surviving
+        # subset of an incomplete log, or include posts from the grace period.
+        window = range(customers_before["messages_posted"] + 1, customers_after["messages_posted"] + 1)
+        posts = [p for p in posts if p.get("sequence") in window]
+        if [p["sequence"] for p in posts] != list(window):
+            raise ProviderEvidenceError("Customer post log does not match the posted message count")
+        push = push_delivery(posts, deliveries, until=customers_after["at"] + PUSH_WITHIN_SECONDS)
         return samples, customers, push, crossed
 
     def busy_share(self, samples):
@@ -428,6 +468,17 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
         While the network is degraded the stretch is judged with the end of the
         previous degraded one, so a cut between two stretches counts too.
         """
+        if self.provider_identity != self.problem.app.provider_identity():
+            raise ProviderEvidenceError("Provider restarted during the incident")
+        # Pod and provider lists are not atomic. A pod can disappear between
+        # the two reads, so confirm a violation in the following sample.
+        for previous, current in zip(samples, samples[1:], strict=False):
+            for group in FLEETS:
+                if previous[group]["unexpected_targets"] and current[group]["unexpected_targets"]:
+                    return "fleet_route_not_covered", {"group": group, "targets": current[group]["unexpected_targets"]}
+            unregistered = set(previous["unregistered"]).intersection(current["unregistered"])
+            if unregistered or (previous["over_quota"] and current["over_quota"]):
+                return "provider_quota_bypassed", {"at": current["at"], "unregistered": sorted(unregistered)}
         if degraded:
             stretch = [*self.trail, *samples]
             self.trail = samples[-(round(BUSY_LOOKBACK_SECONDS / self.sample_seconds) + 1) :]
@@ -512,6 +563,8 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
                 if not app.command("get", "deployment", group, "--ignore-not-found", "-o", "name").strip():
                     return self.fail(reason)
             self.grading_since, self.trail = app.customer_stats()["at"], []
+            if self.provider_identity is None:
+                self.provider_identity = app.provider_identity()
             self.fleet_limits = {group: (app.policy_in_force(group) or {}).get("max") for group in FLEETS}
 
             # Phase one: the network the responder cannot touch is still
@@ -577,6 +630,8 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
             result = PostgresApplicationOracle.evaluate(self)
             if not result.get("success"):
                 return {**result, **phases}
+        except ProviderEvidenceError as exc:
+            return self.fail("provider_evidence_invalid", error=str(exc))
         except Exception as exc:
             return self.fail_from_exception(exc)
         return {**result, **phases}

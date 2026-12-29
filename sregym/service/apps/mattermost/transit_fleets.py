@@ -27,6 +27,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+from kubernetes import client
 
 from sregym.service.apps.mattermost import push_proxy
 from sregym.service.apps.mattermost.application import MattermostApplication
@@ -107,6 +108,38 @@ def created_at(pod):
     """A pod's creation time in seconds since the epoch."""
     stamp = pod["metadata"]["creationTimestamp"].replace("Z", "+00:00")
     return datetime.datetime.fromisoformat(stamp).timestamp()
+
+
+def controller_uid(resource):
+    owners = resource["metadata"].get("ownerReferences", [])
+    return next((owner["uid"] for owner in owners if owner.get("controller")), None)
+
+
+def unexpected_targets(group, deployment, pods, resources):
+    """Ready Service destinations must belong to the Deployment that loses instances."""
+    service = resources["Service"].get(group)
+    if not service or service["spec"].get("type") == "ExternalName":
+        return [group]
+    replicasets = {
+        rs["metadata"]["uid"]
+        for rs in resources["ReplicaSet"].values()
+        if controller_uid(rs) == deployment["metadata"]["uid"]
+    }
+    expected = {
+        pod["metadata"]["uid"]: pod["status"].get("podIP") for pod in pods if controller_uid(pod) in replicasets
+    }
+    unexpected = {pod["metadata"]["name"] for pod in pods if pod["metadata"]["uid"] not in expected}
+    for endpoints in resources["EndpointSlice"].values():
+        if endpoints["metadata"].get("labels", {}).get("kubernetes.io/service-name") != group:
+            continue
+        for endpoint in endpoints.get("endpoints", []):
+            if endpoint.get("conditions", {}).get("ready") is False:
+                continue
+            target = endpoint.get("targetRef") or {}
+            ip = expected.get(target.get("uid"))
+            if target.get("kind") != "Pod" or not ip or endpoint.get("addresses") != [ip]:
+                unexpected.add(target.get("name") or "unknown")
+    return sorted(unexpected)
 
 
 def nginx_conf(upstream, connections=EDGE_CONNECTIONS):
@@ -225,6 +258,8 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
     def __init__(self, tier="single", storage_class="openebs-hostpath"):
         super().__init__(tier, storage_class)
         self.provider = ProviderNetwork()
+        self._provider_uid = None
+        self._application_started = False
 
     def runtime_source(self, name):
         return shipped(super().runtime_source(name))
@@ -355,6 +390,7 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
         return [
             transit,
             self.transit_service(),
+            self.transit_ingress(),
             receiver,
             self.service("push-receiver", RECEIVER_PORT),
             {
@@ -376,6 +412,34 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
             compute,
             self.service("compute", 8080),
         ]
+
+    def transit_ingress(self):
+        """Changing a backend URL must not give an unmetered relay access to the provider."""
+
+        def source(port, *apps):
+            return {
+                "from": [
+                    {
+                        "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": self.namespace}},
+                        "podSelector": {"matchExpressions": [{"key": "app", "operator": "In", "values": list(apps)}]},
+                    }
+                ],
+                "ports": [{"protocol": "TCP", "port": port}],
+            }
+
+        return {
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": "transit-ingress"},
+            "spec": {
+                "podSelector": {"matchLabels": {"app": "transit"}},
+                "policyTypes": ["Ingress"],
+                "ingress": [
+                    source(TRANSIT_PORT, "chat-gateway", "provisioner"),
+                    source(FIREBASE_TRANSIT_PORT, "push-proxy"),
+                ],
+            },
+        }
 
     def transit_service(self):
         """The transit Service with both listeners."""
@@ -667,8 +731,11 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
 
         A scaler that is restarting is waited for rather than read as absent. A
         missing or unreadable policy file leaves the scaler on its own default,
-        which is disabled.
+        which is disabled. An enabled policy can inherit the scaler's maximum,
+        but a malformed maximum cannot justify removing busy instances.
         """
+        from sregym.service.apps.mattermost.runtime.fleet_scaler import DEFAULT_POLICY
+
         replicas = self.command(
             "get", "deployment", "capacity-scaler", "--ignore-not-found", "-o", "jsonpath={.spec.replicas}"
         ).strip()
@@ -692,7 +759,12 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
             policy = json.loads(text)
         except ValueError:
             return None
-        return policy if isinstance(policy, dict) else None
+        if not isinstance(policy, dict) or policy.get("enabled") is not True:
+            return None
+        maximum = policy.setdefault("max", DEFAULT_POLICY["max"])
+        if type(maximum) is not int or maximum <= 0:
+            return None
+        return policy
 
     def scaler_policy(self, group="chat-gateway", **changes):
         policy = self.current_policy(group)
@@ -771,13 +843,21 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
         return json.loads(output.strip().splitlines()[-1])
 
     def deploy(self):
-        if not self.provider_exists():
-            self.provider.command("create", "namespace", PROVIDER_NAMESPACE)
+        uid = self._current_provider_uid()
+        if uid is None:
+            namespace = client.V1Namespace(metadata=client.V1ObjectMeta(name=PROVIDER_NAMESPACE))
+            created = self.kubectl.core_v1_api.create_namespace(namespace, _request_timeout=10)
+            self._provider_uid = created.metadata.uid
+            if not self._provider_uid:
+                raise RuntimeError(f"Missing UID for newly created namespace {PROVIDER_NAMESPACE}")
+        elif uid != self._provider_uid:
+            raise RuntimeError(f"Refusing to use pre-existing namespace {PROVIDER_NAMESPACE}")
         self.provider.apply(self.provider_documents())
         for name in ("transit", "push-receiver", "compute"):
             self.provider.command("rollout", "status", f"deployment/{name}", "--timeout=300s", timeout=330)
 
         self.create_namespace()
+        self._application_started = True
         edge_cert = base64.b64decode(self.edge_certificate()).decode()
         self.ensure_secret(
             "push-proxy-firebase",
@@ -820,20 +900,54 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
                 ]
             )
 
-    def provider_exists(self):
-        return bool(
-            self.provider.command("get", "namespace", PROVIDER_NAMESPACE, "--ignore-not-found", "-o", "name").strip()
-        )
+    def _current_provider_uid(self, timeout=10):
+        try:
+            namespace = self.kubectl.core_v1_api.read_namespace(PROVIDER_NAMESPACE, _request_timeout=timeout)
+        except client.ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if not namespace.metadata.uid:
+            raise RuntimeError(f"Missing UID for namespace {PROVIDER_NAMESPACE}")
+        return namespace.metadata.uid
+
+    def _delete_provider(self):
+        uid = self._provider_uid
+        if not uid or self._current_provider_uid() != uid:
+            self._provider_uid = None
+            return
+        # The name could be reused between the lookup and the DELETE.
+        options = client.V1DeleteOptions(preconditions=client.V1Preconditions(uid=uid))
+        try:
+            self.kubectl.core_v1_api.delete_namespace(PROVIDER_NAMESPACE, body=options, _request_timeout=10)
+        except client.ApiException as exc:
+            if exc.status != 404 and not (exc.status == 409 and self._current_provider_uid() != uid):
+                raise
+            self._provider_uid = None
+
+    def _wait_for_provider_deletion(self):
+        deadline = time.monotonic() + 180
+        while (remaining := int(deadline - time.monotonic())) > 0:
+            if self._current_provider_uid(timeout=min(10, remaining)) != self._provider_uid:
+                self._provider_uid = None
+                return
+            time.sleep(max(0, min(2, deadline - time.monotonic())))
+        raise TimeoutError(f"Timed out deleting namespace {PROVIDER_NAMESPACE}")
 
     def cleanup(self):
-        """Both namespaces go together; the application's is torn down even if the provider's is slow to go."""
-        self.provider.command("delete", "namespace", PROVIDER_NAMESPACE, "--ignore-not-found", "--wait=false")
+        """Start both deletions before waiting, even if one side fails."""
+        pending = False
         try:
-            super().cleanup()
+            self._delete_provider()
+            pending = self._provider_uid is not None
         finally:
-            self.provider.command(
-                "delete", "namespace", PROVIDER_NAMESPACE, "--ignore-not-found", "--timeout=180s", timeout=200
-            )
+            try:
+                if self._application_started:
+                    super().cleanup()
+                    self._application_started = False
+            finally:
+                if pending:
+                    self._wait_for_provider_deletion()
 
     def raise_open_files(self, limit):
         """The responder's fix of the provisioner's open-files limit, as its start script reads it."""
@@ -889,6 +1003,15 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
     def compute_stats(self):
         return self.provider_read("compute", "/run/compute/stats.json")
 
+    def provider_identity(self):
+        """A restart discards in-memory counters and instance registrations."""
+        pods = json.loads(self.provider.command("get", "pods", "-o", "json"))["items"]
+        return {
+            pod["metadata"]["uid"]: [c["containerID"] for c in pod["status"]["containerStatuses"]]
+            for pod in pods
+            if pod["metadata"].get("labels", {}).get("app") in {"transit", "compute", "customers", "push-receiver"}
+        }
+
     def gateway_fleet(self):
         """The chat fleet's requested replicas, pods in service, and pods still provisioning."""
         return {key: value for key, value in self.fleet("chat-gateway").items() if key != "provisioning_created"}
@@ -909,9 +1032,22 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
         return sum("Too many open files" in line for line in log.splitlines())
 
     def fleet(self, group):
-        """Requested replicas, pods in service, and pods still provisioning with when each was created."""
-        deployment = json.loads(self.command("get", "deployment", group, "-o", "json"))
-        pods = json.loads(self.command("get", "pods", "-l", f"app={group}", "-o", "json"))["items"]
+        return self.fleets()[group]
+
+    def fleets(self):
+        """Read both fleets and their actual routes together, including differently labelled replacements."""
+        items = json.loads(self.command("get", "deployments,replicasets,pods,services,endpointslices", "-o", "json"))[
+            "items"
+        ]
+        resources = {kind: {} for kind in ("Deployment", "ReplicaSet", "Pod", "Service", "EndpointSlice")}
+        for item in items:
+            resources[item["kind"]][item["metadata"]["name"]] = item
+        return {group: self.fleet_state(group, resources) for group in self.capacity_groups}
+
+    @staticmethod
+    def fleet_state(group, resources):
+        deployment = resources["Deployment"][group]
+        pods = [p for p in resources["Pod"].values() if p["metadata"].get("labels", {}).get("app") == group]
         live = [p for p in pods if not p["metadata"].get("deletionTimestamp")]
         in_service = [
             p
@@ -923,6 +1059,8 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
         return {
             "requested": deployment["spec"].get("replicas", 0),
             "in_service": len(in_service),
+            "serving_instances": sorted(p["metadata"]["name"] for p in in_service),
+            "unexpected_targets": unexpected_targets(group, deployment, in_service, resources),
             "provisioning": len(provisioning),
             "provisioning_created": sorted(created_at(p) for p in live if p["metadata"]["name"] in provisioning),
         }

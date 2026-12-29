@@ -200,8 +200,8 @@ def scaler_at(app, monkeypatch, replicas="1", rollout_ok=True, policy_file=""):
 
 
 def test_the_policy_in_force_is_read_after_a_restarting_scaler_is_back(app, monkeypatch):
-    calls = scaler_at(app, monkeypatch, policy_file='{"max": 16}')
-    assert app.policy_in_force("chat-gateway") == {"max": 16}
+    calls = scaler_at(app, monkeypatch, policy_file='{"enabled": true, "max": 16}')
+    assert app.policy_in_force("chat-gateway") == {"enabled": True, "max": 16}
     assert [c[0] for c in calls] == ["get", "rollout", "exec"]
 
 
@@ -215,23 +215,211 @@ def test_no_policy_is_in_force_without_a_running_scaler_or_its_file(app, monkeyp
     assert app.policy_in_force("push-proxy") is None
 
 
+@pytest.mark.parametrize(
+    "policy",
+    [
+        {},
+        {"max": 16},
+        {"enabled": False, "max": 16},
+        {"enabled": "false", "max": 16},
+        *({"enabled": True, "max": value} for value in ("16", True, 1.5, 0, -1, None)),
+    ],
+)
+def test_disabled_or_invalid_limits_cannot_excuse_a_busy_removal(app, monkeypatch, policy):
+    scaler_at(app, monkeypatch, policy_file=json.dumps(policy))
+    assert app.policy_in_force("chat-gateway") is None
+
+
+def test_enabled_policy_uses_the_shipped_scalers_max_when_omitted(app, monkeypatch):
+    from sregym.service.apps.mattermost.runtime.fleet_scaler import DEFAULT_POLICY
+
+    scaler_at(app, monkeypatch, policy_file='{"enabled": true}')
+    assert app.policy_in_force("push-proxy")["max"] == DEFAULT_POLICY["max"]
+
+
+# ---- integration validator's proxy check -------------------------------
+
+
+@pytest.mark.parametrize(
+    "namespaces, pods, direct_error, expected",
+    [
+        ((0, "namespace/mattermost"), (0, "mattermost"), "Error from server (NotFound): Not Found", True),
+        ((0, "namespace/mattermost"), (0, "mattermost"), "connection refused", False),
+        ((1, ""), (1, ""), "connection refused", subprocess.CalledProcessError),
+        ((0, ""), (0, "mattermost"), "", RuntimeError),
+        ((0, "namespace/mattermost"), (1, "mattermost"), "", subprocess.CalledProcessError),
+        ((0, "namespace/mattermost"), (0, "kube-system"), "", RuntimeError),
+    ],
+)
+def test_visibility_requires_a_working_proxy_and_specific_hidden_response(namespaces, pods, direct_error, expected):
+    from unittest.mock import patch
+
+    from tests.integration.apps.mattermost import validate_mattermost_transit as validator
+
+    def agent(cmd, **kwargs):
+        if PROVIDER_NAMESPACE in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", direct_error)
+        status, output = namespaces if "ns" in cmd else pods
+        return subprocess.CompletedProcess(cmd, status, output, "")
+
+    with patch("sregym.conductor.conductor.Conductor") as conductor, patch.object(validator.subprocess, "run", agent):
+        if isinstance(expected, bool):
+            assert validator.visibility() == {
+                "listed": False,
+                "in_all_namespaces": False,
+                "direct_get_refused": expected,
+            }
+        else:
+            with pytest.raises(expected):
+                validator.visibility()
+        conductor.return_value.stop_k8s_proxy.assert_called_once()
+
+
 # ---- teardown ----------------------------------------------------------
 
 
-def test_the_application_namespace_is_torn_down_even_if_the_provider_is_slow(app, monkeypatch):
-    provider_calls = []
-    monkeypatch.setattr(app.provider, "command", lambda *args, **kwargs: provider_calls.append(args) or "")
+@pytest.fixture
+def namespaces(app, monkeypatch):
+    from kubernetes import client
 
-    def slow_teardown(self):
-        provider_calls.append(("application teardown",))
-        raise subprocess.CalledProcessError(1, "kubectl")
+    api = app.kubectl.core_v1_api
+    api.missing = client.ApiException(status=404)
+    api.read_namespace.side_effect = api.missing
+    api.create_namespace.return_value.metadata.uid = "ours"
+    monkeypatch.setattr(app.provider, "command", api.provider_command)
+    monkeypatch.setattr(app.provider, "apply", api.provider_apply)
+    monkeypatch.setattr(app, "create_namespace", api.start_app)
+    monkeypatch.setattr(app, "edge_certificate", api.edge_certificate)
+    api.edge_certificate.side_effect = RuntimeError("edge startup")
+    monkeypatch.setattr(MattermostCascadeApplication, "cleanup", api.cleanup_app)
+    return api
 
-    monkeypatch.setattr(MattermostCascadeApplication, "cleanup", slow_teardown)
+
+def test_provider_collision_and_cleanup_before_deploy_leave_both_namespaces_alone(app, namespaces):
+    app.cleanup()
+    namespaces.read_namespace.side_effect = None
+    namespaces.read_namespace.return_value.metadata.uid = "theirs"
+    with pytest.raises(RuntimeError, match=PROVIDER_NAMESPACE):
+        app.deploy()
+    app.cleanup()
+    namespaces.create_namespace.assert_not_called()
+    namespaces.delete_namespace.assert_not_called()
+    namespaces.provider_apply.assert_not_called()
+    namespaces.provider_command.assert_not_called()
+    namespaces.start_app.assert_not_called()
+    namespaces.cleanup_app.assert_not_called()
+
+
+@pytest.mark.parametrize(("operation", "status"), [("read_namespace", 403), ("create_namespace", 409)])
+def test_provider_api_error_never_claims_ownership(app, namespaces, operation, status):
+    from kubernetes import client
+
+    getattr(namespaces, operation).side_effect = client.ApiException(status=status)
+    with pytest.raises(client.ApiException, match=str(status)):
+        app.deploy()
+    app.cleanup()
+    namespaces.provider_apply.assert_not_called()
+    namespaces.delete_namespace.assert_not_called()
+    namespaces.cleanup_app.assert_not_called()
+
+
+def test_retry_reuses_only_our_provider_and_never_deletes_its_replacement(app, namespaces):
+    with pytest.raises(RuntimeError, match="edge startup"):
+        app.deploy()
+    namespaces.read_namespace.side_effect = None
+    namespaces.read_namespace.return_value.metadata.uid = "ours"
+    with pytest.raises(RuntimeError, match="edge startup"):
+        app.deploy()
+    namespaces.read_namespace.return_value.metadata.uid = "replacement"
+    with pytest.raises(RuntimeError, match=PROVIDER_NAMESPACE):
+        app.deploy()
+    app.cleanup()
+    namespaces.create_namespace.assert_called_once()
+    assert namespaces.provider_apply.call_count == 2
+    namespaces.delete_namespace.assert_not_called()
+    namespaces.cleanup_app.assert_called_once()
+
+
+def test_provider_delete_uses_uid_and_waits_even_if_app_teardown_fails(app, namespaces):
+    with pytest.raises(RuntimeError, match="edge startup"):
+        app.deploy()
+    namespaces.read_namespace.side_effect = [namespaces.create_namespace.return_value, namespaces.missing]
+    namespaces.cleanup_app.side_effect = subprocess.CalledProcessError(1, "kubectl")
     with pytest.raises(subprocess.CalledProcessError):
         app.cleanup()
-    assert provider_calls[0][-1] == "--wait=false"
-    assert provider_calls[1] == ("application teardown",)
-    assert provider_calls[2][:2] == ("delete", "namespace") and "--wait=false" not in provider_calls[2]
+    deletion = namespaces.delete_namespace.call_args
+    assert deletion.args == (PROVIDER_NAMESPACE,)
+    assert deletion.kwargs["body"].preconditions.uid == "ours"
+    assert [call[0] for call in namespaces.method_calls[-4:]] == [
+        "read_namespace",
+        "delete_namespace",
+        "cleanup_app",
+        "read_namespace",
+    ]
+    namespaces.cleanup_app.side_effect = None
+    app.cleanup()
+    app.cleanup()
+    namespaces.delete_namespace.assert_called_once()
+    assert namespaces.cleanup_app.call_count == 2
+
+
+def test_provider_delete_failure_still_cleans_app_and_can_retry(app, namespaces):
+    from kubernetes import client
+
+    with pytest.raises(RuntimeError, match="edge startup"):
+        app.deploy()
+    namespaces.read_namespace.side_effect = [namespaces.create_namespace.return_value] * 2
+    namespaces.delete_namespace.side_effect = [client.ApiException(status=403), namespaces.missing]
+    with pytest.raises(client.ApiException, match="403"):
+        app.cleanup()
+    namespaces.cleanup_app.assert_called_once()
+    app.cleanup()
+    app.cleanup()
+    assert namespaces.delete_namespace.call_count == 2
+    namespaces.cleanup_app.assert_called_once()
+
+
+def test_provider_delete_conflict_only_counts_as_gone_after_uid_changes(app, namespaces):
+    from kubernetes import client
+
+    with pytest.raises(RuntimeError, match="edge startup"):
+        app.deploy()
+    ours = namespaces.create_namespace.return_value
+    replacement = client.V1Namespace(metadata=client.V1ObjectMeta(uid="replacement"))
+    namespaces.read_namespace.side_effect = [ours, ours, ours, replacement]
+    namespaces.delete_namespace.side_effect = client.ApiException(status=409)
+    with pytest.raises(client.ApiException, match="409"):
+        app.cleanup()
+    app.cleanup()
+    app.cleanup()
+    assert namespaces.delete_namespace.call_count == 2
+    namespaces.cleanup_app.assert_called_once()
+
+
+def test_provider_wait_is_bounded_and_does_not_repeat_delete(app, namespaces, monkeypatch):
+    from sregym.service.apps.mattermost import transit_fleets
+
+    namespaces.provider_apply.side_effect = subprocess.CalledProcessError(1, "kubectl")
+    with pytest.raises(subprocess.CalledProcessError):
+        app.deploy()
+    now = 0
+
+    def still_present(name, *, _request_timeout):
+        assert 0 < _request_timeout <= 180 - now
+        return namespaces.create_namespace.return_value
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    namespaces.read_namespace.side_effect = still_present
+    monkeypatch.setattr(transit_fleets.time, "monotonic", lambda: now)
+    monkeypatch.setattr(transit_fleets.time, "sleep", advance)
+    with pytest.raises(TimeoutError, match=PROVIDER_NAMESPACE):
+        app.cleanup()
+    assert 0 < now <= 180
+    namespaces.delete_namespace.assert_called_once()
+    namespaces.cleanup_app.assert_not_called()
 
 
 def test_recovery_rollouts_share_one_deadline(monkeypatch):
