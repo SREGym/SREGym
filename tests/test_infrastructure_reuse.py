@@ -387,6 +387,10 @@ def test_reconciliation_preserves_only_exact_infrastructure_identities():
     manager._reconcile_node_taints = MagicMock(return_value={})
     manager._is_coredns_modified = MagicMock(return_value=False)
     manager._strip_cr_finalizers = MagicMock()
+    manager._reconcile_node_cordons = MagicMock(return_value=[])
+    manager.objects = MagicMock()
+    # These listings never change, so the deletions below cannot be verified.
+    manager._verify_baseline = MagicMock()
     decoys = {"debug-openebs-access", "unrelated-metrics-server-reader", "openebs-hostpath"}
     manager._get_cluster_roles.return_value = decoys | {"openebs-maya-operator", "system:metrics-server"}
     manager._get_cluster_role_bindings.return_value = decoys | {
