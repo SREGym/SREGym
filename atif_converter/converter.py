@@ -9,7 +9,7 @@ from typing import Literal, cast
 
 from atif.v2.documents import AtifTrajectoriesDocument
 
-from .adapters import claudecode, cloudthinker, codex, copilot, gemini, mini_sre, opencode, stratus
+from .adapters import claudecode, cloudthinker, codex, copilot, gemini, holmesgpt, mini_sre, opencode, stratus
 from .errors import (
     AtifConverterError,
     ConversionFailedError,
@@ -17,13 +17,16 @@ from .errors import (
     UnsupportedFormatError,
 )
 
-AgentName = Literal["claudecode", "cloudthinker", "codex", "copilot", "gemini", "mini-sre", "opencode", "stratus"]
+AgentName = Literal[
+    "claudecode", "cloudthinker", "codex", "copilot", "gemini", "holmesgpt", "mini-sre", "opencode", "stratus"
+]
 SUPPORTED_AGENTS: tuple[AgentName, ...] = (
     "claudecode",
     "cloudthinker",
     "codex",
     "copilot",
     "gemini",
+    "holmesgpt",
     "mini-sre",
     "opencode",
     "stratus",
@@ -37,6 +40,7 @@ _CONVERTERS = {
     "codex": codex.convert_file,
     "copilot": copilot.convert_file,
     "gemini": gemini.convert_file,
+    "holmesgpt": holmesgpt.convert_file,
     "mini-sre": mini_sre.convert_file,
     "opencode": opencode.convert_file,
     "stratus": stratus.convert_file,
@@ -158,6 +162,10 @@ def _looks_like_cloudthinker(root: dict | None) -> bool:
     return isinstance(root, dict) and root.get("schema") == cloudthinker.SESSION_SCHEMA
 
 
+def _looks_like_holmesgpt(records: list[dict]) -> bool:
+    return any(record.get("type") == "meta" and record.get("agent") == "holmesgpt" for record in records)
+
+
 def _looks_like_mini_sre(records: list[dict]) -> bool:
     return any(
         record.get("type") == "meta" and "protocol" in record and "submission_mode" in record for record in records
@@ -228,6 +236,8 @@ def detect_agent(session_file: Path | str) -> AgentName:
         return "opencode"
     if _looks_like_gemini(root, records):
         return "gemini"
+    if _looks_like_holmesgpt(records):
+        return "holmesgpt"
     if _looks_like_mini_sre(records):
         return "mini-sre"
     if _looks_like_stratus(records):

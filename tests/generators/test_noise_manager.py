@@ -1,5 +1,6 @@
 import concurrent.futures
 import json
+import random
 import shlex
 import threading
 from pathlib import Path
@@ -215,6 +216,7 @@ def noise(monkeypatch):
     noise = manager.NoiseManager()
     monkeypatch.setattr(noise, "_ensure_chaos_mesh_installed", lambda: setattr(noise, "_chaos_mesh_ready", True))
     noise.kubectl.exec_command.return_value = ""
+    noise.kubectl.exec_command_checked.return_value = ""
     return noise
 
 
@@ -223,16 +225,17 @@ def test_stop_finishes_pending_apply_before_cleanup(noise):
     release_apply = threading.Event()
     actions = []
 
-    def execute(command):
-        if command.startswith("kubectl apply "):
+    def execute(command, **_kwargs):
+        if command == ["kubectl", "apply", "-f", "-"]:
             apply_entered.set()
             assert release_apply.wait(3)
             actions.append("apply")
-        elif command.startswith("kubectl delete "):
+        elif isinstance(command, str) and command.startswith("kubectl delete "):
             actions.append("delete")
         return ""
 
     noise.kubectl.exec_command.side_effect = execute
+    noise.kubectl.exec_command_checked.side_effect = execute
     noise.set_problem_context({"namespace": "application"})
     noise.start()
     worker = noise._background_thread
@@ -378,3 +381,297 @@ def test_stop_during_slow_start_prevents_late_worker(noise, monkeypatch):
     assert noise._background_thread is None
     assert not noise.running
     noise.stop()
+
+
+def _pods(*names, suffix="aaaaa", template_hash="7f9", phase="Running"):
+    items = [
+        {
+            "metadata": {
+                "name": f"{name}-{template_hash}-{suffix}",
+                "generateName": f"{name}-{template_hash}-",
+                "labels": {"pod-template-hash": template_hash},
+            },
+            "status": {"phase": phase},
+        }
+        for name in names
+    ]
+    return json.dumps({"items": items})
+
+
+def _noise_plan(noise, problem_id, *, first_stage_cycles, suffix="aaaaa"):
+    """Run two stages and return each stage's (experiment, workload) pairs."""
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: _pods(
+        "cart", "frontend", "search", "user", suffix=suffix
+    )
+    applied = []
+
+    def apply(template, target_pod=None):
+        applied.append((template["name"], target_pod.split("-")[0]))
+
+    noise._apply_experiment = apply
+    noise._background_loop = lambda: None
+    noise.set_problem_context({"namespace": "application", "problem_id": problem_id})
+    stages = []
+    for cycles in (first_stage_cycles, 2):
+        noise.start()
+        for _ in range(cycles):
+            noise._last_injection_time = 0
+            noise._maybe_inject()
+        noise.stop()
+        stages.append(applied[:])
+        applied.clear()
+    return stages
+
+
+def test_noise_is_the_same_for_every_run_of_a_problem(noise):
+    first = _noise_plan(noise, "problem", first_stage_cycles=4)
+    # The next attempt has new pod names and spends less time on the first stage.
+    second = _noise_plan(noise, "problem", first_stage_cycles=1, suffix="zzzzz")
+
+    assert second[0] == first[0][:2]
+    assert second[1] == first[1]
+
+
+def test_noise_varies_between_problems_and_cycles(noise):
+    plans = [_noise_plan(noise, f"problem-{i}", first_stage_cycles=4)[0] for i in range(5)]
+
+    assert len({tuple(plan) for plan in plans}) > 1
+    assert len({tuple(plan[i : i + 2]) for plan in plans for i in range(0, 8, 2)}) > 2
+
+
+def test_experiment_targets_the_chosen_pod(noise):
+    manifests = []
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    noise.kubectl.exec_command_checked.side_effect = lambda _command, input_data, **_k: manifests.append(
+        yaml.safe_load(input_data)
+    )
+
+    noise._apply_experiment(EXPERIMENT_CATALOG[0], "cart-1")
+    noise._apply_experiment(EXPERIMENT_CATALOG[0], None)
+
+    assert manifests[0]["spec"]["selector"] == {"pods": {"application": ["cart-1"]}}
+    assert manifests[1]["spec"]["selector"] == {"namespaces": ["application"]}
+
+
+def test_noise_still_runs_when_targets_cannot_be_listed(noise):
+    def checked(command, **_kwargs):
+        if isinstance(command, str) and command.startswith("kubectl get pods"):
+            raise RuntimeError("timed out")
+        return "created"
+
+    noise.kubectl.exec_command_checked.side_effect = checked
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    noise._maybe_inject()
+
+    assert noise.experiments_applied == 2
+
+
+def test_target_workload_survives_changes_to_the_application(noise):
+    listing = [_pods("cart", "frontend", "search", "user")]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    expected = [noise._choose_target(random.Random(seed))[0] for seed in range(20)]
+    assert set(expected) == {"cart", "frontend", "search", "user"}
+
+    # An agent adds a workload, deletes another and edits the rest.
+    listing[0] = _pods("agent", "cart", "frontend", "user", template_hash="abc")
+    targets = [noise._choose_target(random.Random(seed)) for seed in range(20)]
+
+    assert [workload for workload, _ in targets] == expected
+    assert all(pod == (None if workload == "search" else f"{workload}-abc-aaaaa") for workload, pod in targets)
+
+
+def test_experiment_is_skipped_when_its_workload_has_no_pods(noise):
+    listing = [_pods("cart")]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    listing[0] = _pods("other")
+
+    noise._maybe_inject()
+
+    assert noise.active_experiments == []
+
+
+def test_job_pods_are_not_targets(noise):
+    pods = json.loads(_pods("cart", "seed"))
+    pods["items"][1]["metadata"]["ownerReferences"] = [{"kind": "Job"}]
+    noise.kubectl.exec_command_checked.return_value = json.dumps(pods)
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+
+    assert noise._workloads == ["cart"]
+
+
+def test_statefulset_replicas_collapse_into_one_workload(noise):
+    statefulset_pods = {
+        "items": [
+            {
+                "metadata": {
+                    "name": f"mongodb-{ordinal}",
+                    "ownerReferences": [{"kind": "StatefulSet", "name": "mongodb", "controller": True}],
+                },
+                "status": {"phase": "Running"},
+            }
+            for ordinal in (0, 1)
+        ]
+    }
+    listing = [json.dumps(statefulset_pods)]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+
+    assert noise._workloads == ["mongodb"]
+    assert noise._choose_target(random.Random(0)) == ("mongodb", "mongodb-0")
+
+    # Missing ordinal 0 falls back to a sibling replica instead of skipping.
+    listing[0] = json.dumps({"items": [statefulset_pods["items"][1]]})
+    assert noise._choose_target(random.Random(0)) == ("mongodb", "mongodb-1")
+
+
+def test_non_running_pods_are_not_targets(noise):
+    pods = {
+        "items": [
+            {
+                "metadata": {
+                    "name": "cart-7f9-aaaaa",
+                    "generateName": "cart-7f9-",
+                    "labels": {"pod-template-hash": "7f9"},
+                },
+                "status": {"phase": "Pending"},
+            },
+            {
+                "metadata": {
+                    "name": "cart-7f9-bbbbb",
+                    "generateName": "cart-7f9-",
+                    "labels": {"pod-template-hash": "7f9"},
+                },
+                "status": {"phase": "Failed", "reason": "Evicted"},
+            },
+            {
+                "metadata": {
+                    "name": "cart-7f9-zzzzz",
+                    "generateName": "cart-7f9-",
+                    "labels": {"pod-template-hash": "7f9"},
+                },
+                "status": {"phase": "Running"},
+            },
+        ]
+    }
+    listing = [json.dumps(pods)]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+
+    assert noise._choose_target(random.Random(0)) == ("cart", "cart-7f9-zzzzz")
+    command = noise.kubectl.exec_command_checked.call_args.args[0]
+    assert "--field-selector=status.phase=Running" in command
+
+    # If only non-running pods remain, the experiment is skipped.
+    listing[0] = json.dumps({"items": pods["items"][:2]})
+    noise._maybe_inject()
+    assert noise.active_experiments == []
+
+
+def test_pending_workloads_at_context_capture_become_targets_once_running(noise):
+    pending = json.loads(_pods("flagd", phase="Pending"))
+    pending["items"].extend(json.loads(_pods("stale", phase="Failed"))["items"])
+    pending["items"].extend(json.loads(_pods("done", phase="Succeeded"))["items"])
+    listing = [json.dumps(pending)]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+
+    capture_command = noise.kubectl.exec_command_checked.call_args.args[0]
+    assert "--field-selector=status.phase=Running" not in capture_command
+    assert noise._workloads == ["flagd"]
+
+    noise._maybe_inject()
+    assert noise.active_experiments == []
+
+    listing[0] = _pods("flagd", phase="Running")
+    noise._last_injection_time = 0
+    noise._maybe_inject()
+    assert len(noise.active_experiments) == 2
+    assert noise._choose_target(random.Random(0)) == ("flagd", "flagd-7f9-aaaaa")
+
+
+def test_failed_initial_listing_does_not_adopt_later_workloads(noise):
+    responses = [RuntimeError("timed out"), RuntimeError("timed out"), _pods("agent-workload")]
+
+    def checked(*_args, **_kwargs):
+        result = responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    noise.kubectl.exec_command_checked.side_effect = checked
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    assert noise._workloads is None
+
+    noise._maybe_inject()
+    assert noise._workloads is None
+
+    noise._last_injection_time = 0
+    noise._maybe_inject()
+    assert noise._workloads is None
+
+
+def test_empty_initial_listing_does_not_adopt_later_workloads(noise):
+    listing = [json.dumps({"items": []})]
+    noise.kubectl.exec_command_checked.side_effect = lambda *_a, **_k: listing[0]
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    assert noise._workloads == []
+
+    listing[0] = _pods("agent-workload")
+    noise._maybe_inject()
+    assert noise._workloads == []
+    assert noise.active_experiments == []
+
+
+def test_start_raises_with_the_reason_when_chaos_mesh_cannot_be_installed(installed_noise):
+    noise, *_ = installed_noise
+    noise.kubectl.exec_command.side_effect = lambda command: (
+        "Error: INSTALLATION FAILED: chart unavailable" if command.startswith("helm upgrade") else ""
+    )
+
+    with pytest.raises(manager.NoiseStartError, match="chart unavailable"):
+        noise.start()
+    assert not noise.running
+
+    # Cleanup and a later attempt still work.
+    noise.stop()
+    noise.kubectl.exec_command.side_effect = lambda _command: ""
+    noise._background_loop = lambda: None
+    noise.start()
+    assert noise.running
+    noise.stop()
+
+
+def test_start_raises_when_chaos_mesh_does_not_become_ready(installed_noise):
+    noise, *_ = installed_noise
+    noise.kubectl.exec_command_checked.side_effect = RuntimeError("rollout timed out")
+
+    with pytest.raises(manager.NoiseStartError, match="rollout timed out"):
+        noise.start()
+
+
+def test_rejected_experiment_is_counted_as_failed_and_still_cleaned_up(noise):
+    def checked(command, **_kwargs):
+        if command[:2] == ["kubectl", "apply"]:
+            raise RuntimeError("admission webhook unavailable")
+        return _pods("cart")
+
+    noise.kubectl.exec_command_checked.side_effect = checked
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    noise._maybe_inject()
+
+    assert (noise.experiments_applied, noise.experiments_failed) == (0, 2)
+    assert len(noise.active_experiments) == 2
+
+    noise.set_problem_context({"namespace": "application", "problem_id": "next"})
+    assert noise.experiments_failed == 0
+
+
+def test_apply_experiment_runs_kubectl_without_shell(noise):
+    noise.set_problem_context({"namespace": "application", "problem_id": "problem"})
+    noise._apply_experiment(EXPERIMENT_CATALOG[0], "cart-1")
+
+    call = noise.kubectl.exec_command_checked.call_args
+    assert call.args == (["kubectl", "apply", "-f", "-"],)
+    assert call.kwargs["timeout"] == manager.APPLY_TIMEOUT
