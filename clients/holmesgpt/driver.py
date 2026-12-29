@@ -6,12 +6,15 @@ conversation, and an empty submission then asks SREGym to check the cluster. See
 differences from the stock agents.
 """
 
+import contextlib
 import json
 import logging
 import os
 import resource
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,8 +37,6 @@ DEFAULT_MAX_STEPS = 60  # model calls per stage
 DEFAULT_DIAGNOSIS_SHARE = 0.6
 DEFAULT_TIME_S = 1800.0
 SPARE_S = 30.0  # left to submit before SREGym stops the container
-NO_DIAGNOSIS_TIMEOUT = "No diagnosis: the agent ran out of time."
-NO_DIAGNOSIS_EMPTY = "No diagnosis: the agent returned an empty answer."
 
 SYSTEM = (
     "You are running unattended. Never ask for confirmation or offer next steps to a human: decide "
@@ -112,10 +113,12 @@ def application_text(app: dict) -> str:
 def holmes_env() -> dict[str, str]:
     """HolmesGPT reads its model settings and provider keys from the environment."""
     env = os.environ.copy()
+    if env.get("AGENT_INTERNET_ACCESS") == "filtered":
+        # The provider allowlist excludes LiteLLM's GitHub pricing feed.
+        env["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
     if effort := os.environ.get("AGENT_REASONING_EFFORT"):
         env["REASONING_EFFORT"] = effort
     if os.environ.get("AGENT_API_BASE"):
-        env["OPENAI_API_KEY"] = os.environ.get("AGENT_API_KEY") or "none"
         # HolmesGPT assumes small limits for models that LiteLLM does not know.
         env.setdefault("OVERRIDE_MAX_CONTENT_SIZE", os.environ.get("HOLMES_CONTEXT_WINDOW", "128000"))
     return env
@@ -124,8 +127,6 @@ def holmes_env() -> dict[str, str]:
 def holmes_config() -> dict:
     """Build HolmesGPT's config: no internet toolset, plus SREGym's metrics, logs and traces servers."""
     config: dict = {"toolsets": {"internet": {"enabled": False}}}
-    if api_base := os.environ.get("AGENT_API_BASE"):
-        config["api_base"] = api_base
     server = os.environ.get("MCP_SERVER_URL")
     if server and os.environ.get("HOLMES_USE_SREGYM_MCP", "1") != "0":
         config["mcp_servers"] = {
@@ -139,6 +140,18 @@ def holmes_config() -> dict:
     return config
 
 
+def run_process(command: list[str], *, timeout: float) -> None:
+    """Keep shell tools in the stage's process group so they cannot outlive its deadline."""
+    with subprocess.Popen(command, env=holmes_env(), stdin=subprocess.DEVNULL, start_new_session=True) as process:
+        try:
+            return_code = process.wait(timeout=timeout)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        if return_code:
+            raise subprocess.CalledProcessError(return_code, command)
+
+
 class HolmesRun:
     """One problem: the two stages, their files and their clock."""
 
@@ -149,10 +162,12 @@ class HolmesRun:
         self.python = os.environ.get("HOLMES_PYTHON", DEFAULT_PYTHON)
         self.max_steps = int(os.environ.get("HOLMES_MAX_STEPS", DEFAULT_MAX_STEPS))
         self.diagnosis_share = float(os.environ.get("HOLMES_DIAGNOSIS_SHARE", DEFAULT_DIAGNOSIS_SHARE))
+        if not 0 <= self.diagnosis_share <= 1:
+            raise ValueError("HOLMES_DIAGNOSIS_SHARE must be between 0 and 1")
         self.transcript = logs_dir / TRANSCRIPT_NAME
         self.history: Path | None = None
         self.outcome: dict[str, str] = {}
-        self.started = time.monotonic()
+        self.deadline = time.monotonic() + DEFAULT_TIME_S
 
     def version(self) -> str | None:
         """Return the installed HolmesGPT version, or None if it cannot be read."""
@@ -169,9 +184,11 @@ class HolmesRun:
     def seconds_left(self) -> float:
         """Return the time left for the agent, less what the driver needs to submit."""
         left = get_status().get("agent_remaining_seconds")
-        if not isinstance(left, (int, float)):
-            left = DEFAULT_TIME_S - (time.monotonic() - self.started)
-        return max(float(left) - SPARE_S, SPARE_S)
+        if isinstance(left, (int, float)):
+            self.deadline = time.monotonic() + left
+        else:
+            left = self.deadline - time.monotonic()
+        return max(float(left) - SPARE_S, 0.0)
 
     def submit(self, stage: str, solution: str) -> None:
         """Submit a stage's answer to the conductor and record it."""
@@ -180,12 +197,17 @@ class HolmesRun:
         self.log("submit", stage=stage, by="driver", outcome=self.outcome.get(stage))
         logger.info("Submitted the %s", stage)
 
-    def run_stage(self, stage: str, prompt: str, timeout: float) -> str | None:
+    def run_stage(self, stage: str, prompt: str, timeout: float, workspace: Path) -> str | None:
         """Return HolmesGPT's answer, or None if it ran out of time. A HolmesGPT failure raises."""
-        config = self.logs_dir / "holmes_config.yaml"
+        if timeout <= 0:
+            self.outcome[stage] = "timeout"
+            return None
+        config = workspace / "holmes_config.yaml"
         config.write_text(yaml.safe_dump(holmes_config(), sort_keys=False))
         output = self.logs_dir / f"holmes_{stage}.json"
-        request = self.logs_dir / f"holmes_{stage}_request.json"
+        request = workspace / f"holmes_{stage}_request.json"
+        tool_results = workspace / stage
+        tool_results.mkdir()
         request.write_text(
             json.dumps(
                 {
@@ -193,6 +215,7 @@ class HolmesRun:
                     "prompt": prompt,
                     "system": SYSTEM,
                     "config": str(config),
+                    "tool_results_dir": str(tool_results),
                     "model": self.model,
                     "max_steps": self.max_steps,
                     "history": str(self.history) if self.history else None,
@@ -204,25 +227,28 @@ class HolmesRun:
         )
         logger.info("Starting HolmesGPT for the %s (limit %.0f s)", stage, timeout)
         try:
-            subprocess.run(
+            run_process(
                 [self.python, str(Path(__file__).with_name("runner.py")), str(request)],
-                env=holmes_env(),
-                stdin=subprocess.DEVNULL,
                 timeout=timeout,
-                check=True,
             )
         except subprocess.TimeoutExpired:
             logger.warning("HolmesGPT ran out of time in the %s", stage)
             self.outcome[stage] = "timeout"
             return None
-        self.outcome[stage] = "answered"
         self.history = output
         result = json.loads(output.read_text())
         output.write_text(json.dumps(result["messages"]))
-        return result.get("result") or ""
+        answer = result.get("result") or ""
+        self.outcome[stage] = "answered" if answer.strip() else "empty"
+        return answer if answer.strip() else ""
 
     def run(self) -> None:
         """Run the stages that the conductor asks for, and submit each one."""
+        # The resumed conversation may refer to files saved by diagnosis tools.
+        with tempfile.TemporaryDirectory(prefix="holmes-") as workspace:
+            self._run_stages(Path(workspace))
+
+    def _run_stages(self, workspace: Path) -> None:
         stage = wait_for_stage({"diagnosis", "mitigation"}, 300)
         app = get_app()
         self.log(
@@ -240,14 +266,15 @@ class HolmesRun:
             limit = self.seconds_left()
             if app.get("stages") != ["diagnosis"]:
                 limit *= self.diagnosis_share
-            answer = self.run_stage(stage, DIAGNOSE.format(application=application, minutes=int(limit // 60)), limit)
-            # Graded as a failed diagnosis, but mitigation still gets its turn.
-            self.submit(stage, NO_DIAGNOSIS_TIMEOUT if answer is None else answer or NO_DIAGNOSIS_EMPTY)
+            prompt = DIAGNOSE.format(application=application, minutes=int(limit // 60))
+            answer = self.run_stage(stage, prompt, limit, workspace)
+            # An explicit empty diagnosis scores zero without calling the judge.
+            self.submit(stage, answer or "")
             stage = wait_for_stage({"mitigation", "tearing_down", "done"}, 600)
         if stage == "mitigation":
             limit = self.seconds_left()
             intro = "" if self.history else MITIGATE_ONLY_INTRO.format(application=application)
-            self.run_stage(stage, MITIGATE.format(intro=intro, minutes=int(limit // 60)), limit)
+            self.run_stage(stage, MITIGATE.format(intro=intro, minutes=int(limit // 60)), limit, workspace)
             self.submit(stage, "")  # the cluster is graded as HolmesGPT left it, also after a timeout
 
     def write_results(self, return_code: int) -> None:
@@ -272,14 +299,8 @@ class HolmesRun:
 
 def run_preflight() -> None:
     """Make one small call through HolmesGPT's LiteLLM, so a bad key or model fails before deployment."""
-    code = (
-        "import litellm, os, sys\n"
-        "base = os.environ.get('AGENT_API_BASE')\n"
-        "litellm.completion(model=sys.argv[1], messages=[{'role': 'user', 'content': 'say ok'}],"
-        " **({'api_base': base} if base else {}))\n"
-    )
     result = subprocess.run(
-        [os.environ.get("HOLMES_PYTHON", DEFAULT_PYTHON), "-c", code, os.environ["AGENT_MODEL_ID"]],
+        [os.environ.get("HOLMES_PYTHON", DEFAULT_PYTHON), str(Path(__file__).with_name("runner.py")), "--preflight"],
         env=holmes_env(),
         capture_output=True,
         text=True,
@@ -287,7 +308,7 @@ def run_preflight() -> None:
         stdin=subprocess.DEVNULL,
     )
     if result.returncode:
-        print(result.stderr[-3000:] or result.stdout[-3000:])
+        print("HolmesGPT preflight failed. Check the model, endpoint and credentials.")
     sys.exit(result.returncode)
 
 

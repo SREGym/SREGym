@@ -8,15 +8,13 @@ HolmesGPT only sees the cluster.
 
 ```bash
 export OPENAI_API_KEY="..."
-bash docker/agents/build.sh
-export SREGYM_AGENT_IMAGE=sregym-agent-base:latest
 uv run main.py --problem network_policy_block --agent holmesgpt --model openai/gpt-6-luna
 ```
 
-The agent image carries the client code. Until a released image includes this client, build the image
-as above, and again after a change under `clients/`. Without `SREGYM_AGENT_IMAGE`, a run without
-`--force-build` uses the released image. Model names are LiteLLM names, and keys are read from the
-provider's usual variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...). For an OpenAI-compatible
+The default agent image includes the client. Use `--force-build` after changing client code locally.
+Model names are LiteLLM names, and keys are read from the
+provider's usual variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...). You can instead set
+`AGENT_API_KEY` for the agent without changing the provider URL. For an OpenAI-compatible
 endpoint, set `AGENT_API_BASE` and `AGENT_API_KEY` and use an `openai/` model name.
 
 ## How a problem runs
@@ -26,8 +24,9 @@ endpoint, set `AGENT_API_BASE` and `AGENT_API_KEY` and use an `openai/` model na
 2. **Mitigation.** The same conversation continues with a request to fix the problem. When HolmesGPT
    finishes, the driver submits an empty solution and SREGym checks the cluster.
 
-If HolmesGPT runs out of time in the diagnosis, the driver submits "No diagnosis", which is graded as
-a failure, and mitigation starts with a new conversation. If it runs out of time in the mitigation,
+If HolmesGPT times out or returns no diagnosis, the driver submits an empty diagnosis for a zero
+score and records the reason. After a timeout, mitigation starts with a new conversation.
+If it runs out of time in the mitigation,
 the cluster is graded as it was left. If HolmesGPT fails (for example on a provider error), nothing is
 submitted and the run is marked failed.
 
