@@ -93,6 +93,8 @@ def test_every_forwardable_variable_has_an_owner():
         ("stratus", "sagemaker_chat/model", ("AWS_",)),
         ("stratus", "ollama_chat/qwen3-coder:30b", ()),
         ("mini-sre", "deepseek/deepseek-flash", ("DEEPSEEK_",)),
+        ("holmesgpt", "openai/gpt-6.1-terra", ("OPENAI_",)),
+        ("holmesgpt", "gpt-6.1-terra", ("OPENAI_",)),
         (
             "opencode",
             "google/gemini-2.5-pro",
