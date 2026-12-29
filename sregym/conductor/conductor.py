@@ -859,6 +859,7 @@ class Conductor:
             try:
                 nm = get_noise_manager()
                 context = {
+                    "problem_id": self.problem_id,
                     "namespace": self.app.namespace,
                     "app_name": self.app.name,
                     # We can add more info here if needed, e.g. service list
