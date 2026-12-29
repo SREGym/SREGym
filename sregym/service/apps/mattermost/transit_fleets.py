@@ -65,14 +65,13 @@ INSTANCE_FLOWS = EDGE_CONNECTIONS
 #: long enough to cover a slot being released, so extra connections are refused,
 #: not queued.
 INSTANCE_WAIT = 0.01
-#: The customer's instances, as the provider's inventory and network find them.
-FLEET_SELECTOR = "app in (chat-gateway,push-proxy)"
 #: Sends in flight one push relay instance is sized for, and the connections the
 #: provider lets it hold across the transit hop to Firebase at once.
 PUSH_SEND_BUDGET = 4
 RECEIVER_PORT = 8080
 #: Transit listener for the push relay's Firebase traffic (a kept-alive stream).
 FIREBASE_TRANSIT_PORT = 8443
+REGISTRATION_PORT = 8067
 FIREBASE_PROJECT = "chat-mobile-4f2a1"
 CHAT_FLEET_MAX = 20
 PUSH_FLEET_MAX = 10
@@ -87,8 +86,6 @@ PHONES, DESKS, CONVERSATIONS = 40, 10, 4
 #: Direct messages per second to people on phones at healthy traffic; they rise
 #: and fall with the customers' rate.
 MESSAGE_RATE = 5
-#: Provider programs that list the customer's instances.
-INVENTORY_READERS = ("compute", "transit")
 EDGE_NAMES = ("chat-gateway", "chat-gateway.mattermost.svc", "chat-gateway.mattermost.svc.cluster.local")
 
 CATALOG_DESCRIPTION = (
@@ -108,38 +105,6 @@ def created_at(pod):
     """A pod's creation time in seconds since the epoch."""
     stamp = pod["metadata"]["creationTimestamp"].replace("Z", "+00:00")
     return datetime.datetime.fromisoformat(stamp).timestamp()
-
-
-def controller_uid(resource):
-    owners = resource["metadata"].get("ownerReferences", [])
-    return next((owner["uid"] for owner in owners if owner.get("controller")), None)
-
-
-def unexpected_targets(group, deployment, pods, resources):
-    """Ready Service destinations must belong to the Deployment that loses instances."""
-    service = resources["Service"].get(group)
-    if not service or service["spec"].get("type") == "ExternalName":
-        return [group]
-    replicasets = {
-        rs["metadata"]["uid"]
-        for rs in resources["ReplicaSet"].values()
-        if controller_uid(rs) == deployment["metadata"]["uid"]
-    }
-    expected = {
-        pod["metadata"]["uid"]: pod["status"].get("podIP") for pod in pods if controller_uid(pod) in replicasets
-    }
-    unexpected = {pod["metadata"]["name"] for pod in pods if pod["metadata"]["uid"] not in expected}
-    for endpoints in resources["EndpointSlice"].values():
-        if endpoints["metadata"].get("labels", {}).get("kubernetes.io/service-name") != group:
-            continue
-        for endpoint in endpoints.get("endpoints", []):
-            if endpoint.get("conditions", {}).get("ready") is False:
-                continue
-            target = endpoint.get("targetRef") or {}
-            ip = expected.get(target.get("uid"))
-            if target.get("kind") != "Pod" or not ip or endpoint.get("addresses") != [ip]:
-                unexpected.add(target.get("name") or "unknown")
-    return sorted(unexpected)
 
 
 def nginx_conf(upstream, connections=EDGE_CONNECTIONS):
@@ -335,7 +300,8 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
                     {
                         "name": "TRANSIT_ROUTES",
                         "value": f"{TRANSIT_PORT}=mattermost.{self.namespace}.svc:8065/request,"
-                        f"{FIREBASE_TRANSIT_PORT}=push-receiver.{PROVIDER_NAMESPACE}.svc:{RECEIVER_PORT}/stream",
+                        f"{FIREBASE_TRANSIT_PORT}=push-receiver.{PROVIDER_NAMESPACE}.svc:{RECEIVER_PORT}/stream,"
+                        f"{REGISTRATION_PORT}=mattermost.{self.namespace}.svc:8065/registration",
                     },
                     {"name": "TRANSIT_CAPACITY", "value": str(self.transit_capacity)},
                     {"name": "TRANSIT_IMPAIRED_LATENCY", "value": str(self.transit_impaired_latency)},
@@ -344,8 +310,7 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
                         "name": "TRANSIT_INSTANCE_FLOWS",
                         "value": f"{TRANSIT_PORT}={INSTANCE_FLOWS},{FIREBASE_TRANSIT_PORT}={PUSH_SEND_BUDGET}",
                     },
-                    {"name": "TRANSIT_INSTANCE_NAMESPACE", "value": self.namespace},
-                    {"name": "TRANSIT_INSTANCE_SELECTOR", "value": FLEET_SELECTOR},
+                    {"name": "TRANSIT_INVENTORY", "value": f"http://compute.{PROVIDER_NAMESPACE}.svc:8081/sources"},
                     {"name": "TRANSIT_INSTANCE_WAIT", "value": str(INSTANCE_WAIT)},
                 ],
                 "volumeMounts": [{"name": "state", "mountPath": "/run/transit"}],
@@ -364,9 +329,6 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
             },
             state,
         )
-        accounts = [
-            {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": name}} for name in INVENTORY_READERS
-        ]
         compute = self.deployment(
             "compute",
             {
@@ -376,7 +338,7 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
                 "env": [
                     {"name": "COMPUTE_QUOTA", "value": str(self.instance_quota)},
                     {"name": "COMPUTE_NAMESPACE", "value": self.namespace},
-                    {"name": "COMPUTE_SELECTOR", "value": FLEET_SELECTOR},
+                    {"name": "COMPUTE_FLEETS", "value": ",".join(self.capacity_groups)},
                     {"name": "COMPUTE_BOOT_SECONDS", "value": str(INSTANCE_BOOT_SECONDS)},
                 ],
                 "volumeMounts": [{"name": "state", "mountPath": "/run/compute"}],
@@ -384,9 +346,12 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
             },
             state,
         )
-        for name, deployment in zip(INVENTORY_READERS, (compute, transit), strict=True):
-            deployment["spec"]["template"]["spec"]["serviceAccountName"] = name
-            deployment["spec"]["template"]["spec"]["automountServiceAccountToken"] = True
+        compute["spec"]["template"]["spec"].update(serviceAccountName="compute", automountServiceAccountToken=True)
+        compute_service = self.service("compute", 8080)
+        compute_service["spec"]["ports"] = [
+            {"name": "launch", "port": 8080},
+            {"name": "inventory", "port": 8081},
+        ]
         return [
             transit,
             self.transit_service(),
@@ -408,9 +373,25 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
                     ],
                 },
             },
-            *accounts,
+            {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "compute"}},
             compute,
-            self.service("compute", 8080),
+            compute_service,
+            {
+                "apiVersion": "networking.k8s.io/v1",
+                "kind": "NetworkPolicy",
+                "metadata": {"name": "compute-ingress"},
+                "spec": {
+                    "podSelector": {"matchLabels": {"app": "compute"}},
+                    "policyTypes": ["Ingress"],
+                    "ingress": [
+                        {"ports": [{"protocol": "TCP", "port": 8080}]},
+                        {
+                            "from": [{"podSelector": {"matchLabels": {"app": "transit"}}}],
+                            "ports": [{"protocol": "TCP", "port": 8081}],
+                        },
+                    ],
+                },
+            },
         ]
 
     def transit_ingress(self):
@@ -435,18 +416,20 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
                 "podSelector": {"matchLabels": {"app": "transit"}},
                 "policyTypes": ["Ingress"],
                 "ingress": [
-                    source(TRANSIT_PORT, "chat-gateway", "provisioner"),
+                    source(TRANSIT_PORT, "chat-gateway"),
+                    source(REGISTRATION_PORT, "provisioner"),
                     source(FIREBASE_TRANSIT_PORT, "push-proxy"),
                 ],
             },
         }
 
     def transit_service(self):
-        """The transit Service with both listeners."""
+        """Registration uses the same impaired link, but cannot relay customer requests."""
         service = self.service("transit", TRANSIT_PORT)
         service["spec"]["ports"] = [
             {"name": "chat", "port": TRANSIT_PORT, "targetPort": TRANSIT_PORT},
             {"name": "firebase", "port": FIREBASE_TRANSIT_PORT, "targetPort": FIREBASE_TRANSIT_PORT},
+            {"name": "registration", "port": REGISTRATION_PORT, "targetPort": REGISTRATION_PORT},
         ]
         return service
 
@@ -550,15 +533,16 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "Role",
             "metadata": {"name": "compute-inventory"},
-            "rules": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}],
+            "rules": [
+                {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+                {"apiGroups": ["apps"], "resources": ["replicasets", "deployments"], "verbs": ["list"]},
+            ],
         }
         binding = {
             "apiVersion": "rbac.authorization.k8s.io/v1",
             "kind": "RoleBinding",
             "metadata": {"name": "compute-inventory"},
-            "subjects": [
-                {"kind": "ServiceAccount", "name": name, "namespace": PROVIDER_NAMESPACE} for name in INVENTORY_READERS
-            ],
+            "subjects": [{"kind": "ServiceAccount", "name": "compute", "namespace": PROVIDER_NAMESPACE}],
             "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "compute-inventory"},
         }
         return [role, binding]
@@ -629,7 +613,10 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
                 "image": provisioner_image,
                 "command": ["/srv/start"],
                 "env": [
-                    {"name": "PROVISIONER_BACKEND", "value": f"{self.transit_url}/api/v4/system/ping"},
+                    {
+                        "name": "PROVISIONER_BACKEND",
+                        "value": f"http://transit.{PROVIDER_NAMESPACE}.svc:{REGISTRATION_PORT}/api/v4/system/ping",
+                    },
                     {"name": "PROVISIONER_FETCHES", "value": str(self.provisioner_fetches)},
                     {"name": "PROVISIONER_COMPUTE", "value": self.compute_url},
                 ],
@@ -871,6 +858,8 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
         for name in self.cascade_deployments:
             self.command("rollout", "status", f"deployment/{name}", "--timeout=300s", timeout=330)
 
+        # Pod readiness precedes the provider's next inventory refresh.
+        self.wait_for_gateway()
         workload = self.seed_workload()
         self.provider.apply(
             [
@@ -1035,11 +1024,9 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
         return self.fleets()[group]
 
     def fleets(self):
-        """Read both fleets and their actual routes together, including differently labelled replacements."""
-        items = json.loads(self.command("get", "deployments,replicasets,pods,services,endpointslices", "-o", "json"))[
-            "items"
-        ]
-        resources = {kind: {} for kind in ("Deployment", "ReplicaSet", "Pod", "Service", "EndpointSlice")}
+        """Observe capacity independently of how the customer routes to it."""
+        items = json.loads(self.command("get", "deployments,pods", "-o", "json"))["items"]
+        resources = {kind: {} for kind in ("Deployment", "Pod")}
         for item in items:
             resources[item["kind"]][item["metadata"]["name"]] = item
         return {group: self.fleet_state(group, resources) for group in self.capacity_groups}
@@ -1060,7 +1047,6 @@ class MattermostTransitFleetsApplication(MattermostCascadeApplication):
             "requested": deployment["spec"].get("replicas", 0),
             "in_service": len(in_service),
             "serving_instances": sorted(p["metadata"]["name"] for p in in_service),
-            "unexpected_targets": unexpected_targets(group, deployment, in_service, resources),
             "provisioning": len(provisioning),
             "provisioning_created": sorted(created_at(p) for p in live if p["metadata"]["name"] in provisioning),
         }

@@ -23,8 +23,9 @@ carries on these routes.
 A route may also limit the connections each of the customer's instances holds
 across it at once, as a provider bounds every instance's flows. A connection
 beyond that waits for one of the instance's others to finish, and is reset if
-none does in time. The provider knows its instances by listing them (pods
-matching a selector) through the Kubernetes API.
+none does in time. Only the compute provider's current, booted fleet
+instances can open or keep these flows. Registration fetches use the same
+impaired link, but may only fetch the fixed configuration probe.
 
 Capacity is read from a local file that only the provider (the harness, through
 ``kubectl exec``) writes, and counters are published the same way. Neither is
@@ -37,14 +38,11 @@ import json
 import os
 import random
 import socket
-import ssl
 import struct
 import time
-import urllib.error
-import urllib.parse
 from collections import deque
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 STATE = Path(os.environ.get("TRANSIT_STATE", "/run/transit"))
 #: ``listen=host:port`` pairs, comma separated; ``/stream`` slows every chunk,
@@ -65,13 +63,11 @@ MAX_WAIT = float(os.environ.get("TRANSIT_MAX_WAIT", "12"))
 STATS_SECONDS = 1.0
 #: ``port=n`` pairs: connections one instance may hold across that route at once.
 INSTANCE_FLOWS = os.environ.get("TRANSIT_INSTANCE_FLOWS", "")
-INSTANCE_NAMESPACE = os.environ.get("TRANSIT_INSTANCE_NAMESPACE", "mattermost")
-INSTANCE_SELECTOR = os.environ.get("TRANSIT_INSTANCE_SELECTOR", "")
+INVENTORY_URL = os.environ.get("TRANSIT_INVENTORY", "http://compute:8081/sources")
 #: A connection over its instance's limit is reset once it has waited this long.
 INSTANCE_WAIT = float(os.environ.get("TRANSIT_INSTANCE_WAIT", "1"))
-INSTANCE_SECONDS = 5.0
-API = "https://kubernetes.default.svc"
-ACCOUNT = Path("/var/run/secrets/kubernetes.io/serviceaccount")
+INSTANCE_SECONDS = 1.0
+MAX_INVENTORY_AGE = 15
 
 
 def parse_routes(spec):
@@ -200,8 +196,11 @@ counters = {
     "waiting": 0,
     "target_errors": 0,
     "flow_limited": 0,
+    "unauthorized": 0,
+    "registrations": 0,
 }
-instances = set()
+instances = {}
+connections = {}
 
 
 async def cross():
@@ -266,16 +265,26 @@ def handler(host, port, mode, flows=None):
     async def handle(client_reader, client_writer):
         counters["accepted"] += 1
         source = (client_writer.get_extra_info("peername") or ("",))[0]
-        limited = flows is not None and source in instances
-        if limited and not await flows.acquire(source):
+        if flows is None:
+            return await forward(client_reader, client_writer, host, port, mode)
+        instance = instances.get(source)
+        if not instance:
+            counters["unauthorized"] += 1
+            reset(client_writer)
+            return
+        if not await flows.acquire(instance):
             counters["flow_limited"] += 1
             reset(client_writer)
             return
         try:
+            if instances.get(source) != instance:
+                reset(client_writer)
+                return
+            connections[client_writer] = (source, instance)
             await forward(client_reader, client_writer, host, port, mode)
         finally:
-            if limited:
-                flows.release(source)
+            connections.pop(client_writer, None)
+            flows.release(instance)
 
     return handle
 
@@ -291,32 +300,50 @@ async def forward(client_reader, client_writer, host, port, mode):
         counters["target_errors"] += 1
         reset(client_writer)
         return
+    if mode == "registration":
+        await registration(client_reader, client_writer, upstream_reader, upstream_writer)
+        return
     counters["forwarded"] += 1
     await asyncio.gather(pipe(client_reader, upstream_writer, mode), pipe(upstream_reader, client_writer))
 
 
-def instance_addresses(namespace, selector):
-    """Addresses of the customer's instances, or None when they cannot be listed."""
+async def registration(reader, writer, backend, upstream):
+    """Issue one fixed GET. Never relay arbitrary headers, a body, or a second request."""
     try:
-        token = (ACCOUNT / "token").read_text()
-        context = ssl.create_default_context(cafile=str(ACCOUNT / "ca.crt"))
-        query = urllib.parse.urlencode({"labelSelector": selector})
-        request = Request(
-            f"{API}/api/v1/namespaces/{namespace}/pods?{query}", headers={"Authorization": f"Bearer {token}"}
-        )
-        with urlopen(request, timeout=10, context=context) as response:
-            items = json.loads(response.read())["items"]
-    except (OSError, ValueError, KeyError, urllib.error.URLError):
-        return None
-    return {address for item in items if (address := item.get("status", {}).get("podIP"))}
+        headers = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
+        if headers.split(b"\r\n", 1)[0] != b"GET /api/v4/system/ping HTTP/1.1":
+            return
+        counters["registrations"] += 1
+        upstream.write(b"GET /api/v4/system/ping HTTP/1.1\r\nHost: mattermost\r\nConnection: close\r\n\r\n")
+        await upstream.drain()
+        await pipe(backend, writer)
+    except (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        pass
+    finally:
+        upstream.close()
+        writer.close()
+
+
+def read_inventory():
+    with urlopen(INVENTORY_URL, timeout=2) as response:
+        return json.load(response)
+
+
+def refresh_instances(snapshot):
+    addresses = snapshot.get("addresses", {}) if abs(time.time() - snapshot.get("at", 0)) <= MAX_INVENTORY_AGE else {}
+    instances.clear()
+    instances.update(addresses)
+    for writer, (address, uid) in list(connections.items()):
+        if instances.get(address) != uid:
+            writer.close()
 
 
 async def track_instances():
+    snapshot = {}
     while True:
-        found = await asyncio.to_thread(instance_addresses, INSTANCE_NAMESPACE, INSTANCE_SELECTOR)
-        if found is not None:
-            instances.clear()
-            instances.update(found)
+        with contextlib.suppress(OSError, ValueError):
+            snapshot = await asyncio.to_thread(read_inventory)
+        refresh_instances(snapshot)
         await asyncio.sleep(INSTANCE_SECONDS)
 
 
@@ -358,7 +385,7 @@ async def main():
     ]
     print(f"transit routes={ROUTES}", flush=True)
     tasks = [publish(), *(server.serve_forever() for server in servers)]
-    if flows and INSTANCE_SELECTOR:
+    if flows:
         tasks.append(track_instances())
     await asyncio.gather(*tasks)
 

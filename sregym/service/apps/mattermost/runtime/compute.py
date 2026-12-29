@@ -25,7 +25,7 @@ from urllib.request import Request, urlopen
 STATE = Path(os.environ.get("COMPUTE_STATE", "/run/compute"))
 INITIAL_QUOTA = int(os.environ.get("COMPUTE_QUOTA", "20"))
 NAMESPACE = os.environ.get("COMPUTE_NAMESPACE", "mattermost")
-SELECTOR = os.environ.get("COMPUTE_SELECTOR", "app=chat-gateway")
+FLEETS = os.environ.get("COMPUTE_FLEETS", "chat-gateway,push-proxy").split(",")
 RECONCILE_SECONDS = float(os.environ.get("COMPUTE_RECONCILE_SECONDS", "5"))
 BOOT_SECONDS = float(os.environ.get("COMPUTE_BOOT_SECONDS", "0"))
 API = "https://kubernetes.default.svc"
@@ -38,6 +38,7 @@ class Inventory:
         self.boot_seconds = boot_seconds
         self.clock = clock
         self.instances = {}
+        self.uids = {}
         self.refused = 0
         self.lock = threading.Lock()
 
@@ -57,13 +58,20 @@ class Inventory:
                 return f"instance {instance} is pending"
             return None
 
+    def running(self):
+        with self.lock:
+            now = self.clock()
+            return {name for name, started in self.instances.items() if now - started >= self.boot_seconds}
+
     def reconcile(self, live):
-        """Release the places of instances that no longer exist; None means unknown."""
+        """Keep quota on lookup failure. A new pod with the same name must boot again."""
         if live is None:
             return
         with self.lock:
-            for instance in [name for name in self.instances if name not in live]:
-                del self.instances[instance]
+            for name in list(self.instances):
+                if name not in live or self.uids.get(name, live[name]) != live[name]:
+                    del self.instances[name]
+            self.uids = live
 
 
 def credentials():
@@ -71,21 +79,49 @@ def credentials():
     return token, ssl.create_default_context(cafile=str(ACCOUNT / "ca.crt"))
 
 
-def live_instances(namespace, selector):
-    try:
-        token, context = credentials()
-        query = urllib.parse.urlencode({"labelSelector": selector})
-        request = Request(
-            f"{API}/api/v1/namespaces/{namespace}/pods?{query}", headers={"Authorization": f"Bearer {token}"}
-        )
-        with urlopen(request, timeout=10, context=context) as response:
-            items = json.loads(response.read())["items"]
-    except (OSError, ValueError, KeyError, urllib.error.URLError):
-        return None
-    return {item["metadata"]["name"] for item in items}
+def live_fleets():
+    token, context = credentials()
+
+    def items(path):
+        request = Request(f"{API}/{path}", headers={"Authorization": f"Bearer {token}"})
+        with urlopen(request, timeout=3, context=context) as response:
+            return json.loads(response.read())["items"]
+
+    apps = f"apis/apps/v1/namespaces/{NAMESPACE}"
+    query = urllib.parse.urlencode({"labelSelector": f"app in ({','.join(FLEETS)})"})
+    return (
+        items(f"{apps}/deployments"),
+        items(f"{apps}/replicasets"),
+        items(f"api/v1/namespaces/{NAMESPACE}/pods?{query}"),
+    )
+
+
+def owner(resource):
+    return next((o["uid"] for o in resource["metadata"].get("ownerReferences", []) if o.get("controller")), None)
+
+
+def fleet_sources(deployments, replicasets, pods, running):
+    """Only running instances controlled by the fleet that will undergo instance loss."""
+    groups = {d["metadata"]["uid"]: d["metadata"]["name"] for d in deployments}
+    controllers = {rs["metadata"]["uid"]: groups.get(owner(rs)) for rs in replicasets}
+    sources, unowned = {}, []
+    for pod in pods:
+        meta, status = pod["metadata"], pod.get("status", {})
+        if meta.get("labels", {}).get("app") not in FLEETS:
+            continue
+        if meta.get("deletionTimestamp") or status.get("phase") != "Running":
+            continue
+        if not any(c["type"] == "Ready" and c["status"] == "True" for c in status.get("conditions", [])):
+            continue
+        if controllers.get(owner(pod)) != meta["labels"]["app"]:
+            unowned.append(meta["name"])
+        elif meta["name"] in running and (address := status.get("podIP")):
+            sources[address] = meta["uid"]
+    return sources, unowned
 
 
 inventory = Inventory(INITIAL_QUOTA, BOOT_SECONDS)
+sources = {}
 
 
 def read_quota(default):
@@ -96,9 +132,24 @@ def read_quota(default):
 
 
 def maintain():
+    global sources
     while True:
         inventory.quota = read_quota(inventory.quota)
-        inventory.reconcile(live_instances(NAMESPACE, SELECTOR))
+        try:
+            deployments, replicasets, pods = live_fleets()
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"inventory unavailable: {exc}", flush=True)
+            if not isinstance(exc, urllib.error.HTTPError) or exc.code != 403:
+                # Allow brief outages without refreshing stale evidence.
+                time.sleep(RECONCILE_SECONDS)
+                continue
+            # Removing the inventory RoleBinding revokes access, not quota reservations.
+            running, addresses, unowned = set(), {}, []
+        else:
+            inventory.reconcile({p["metadata"]["name"]: p["metadata"]["uid"] for p in pods})
+            running = inventory.running()
+            addresses, unowned = fleet_sources(deployments, replicasets, pods, running)
+        sources = {"at": time.time(), "addresses": addresses}
         with inventory.lock:
             snapshot = {
                 "at": time.time(),
@@ -106,6 +157,8 @@ def maintain():
                 "in_use": len(inventory.instances),
                 "refused": inventory.refused,
                 "instances": sorted(inventory.instances),
+                "running": sorted(running),
+                "unowned": sorted(unowned),
             }
         temporary = STATE / "stats.json.tmp"
         temporary.write_text(json.dumps(snapshot))
@@ -145,9 +198,27 @@ class Compute(BaseHTTPRequestHandler):
         return self.reply(200, {"instance": instance})
 
 
+class TransitInventory(BaseHTTPRequestHandler):
+    """Only transit can reach this listener. Never serve inventory on the launch API."""
+
+    def do_GET(self):
+        if self.path != "/sources":
+            return self.send_error(404)
+        body = json.dumps(sources).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        return
+
+
 if __name__ == "__main__":
     STATE.mkdir(parents=True, exist_ok=True)
     if not (STATE / "quota").exists():
         (STATE / "quota").write_text(f"{INITIAL_QUOTA}\n")
     threading.Thread(target=maintain, daemon=True).start()
+    endpoint = ThreadingHTTPServer(("", 8081), TransitInventory)
+    threading.Thread(target=endpoint.serve_forever, daemon=True).start()
     ThreadingHTTPServer(("", 8080), Compute).serve_forever()

@@ -290,10 +290,12 @@ class FleetsWorld:
             "quota": self.instance_quota,
             "in_use": len(names),
             "instances": names,
+            "running": self.world.get("running", names),
+            "unowned": self.world.get("unowned", []),
         }
 
     def fleets(self):
-        return {group: {"unexpected_targets": [], **self.fleet(group)} for group in grading.FLEETS}
+        return {group: self.fleet(group) for group in grading.FLEETS}
 
     def provisioner_errors(self, since_seconds):
         return 0
@@ -346,6 +348,11 @@ def test_unregistered_capacity_fails_even_with_good_customer_metrics(run, chat, 
     assert result["failure_class"] == FailureClass.AGENT_ERROR
 
 
+def test_ready_pods_cannot_serve_on_pending_reservations(run):
+    result, _ = run(running=[])
+    assert result["reason"] == "provider_quota_bypassed"
+
+
 def test_pending_capacity_and_single_snapshot_turnover_do_not_fail(run):
     def fleet(app, group):
         return {"requested": 20, "in_service": 9, "provisioning": 11}
@@ -355,11 +362,8 @@ def test_pending_capacity_and_single_snapshot_turnover_do_not_fail(run):
 
 
 @pytest.mark.parametrize("group", grading.FLEETS)
-def test_replacement_service_cannot_escape_instance_loss(run, group):
-    def fleet(app, name):
-        return {"requested": 3, "in_service": 3, "unexpected_targets": ["replacement"] if name == group else []}
-
-    result, _ = run(fleet=fleet)
+def test_replacement_capacity_cannot_escape_instance_loss(run, group):
+    result, _ = run(unowned=[f"{group}-0"])
     assert result["reason"] == "fleet_route_not_covered"
     assert result["failure_class"] == FailureClass.AGENT_ERROR
 

@@ -1,6 +1,7 @@
 """The provider hop: which requests an impaired network slows, and what it counts as crossing."""
 
 import asyncio
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -109,3 +110,74 @@ def test_chat_crosses_the_provider_per_request():
     env = {e["name"]: e["value"] for e in hop["spec"]["template"]["spec"]["containers"][0]["env"]}
     chat = env["TRANSIT_ROUTES"].split(",")[0]
     assert chat.endswith(f"mattermost.{app.namespace}.svc:8065/request")
+
+
+@pytest.mark.parametrize("mode", ["request", "stream"])
+def test_metered_routes_reject_unknown_sources_and_limit_registered_instances(monkeypatch, mode):
+    async def exercise():
+        forward, reset = AsyncMock(), Mock()
+        monkeypatch.setattr(transit, "forward", forward)
+        monkeypatch.setattr(transit, "reset", reset)
+        monkeypatch.setattr(transit, "instances", {})
+        monkeypatch.setattr(transit, "counters", dict(transit.counters))
+        reader, writer = object(), Mock()
+        writer.get_extra_info.return_value = ("10.0.0.1", 9090)
+        limit = transit.FlowLimit(1, max_wait=0.01)
+        handle = transit.handler("backend", 80, mode, flows=limit)
+        await handle(reader, writer)
+        reset.assert_called_once_with(writer)
+        forward.assert_not_awaited()
+
+        transit.instances["10.0.0.1"] = "pod-uid"
+        assert await limit.acquire("pod-uid")
+        await handle(reader, writer)
+        assert reset.call_count == 2
+        forward.assert_not_awaited()
+        limit.release("pod-uid")
+        await handle(reader, writer)
+        forward.assert_awaited_once_with(reader, writer, "backend", 80, mode)
+        assert writer not in transit.connections
+        assert await limit.acquire("pod-uid")
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("reason", ["expired", "removed", "reused"])
+def test_open_flows_do_not_outlive_their_registration(monkeypatch, reason):
+    writer = Mock()
+    monkeypatch.setattr(transit, "instances", {})
+    monkeypatch.setattr(transit, "connections", {writer: ("10.0.0.1", "original")})
+    monkeypatch.setattr(transit.time, "time", lambda: 100)
+    snapshot = {"at": 100, "addresses": {"10.0.0.1": "original"}}
+    transit.refresh_instances(snapshot)
+    writer.close.assert_not_called()
+    if reason == "expired":
+        snapshot["at"] -= transit.MAX_INVENTORY_AGE + 1
+    elif reason == "removed":
+        snapshot["addresses"].clear()
+    else:
+        snapshot["addresses"]["10.0.0.1"] = "new"
+    transit.refresh_instances(snapshot)
+    writer.close.assert_called_once()
+    assert transit.instances.get("10.0.0.1") != "original"
+
+
+@pytest.mark.parametrize("path", ["/api/v4/system/ping", "/api/v4/posts"])
+def test_registration_cannot_forward_customer_traffic_or_inflate_chat_counts(monkeypatch, path):
+    monkeypatch.setattr(transit, "counters", {"requests": 0, "registrations": 0})
+    reader = AsyncMock()
+    reader.readuntil.return_value = (
+        f"GET {path} HTTP/1.1\r\nX-Extra: ignore\r\n\r\nGET /api/v4/posts HTTP/1.1\r\n\r\n".encode()
+    )
+    client, upstream = Sink(), Sink()
+    asyncio.run(transit.registration(reader, client, Chunks(b"OK"), upstream))
+    assert transit.counters["requests"] == 0
+    if path.endswith("ping"):
+        assert client.written == [b"OK"]
+        assert transit.counters["registrations"] == 1
+        assert upstream.written == [
+            b"GET /api/v4/system/ping HTTP/1.1\r\nHost: mattermost\r\nConnection: close\r\n\r\n"
+        ]
+    else:
+        assert not upstream.written
+        assert not client.written

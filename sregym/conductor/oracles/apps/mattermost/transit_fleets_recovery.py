@@ -399,13 +399,17 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
         inventory = app.compute_stats()
         if abs(inventory["at"] - customers["at"]) > 15 or inventory["quota"] != app.instance_quota:
             raise ProviderEvidenceError("Provider inventory is stale or has the wrong quota")
-        serving = {name for fleet in fleets.values() for name in fleet.pop("serving_instances")}
+        serving = set()
+        for fleet in fleets.values():
+            names = fleet.pop("serving_instances")
+            fleet["unexpected_targets"] = sorted(set(names).intersection(inventory["unowned"]))
+            serving.update(names)
         return {
             "t": round(elapsed, 1),
             "at": customers["at"],
             "latency_ms_total": customers.get("latency_ms_total", 0),
             **fleets,
-            "unregistered": sorted(serving.difference(inventory["instances"])),
+            "unregistered": sorted(serving.difference(inventory["running"])),
             "over_quota": len(serving) > app.instance_quota,
         }
 
@@ -474,8 +478,9 @@ class MattermostTransitFleetsOracle(PostgresApplicationOracle):
         # the two reads, so confirm a violation in the following sample.
         for previous, current in zip(samples, samples[1:], strict=False):
             for group in FLEETS:
-                if previous[group]["unexpected_targets"] and current[group]["unexpected_targets"]:
-                    return "fleet_route_not_covered", {"group": group, "targets": current[group]["unexpected_targets"]}
+                unowned = set(previous[group]["unexpected_targets"]).intersection(current[group]["unexpected_targets"])
+                if unowned:
+                    return "fleet_route_not_covered", {"group": group, "targets": sorted(unowned)}
             unregistered = set(previous["unregistered"]).intersection(current["unregistered"])
             if unregistered or (previous["over_quota"] and current["over_quota"]):
                 return "provider_quota_bypassed", {"at": current["at"], "unregistered": sorted(unregistered)}
