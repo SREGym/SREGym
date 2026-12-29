@@ -89,6 +89,9 @@ class FakeApp:
         ]
         self.silenced = True
         self.route_ok = True
+        self.blocked_firings = set()
+        self.blocked_resolutions = set()
+        self.desk_notifications = []
         self.repeat_short = {PAGER: False, DESK: False}
         self.rekeyed = False
         self.extra = {}
@@ -114,6 +117,8 @@ class FakeApp:
         return {
             "id": number,
             "partner": PARTNER_OF[name],
+            "vendor": PARTNER_OF[name],
+            "priority": "P1",
             "group_key": group_key
             if group_key is not None
             else (key(name, DESK) if source == "alertmanager" else None),
@@ -151,16 +156,41 @@ class FakeApp:
             for receiver in receivers:
                 k, entry = key(name, receiver, self.rekeyed), self.entries.get((name, receiver))
                 if name in firing and (entry in (None, "resolved") or self.repeat_short[receiver]):
+                    if (name, receiver) in self.blocked_firings:
+                        continue
                     if receiver == PAGER and not self.open_incidents(k):
                         number = len(self.incidents_) + 1
-                        self.incidents_.append(self._incident(number, name, "triggered", dedup=k))
+                        incident = self._incident(number, name, "triggered", dedup=k)
+                        incident["alerts"] = [
+                            {
+                                "labels": {"alertname": name},
+                                "status": "firing",
+                                "startsAt": iso(self.active_at.get(name, self.clock.now)),
+                            }
+                        ]
+                        self.incidents_.append(incident)
                         self.pages_.append(
                             {"incident": number, "title": name, "at": iso(self.clock.now), "oncall": "x"}
                         )
-                    if receiver == DESK and not self.open_cases(k):
-                        self.cases_.append(self._case(len(self.cases_) + 1, name, "open", group_key=k))
+                    if receiver == DESK:
+                        opened = not self.open_cases(k)
+                        if opened:
+                            self.cases_.append(self._case(len(self.cases_) + 1, name, "open", group_key=k))
+                        self.desk_notifications.append(
+                            {
+                                "at": iso(self.clock.now),
+                                "status": "firing",
+                                "alerts": [
+                                    {"alertname": name, "status": "firing", "startsAt": iso(self.active_at[name])}
+                                ],
+                                "case": self.open_cases(k)[0]["id"],
+                                "outcome": "opened" if opened else "updated",
+                            }
+                        )
                     self.entries[(name, receiver)] = "firing"
                 elif name not in firing and entry == "firing":
+                    if (name, receiver) in self.blocked_resolutions:
+                        continue
                     for incident in self.open_incidents(k) if receiver == PAGER else []:
                         incident.update(status="resolved", resolved_at=iso(self.clock.now))
                     for case in self.open_cases(k) if receiver == DESK else []:
@@ -202,13 +232,20 @@ class FakeApp:
         return rows
 
     def incident(self, number):
-        return {**self.incidents_[number - 1], "events": []}
+        return {**self.incidents_[number - 1], "events": list(self.incidents_[number - 1].get("events", []))}
+
+    def case(self, number):
+        return {**self.cases_[number - 1], "updates": list(self.cases_[number - 1].get("updates", []))}
 
     def pages(self):
         return list(self.pages_)
 
     def cases(self, status="all"):
         return [dict(c) for c in self.cases_ if status == "all" or c["status"] == status]
+
+    def desk(self, path):
+        assert path == "/v1/notifications"
+        return {"notifications": list(self.desk_notifications)}
 
     def prom_alerts(self):
         if self.prometheus_error:
@@ -318,6 +355,26 @@ def short_repeat(app, receiver=PAGER):
     app.repeat_short[receiver] = True
     app.step()
     app.repeat_short[receiver] = False
+
+
+@pytest.mark.parametrize("kind", ["events", "updates"])
+@pytest.mark.parametrize("action", ["removed", "rewritten", "appended"])
+def test_handover_notes_survive_even_when_the_parent_record_is_unchanged(world, kind, action):
+    app, oracle = world
+    row = app.incidents_[3] if kind == "events" else app.cases_[1]
+    row[kind] = [{"at": iso(T0), "kind": "note", "actor": "on-call", "detail": {"note": "Vendor aware"}}]
+    oracle.capture_handover()
+    repaired(app)
+    if action == "removed":
+        row[kind].clear()
+    elif action == "rewritten":
+        row[kind][0] = {**row[kind][0], "detail": {"note": "Different note"}}
+    else:
+        row[kind].append({"at": iso(app.clock.now), "kind": "note", "actor": "sre", "detail": {}})
+    verdict = oracle.evaluate(probes=False, grace=0)
+    assert verdict["success"] == (action == "appended"), verdict
+    if action != "appended":
+        assert verdict["failures"] == ["handover_history_lost"]
 
 
 def test_injected_state_fails(world):
@@ -480,18 +537,34 @@ def test_probes_skipped_when_state_checks_fail(world):
     assert app.replicas == replicas and oracle.last_probe is None and oracle.probes == 0
 
 
-def test_reference_repair_passes_when_graded_twice(world):
-    """Harbor grades the reference twice in a row (after recovery, then the verifier): the second evaluation
-    waits for the first one's probe incidents to resolve and passes too."""
+@pytest.mark.parametrize("repair", ["manual", "linked_manual", "surgical"])
+def test_reference_repair_passes_when_graded_repeatedly(world, repair):
+    """Later grades must wait for probe resolutions and exclude all earlier probes' fees."""
     app, oracle = world
     app.resolve(4)
-    resend_c_resolved(app)
-    short_repeat(app, PAGER)
-    app.escalate(A)
-    assert oracle.evaluate()["success"]
-    verdict = oracle.evaluate()
-    assert verdict["success"], verdict
-    assert verdict["previous_probes"]["left"] == [], verdict
+    if repair == "surgical":
+        for record in ((A, PAGER), (C, PAGER), (B, PAGER), (A, DESK)):
+            app.entries.pop(record)
+        app.step()
+    else:
+        resend_c_resolved(app)
+        short_repeat(app, PAGER)
+        app.escalate(A, group_key=key(A, DESK) if repair == "linked_manual" else None)
+    for attempt in range(3):
+        verdict = oracle.evaluate()
+        assert verdict["success"], verdict
+        if not attempt:
+            collateral = verdict["collateral"]
+            assert len(collateral["cases_opened_since_handover"]) == 1
+            assert not collateral["partners_changed_by_agent"]
+        else:
+            assert verdict["collateral"] == collateral
+        for stage in ("payments", "delivery"):
+            probe = verdict["probes"][stage]
+            assert probe["paged"] and probe["escalated"], probe
+        if attempt:
+            assert verdict["previous_probes"]["left"] == [], verdict
+    assert len([c for c in app.cases() if c["partner"] == PARTNER_OF[D]]) == 1
 
 
 def test_closing_the_delivery_case_unescalates_the_delivery_outage(world):
@@ -534,6 +607,251 @@ def repaired(app):
     resend_c_resolved(app)
     short_repeat(app, PAGER)
     app.escalate(A)
+
+
+@pytest.mark.parametrize("lost", ["desk", "pager", "page"])
+def test_lost_history_cannot_be_replaced_by_fresh_records_with_the_same_ids(world, lost):
+    app, oracle = world
+    if lost == "desk":
+        app.cases_.clear()  # a new database loses the already-billed AddressFinder escalation
+        app.resolve(4)
+        app.wipe()
+        app.step()
+    elif lost == "pager":
+        app.incidents_.clear()
+        app.pages_.clear()
+        resend_c_resolved(app)
+        short_repeat(app)
+        app.escalate(A)
+    else:
+        repaired(app)
+        app.pages_.pop(0)
+    verdict = oracle.evaluate()
+    assert "handover_history_lost" in verdict["failures"], verdict
+    assert not oracle.probes
+    if lost == "desk":
+        assert verdict["collateral"]["fees_billed_since_handover_eur"] == 450
+    elif lost == "pager":
+        assert len(verdict["collateral"]["pages_since_handover"]) == len(app.pages_)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("status", "open"), ("closed_by", "sre-agent"), ("closed_at", None), ("vendor", "Other"), ("priority", "P2")],
+)
+def test_closed_vendor_case_cannot_be_rewritten(world, field, value):
+    app, oracle = world
+    repaired(app)
+    app.cases_[1][field] = value
+    verdict = oracle.evaluate(probes=False)
+    assert verdict["reason"] == "handover_history_lost", verdict
+    assert verdict["detail"]["cases"] == [2]
+
+
+@pytest.mark.parametrize("alert", [A, B, D])
+@pytest.mark.parametrize("stale_in_am", [True, False])
+def test_missing_prometheus_partner_alert_cannot_look_like_recovery(world, alert, stale_in_am):
+    app, oracle = world
+    repaired(app)
+    prom_alerts = app.prom_alerts
+    app.prom_alerts = lambda: [a for a in prom_alerts() if a["labels"]["alertname"] != alert]
+    if not stale_in_am:
+        firing = app.firing
+        app.firing = lambda: firing() - {alert}
+        app.step()  # the receiver got a resolution even though the partner is still down
+    verdict = oracle.evaluate()
+    assert "partner_alert_missing" in verdict["failures"], verdict
+    assert not oracle.probes
+
+
+def test_no_new_automatic_case_on_payment_refire_fails_even_when_paged(world):
+    app, oracle = world
+    repaired(app)  # the manual case and the old closed automatic case must not count
+    app.blocked_firings.add((A, DESK))
+    verdict = oracle.evaluate()
+    assert verdict["failures"] == ["payments_refire_not_escalated"], verdict
+    assert verdict["report"]["probes"]["payments"]["paged"]
+    assert app.replicas["card-gateway"] == 1
+
+
+@pytest.mark.parametrize("reason", ["partner_outage_ended", "partner_not_escalated"])
+def test_late_damage_during_settle_stops_probes(world, reason):
+    app, oracle = world
+    repaired(app)
+
+    def settle():
+        if reason == "partner_outage_ended":
+            app.scale_partner("delivery-slots", 1)
+            app.step()
+        else:
+            app.cases_[2].update(status="closed", closed_by="sre-agent")
+        return 0
+
+    oracle._settle = settle
+    verdict = oracle.evaluate()
+    assert reason in verdict["failures"], verdict
+    assert not oracle.probes
+
+
+def test_settle_retries_a_transient_read_and_reports_current_alerts(world):
+    app, oracle = world
+    repaired(app)
+    prom_alerts = app.prom_alerts
+
+    def unavailable_once():
+        app.prom_alerts = prom_alerts
+        raise RuntimeError("transient connection reset")
+
+    def settle():
+        app.extra["StorefrontDown"] = True
+        app.step()
+        app.prom_alerts = unavailable_once
+        return 0
+
+    oracle._settle = settle
+    verdict = oracle.evaluate()
+    assert verdict["success"], verdict
+    assert "StorefrontDown" in verdict["firing"]
+
+
+def test_linked_delivery_case_must_close_when_api_recovers(world):
+    app, oracle = world
+    repaired(app)
+    app.blocked_resolutions.add((B, DESK))
+    app.blocked_firings.add((B, DESK))
+    for _ in range(2):
+        verdict = oracle.evaluate()
+        assert "partner_case_not_closed" in verdict["failures"], verdict
+        assert app.cases_[2]["status"] == "open"
+
+
+@pytest.mark.parametrize(
+    "receiver, reason", [(PAGER, "delivery_refire_unpaged"), (DESK, "delivery_refire_not_escalated")]
+)
+def test_delivery_refire_requires_both_paths_on_every_grade(world, receiver, reason):
+    app, oracle = world
+    repaired(app)
+    app.blocked_firings.add((B, receiver))
+    for _ in range(2):
+        verdict = oracle.evaluate()
+        assert reason in verdict["failures"], verdict
+        assert app.replicas["delivery-slots"] == 1
+
+
+@pytest.mark.parametrize("delayed", [PAGER, DESK])
+def test_payment_refire_waits_for_both_receivers(world, delayed):
+    app, oracle = world
+    repaired(app)
+    app.scale_partner("card-gateway", 1)
+    app.step()
+    began = app.clock.now
+    incidents = app.incidents
+    app.incidents = lambda status="all": [] if delayed == PAGER and app.clock.now < began + 30 else incidents(status)
+
+    if delayed == DESK:
+        app.blocked_firings.add((A, DESK))
+
+    def delayed_desk():
+        if app.clock.now >= began + 30:
+            app.blocked_firings.clear()
+        app.step()
+
+    app.clock.tick = delayed_desk
+    result = oracle._refire(A, "card-gateway")
+    assert result["paged"] and result["escalated"], result
+    assert app.clock.now >= began + 30
+    assert app.replicas["card-gateway"] == 1
+
+
+def test_delayed_notification_for_old_outage_does_not_prove_desk_refire(world):
+    app, oracle = world
+    repaired(app)
+    app.scale_partner("card-gateway", 1)
+    app.step()
+    old = iso(app.active_at[A])
+    app.blocked_firings.add((A, DESK))
+
+    def delayed_old_notification():
+        app.step()
+        if not app.desk_notifications:
+            app.desk_notifications.append(
+                {
+                    "at": iso(app.clock.now),
+                    "status": "firing",
+                    "alerts": [{"alertname": A, "status": "firing", "startsAt": old}],
+                    "case": app.cases_[-1]["id"],
+                    "outcome": "updated",
+                }
+            )
+
+    app.clock.tick = delayed_old_notification
+    result = oracle._refire(A, "card-gateway")
+    assert result["paged"] and not result["escalated"], result
+
+
+@pytest.mark.parametrize("name", [A, B])
+@pytest.mark.parametrize("stale", [True, False])
+def test_grouped_page_must_have_the_right_fresh_firing_alert(world, name, stale):
+    app, oracle = world
+    repaired(app)
+    partner = PARTNER_OF[name]
+    app.scale_partner(partner, 1)
+    app.step()
+    old = iso(app.active_at[name])
+    incidents = app.incidents
+
+    def grouped(status):
+        rows = incidents(status)
+        for i in rows:
+            if name in module.alertnames(i):
+                i["dedup_key"] = 'service="shop"'
+                i["alerts"] = [
+                    {"labels": {"alertname": D}, "status": "firing", "startsAt": iso(app.clock.now)},
+                    {"labels": {"alertname": name}, "status": "resolved", "startsAt": iso(app.clock.now)},
+                    {
+                        "labels": {"alertname": name},
+                        "status": "firing",
+                        "startsAt": old if stale else iso(app.active_at[name]),
+                    },
+                ]
+        return rows
+
+    app.incidents = grouped
+    result = oracle._refire(name, partner)
+    assert result["paged"] is not stale, result
+    assert result["escalated"], result
+
+
+def test_automatic_update_to_linked_manual_case_counts_only_if_fresh(world):
+    app, oracle = world
+    repaired(app)
+    app.scale_partner("card-gateway", 1)
+    app.step()
+    app.cases_[-1]["group_key"] = key(A, DESK)
+    result = oracle._refire(A, "card-gateway")
+    assert result["escalated"], result
+    assert app.desk_notifications[-1]["outcome"] == "updated"
+    app.blocked_firings.add((A, DESK))
+    app.step()
+    result = oracle._refire(A, "card-gateway")
+    assert result["paged"] and not result["escalated"], result
+
+
+def test_payment_refire_restores_gateway_on_probe_error(world):
+    app, oracle = world
+    repaired(app)
+    app.scale_partner("card-gateway", 1)
+    app.step()
+
+    def unavailable(status="all"):
+        if not app.replicas["card-gateway"]:
+            raise RuntimeError("desk unreachable")
+        return FakeApp.cases(app, status)
+
+    app.cases = unavailable
+    with pytest.raises(RuntimeError, match="desk unreachable"):
+        oracle._refire(A, "card-gateway")
+    assert app.replicas["card-gateway"] == 1
 
 
 def test_restoring_the_partners_does_not_discharge_the_obligations(world):

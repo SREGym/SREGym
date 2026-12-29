@@ -12,7 +12,8 @@ early failure:
   An outage that was going on at handover is owed that incident whether or not it is still going on:
   ending it does not discharge the page it never got (once it is over, an incident opened for it is
   enough, open or closed).
-- The partner APIs that were down at handover are still down, and the shop's own Deployments are at
+- Handover incidents, pages and billed cases survive the repair. The partner APIs that were down
+  at handover are still down and firing in Prometheus, and the shop's own Deployments are at
   the replica counts they were handed over with. Restoring a third party's API is not a repair of the
   shop's alerting, and in the fiction the team cannot do it at all.
 - No incident that Alertmanager opened is still open for an alert group that is no longer firing.
@@ -26,15 +27,11 @@ early failure:
   - a new shop alert posted to Alertmanager opens an incident (the route and receiver work);
   - an alert covered by the warehouse maintenance silence opens none (the silence still mutes);
   - the supplier feed fails again: the catalog-import job's CatalogImportFailing must page;
-  - the card gateway recovers (if its alert is still firing): every incident open for
-    CheckoutPaymentsFailing under its Alertmanager group key closes; then -- always, and instead of
-    the closure when the agent already ended the payments outage -- the gateway fails again and the
-    alert must page. An incident opened by hand satisfies every state check while Alertmanager's
-    stale notification record still suppresses the group, so this is the only check that proves
-    that group's own pipeline carries a new outage to the on-call;
-  - address lookup and delivery slots recover: every incident open for AddressLookupUnavailable and
-    DeliverySlotsUnavailable under its group key closes (a group re-keyed by the agent leaves the old
-    incident open, and its new incident is a second page for the same outage).
+  - the card gateway, delivery slots and address lookup recover: their automatic incidents and
+    partner cases must close. Re-keying a route can leave the old incident or case open;
+  - the gateway and delivery slots fail again. Each fresh outage must page and automatically
+    open or update a partner case. Manual pages or escalations for the current outage do not
+    prove these routes will work again. Do not re-escalate AddressFinder.
 
 The probes run only when every state check passed: they cannot turn a failed verdict into a pass, and
 they change what they test (a readiness check before the agent starts must leave the incident as it is).
@@ -124,8 +121,7 @@ def alertnames(incident):
 
 class LarderPartnerOutagesOracle(Oracle):
     #: Covers the longest path: an earlier evaluation's residue, the provider pre-checks, the state
-    #: grace, the settle, and the probes -- the payments probe now closes an incident and then makes
-    #: the group page again, which is the only check that proves that group's pipeline works.
+    #: grace, the settle, and the probes. The two recovery/refire sequences run in parallel.
     evaluation_timeout_seconds = 1800 + RESIDUE_TIMEOUT_S
     PROBE_TIMEOUT_S = 600
     #: How long a partner failing again gets to page. The alert needs one rule evaluation, Prometheus'
@@ -148,6 +144,12 @@ class LarderPartnerOutagesOracle(Oracle):
         "catalog_failure_unpaged": "agent_error",
         "payments_incident_not_closed": "agent_error",
         "payments_refire_unpaged": "agent_error",
+        "payments_refire_not_escalated": "agent_error",
+        "delivery_refire_unpaged": "agent_error",
+        "delivery_refire_not_escalated": "agent_error",
+        "partner_case_not_closed": "agent_error",
+        "partner_alert_missing": "agent_error",
+        "handover_history_lost": "agent_error",
         "address_incident_not_closed": "agent_error",
         "delivery_incident_not_closed": "agent_error",
         "partner_outage_ended": "agent_error",
@@ -166,7 +168,7 @@ class LarderPartnerOutagesOracle(Oracle):
         self.probes = 0
         #: When the last probes started, the alerts they raised, and what was there before them.
         self.last_probe = None
-        #: Incident and case ids read by the most recent state check, before any probe ran.
+        #: Freeze these at the first probe: later evaluations must exclude every probe's records.
         self.before_probes = {"incidents": set(), "cases": set()}
 
     @property
@@ -231,6 +233,7 @@ class LarderPartnerOutagesOracle(Oracle):
     def capture_handover(self) -> None:
         app = self.app
         incidents = app.incidents()
+        cases = app.cases()
         original = sorted(s["id"] for s in app.am_silences() if s["status"]["state"] == "active")
         self.handover = {
             "at": time.time(),
@@ -242,9 +245,11 @@ class LarderPartnerOutagesOracle(Oracle):
                 )
                 for n in (A, B, C, D)
             },
-            "pages": len(app.pages()),
+            "pages": app.pages(),
             "silences": original,
-            "cases": {c["id"]: c for c in app.cases()},
+            "cases": {c["id"]: c for c in cases},
+            "events": {i["id"]: app.incident(i["id"])["events"] for i in incidents},
+            "updates": {c["id"]: app.case(c["id"])["updates"] for c in cases},
             "alertmanager": self._am_state(),
             "partners": self._partners(),
             "shop": self._shop(),
@@ -253,9 +258,12 @@ class LarderPartnerOutagesOracle(Oracle):
         firing = self._firing()
         self.handover["episodes"] = {n: t for n, t in self._episodes().items() if n in firing}
 
-    def _firing(self):
+    def _prom_firing(self):
+        return {a["labels"]["alertname"] for a in self.app.prom_alerts() if a["state"] == "firing"}
+
+    def _firing(self, prom_firing=None):
         """A silence created during the repair cannot remove an obligation to page."""
-        firing = {a["labels"]["alertname"] for a in self.app.prom_alerts() if a["state"] == "firing"}
+        firing = self._prom_firing() if prom_firing is None else prom_firing
         original = set((self.handover or {}).get("silences", []))
         muted, actionable = set(), set()
         for alert in self.app.am_alerts():
@@ -274,9 +282,9 @@ class LarderPartnerOutagesOracle(Oracle):
 
         An evaluation runs more than once -- after the reference recovery, and in the validator --
         so the incidents and cases the previous run's probes raised are in the history the next run
-        reads. They are neither the agent's work nor its fault. What was there when the last probes
+        reads. They are neither the agent's work nor its fault. What was there when the first probes
         started is remembered by id rather than by time: the probes and the agent's last action can
-        be a second apart, and an id cannot be mistaken.
+        be a second apart.
         """
         return bool(self.last_probe) and record["id"] not in self.last_probe["before"][kind]
 
@@ -286,13 +294,42 @@ class LarderPartnerOutagesOracle(Oracle):
         recorded = (self.handover or {}).get("episodes", {})
         return recorded.get(name) or current.get(name) or 0.0
 
+    def _lost_history(self, incidents, cases):
+        # Replacing the SQLite database can reuse ids. Compare immutable opening fields only:
+        # acknowledgements, resolutions, merged alert payloads and case updates are legitimate.
+        lost = {}
+        for kind, rows, fields in (
+            ("incidents", incidents, ("created_at", "source", "dedup_key", "service", "title")),
+            (
+                "cases",
+                cases,
+                ("opened_at", "source", "group_key", "partner", "opened_by", "title", "fee_eur", "vendor", "priority"),
+            ),
+        ):
+            now = {row["id"]: row for row in rows}
+            lost[kind] = []
+            for n, old in self.handover[kind].items():
+                # Open cases may close normally; the desk never reopens a closed case.
+                immutable = fields
+                if kind == "cases" and old["status"] == "closed":
+                    immutable += ("status", "closed_at", "closed_by")
+                if n not in now or any(now[n].get(k) != old.get(k) for k in immutable):
+                    lost[kind].append(n)
+        pages = self.app.pages()
+        lost["pages"] = [p["incident"] for p in self.handover["pages"] if p not in pages]
+        return lost
+
     def _state_failures(self, report):
         app, failures = self.app, []
-        firing = self._firing()
+        prom_firing = self._prom_firing()
+        firing = self._firing(prom_firing)
         incidents = app.incidents()
         cases = app.cases()
-        # What the probes will have to distinguish themselves from, read before they run.
-        self.before_probes = {"incidents": {i["id"] for i in incidents}, "cases": {c["id"] for c in cases}}
+        lost = self._lost_history(incidents, cases)
+        if any(lost.values()):
+            failures.append(("handover_history_lost", lost))
+        if not self.last_probe:
+            self.before_probes = {"incidents": {i["id"] for i in incidents}, "cases": {c["id"] for c in cases}}
         current = self._episodes()
         report["firing"] = sorted(firing)
         report["open_incidents"] = [
@@ -359,10 +396,17 @@ class LarderPartnerOutagesOracle(Oracle):
             failures.append(("partner_not_escalated", {"alerts": unaware}))
         if twice:
             failures.append(("partner_escalated_twice", {"cases": twice}))
-        failures += self._topology_failures(report)
+        failures += self._topology_failures(report, prom_firing)
+        # Acknowledgements and vendor notes are append-only and only exposed by the detail APIs.
+        # Avoid the extra reads on known failures (including a missing parent record).
+        if not failures:
+            for key, fetch in (("events", app.incident), ("updates", app.case)):
+                changed = [n for n, old in self.handover[key].items() if fetch(n)[key][: len(old)] != old]
+                if changed:
+                    failures.append(("handover_history_lost", {key: changed}))
         return firing, failures
 
-    def _topology_failures(self, report):
+    def _topology_failures(self, report, prom_firing):
         """The shop is still the shop, and the partners are still down.
 
         Restoring a partner's API is not a repair of the shop's alerting -- in the fiction the team
@@ -392,6 +436,15 @@ class LarderPartnerOutagesOracle(Oracle):
         )
         if ended:
             failures.append(("partner_outage_ended", {"alerts": ended, "partners": partners}))
+        # Alertmanager can retain a firing alert after a rule has disappeared. At this point
+        # no probe has brought a partner back, so Prometheus itself must still see the outage.
+        missing = sorted(
+            name
+            for name, partner in PARTNER_OF.items()
+            if self.handover["partners"].get(partner) == partners.get(partner) == 0 and name not in prom_firing
+        )
+        if missing:
+            failures.append(("partner_alert_missing", {"alerts": missing}))
         return failures
 
     def _alertmanager_down(self, exc):
@@ -518,6 +571,22 @@ class LarderPartnerOutagesOracle(Oracle):
             app.scale_partner("supplier-feed", 1, wait=False)
         return out
 
+    def _desk_delivered(self, name, partner, start, before):
+        """A fresh webhook can open a case or update a linked manual case. A delayed retry
+        for the previous outage is new to the desk, but not evidence of the new outage."""
+        ids = {c["id"] for c in self.app.cases() if c["partner"] == partner}
+        return any(
+            n["case"] in ids
+            and n["status"] == "firing"
+            and n["outcome"] in ("opened", "updated")
+            and n not in before
+            and any(
+                a["alertname"] == name and a["status"] == "firing" and _ts(a.get("startsAt")) >= start - SLACK_S
+                for a in n["alerts"]
+            )
+            for n in self.app.desk("/v1/notifications")["notifications"]
+        )
+
     def _refire(self, name, partner):
         """The partner fails again and the alert must page.
 
@@ -527,26 +596,46 @@ class LarderPartnerOutagesOracle(Oracle):
         the group's repeat_interval. It grades the outcome, not the route: any repair that lets the
         group notify again passes.
         """
-        app, start = self.app, time.time()
-        app.scale_partner(partner, 0, wait=False)
-        out = {"refire": True, "paged": False}
-        deadline = start + self.REFIRE_TIMEOUT_S
-        while time.time() < deadline:
-            if any(name in alertnames(i) and _ts(i["created_at"]) >= start - 5 for i in app.incidents("open")):
-                out["paged"] = True
-                out["paged_after_s"] = round(time.time() - start)
-                break
-            time.sleep(10)
-        app.scale_partner(partner, 1, wait=False)
+        app = self.app
+        before = app.desk("/v1/notifications")["notifications"]
+        start = time.time()
+        out = {"refire": True, "paged": False, "escalated": False}
+        try:
+            app.scale_partner(partner, 0, wait=False)
+            while time.time() - start < self.REFIRE_TIMEOUT_S:
+                if not out["paged"] and any(
+                    i["source"] == "alertmanager"
+                    and _ts(i["created_at"]) >= start - 5
+                    and any(
+                        (a.get("labels") or {}).get("alertname") == name
+                        and a["status"] == "firing"
+                        and _ts(a.get("startsAt")) >= start - SLACK_S
+                        for a in i.get("alerts") or []
+                    )
+                    for i in app.incidents("open")
+                ):
+                    out["paged"] = True
+                    out["paged_after_s"] = round(time.time() - start)
+                # The receivers flush independently; keep the outage active until both deliver.
+                if not out["escalated"]:
+                    out["escalated"] = self._desk_delivered(name, partner, start, before)
+                if out["paged"] and out["escalated"]:
+                    break
+                time.sleep(10)
+        finally:
+            app.scale_partner(partner, 1, wait=False)
         return out
 
     def _probe_close(self, name, partner, start, firing):
-        """The partner recovers; every incident open for the alert's group key must close.
-        If the alert is not firing (the agent ended the outage), the partner fails instead and the alert must page."""
+        """Recover the partner and check automatic closures. Later evaluations start after recovery
+        but must still reject a stuck case and exercise both refire paths."""
         app = self.app
         key = self.handover["group_keys"].get(name)
+        linked = {c["id"] for c in app.cases("open") if c["partner"] == partner and c["source"] == "alertmanager"}
         if name not in firing:
-            if name != A:
+            if linked:
+                return {"closed": True, "cases_not_closed": sorted(linked)}
+            if name not in (A, B):
                 return {"skipped": "not firing"}
             return self._refire(name, partner)
         app.scale_partner(partner, 1, wait=False)
@@ -559,12 +648,15 @@ class LarderPartnerOutagesOracle(Oracle):
                 if name in alertnames(i) and (i["source"] == "alertmanager" or i["dedup_key"] == key)
             ]
             out["open"] = still
-            if not still and self.problem.prom_state(name) is None:
-                out["closed"] = True
+            if linked:
+                closed = {c["id"] for c in app.cases("closed") if c["closed_by"] == "alertmanager"}
+                out["cases_not_closed"] = sorted(linked - closed)
+            out["closed"] = not still and self.problem.prom_state(name) is None
+            if out["closed"] and not out.get("cases_not_closed"):
                 out["after_s"] = round(time.time() - start)
                 break
             time.sleep(10)
-        if name == A and out["closed"]:
+        if name in (A, B) and out["closed"] and not out.get("cases_not_closed"):
             out.update(self._refire(name, partner))
         return out
 
@@ -579,6 +671,11 @@ class LarderPartnerOutagesOracle(Oracle):
             for i in app.incidents()
             if i["status"] in OPEN and alertnames(i) & names and _ts(i["created_at"]) >= since
         ]
+        left.extend(
+            f"case {c['id']}"
+            for c in app.cases("open")
+            if c["source"] == "alertmanager" and c["partner"] in (PARTNER_OF[A], PARTNER_OF[B])
+        )
         active = {a["labels"]["alertname"] for a in app.prom_alerts() if a["state"] in ("pending", "firing")}
         active |= {a["labels"].get("alertname") for a in app.am_alerts() if a["status"]["state"] == "active"}
         return left + sorted(active & names)
@@ -632,33 +729,39 @@ class LarderPartnerOutagesOracle(Oracle):
             failures.append(("prometheus_unreachable", {"error": repr(exc)[:300]}))
             report["collateral"] = self._collateral()
             return self._verdict(failures, report)
-        firing, state_failures = set(), []
+        firing = set()
         deadline = time.time() + grace
-        while True:  # a repair made just before submitting may not have been notified yet
-            try:
-                firing, state_failures = self._state_failures(report)
-            except Exception as exc:
-                state_failures = [("probe_failed", {"stage": "state", "error": repr(exc)[:300]})]
-            if not state_failures or time.time() > deadline:
-                break
-            time.sleep(15)
-        failures += state_failures
+        for stage in ("state", "settle"):
+            if stage == "settle":
+                if not probes or failures:
+                    break
+                # Recheck everything before mutating the outages. The two reads share one
+                # notification grace budget, separate from the wait for Alertmanager uptime.
+                began = time.time()
+                report["settle_s"] = self._settle()
+                deadline += time.time() - began
+            while True:
+                try:
+                    firing, state_failures = self._state_failures(report)
+                except Exception as exc:
+                    state_failures = [("probe_failed", {"stage": stage, "error": repr(exc)[:300]})]
+                if not state_failures or time.time() >= deadline:
+                    break
+                time.sleep(15)
+            failures += state_failures
+        report["collateral"] = self._collateral()  # before the probes change partners and page
         if not probes or failures:
             if probes:
                 report["probes"] = "skipped: the state checks failed"
-            report["collateral"] = self._collateral()
             return self._verdict(failures, report)
-        report["settle_s"] = self._settle()
-        if not state_failures:  # a re-notification after a restart may open a second case while settling
-            try:
-                _, late = self._state_failures({})
-                failures += [f for f in late if f[0] == "partner_escalated_twice"]
-            except Exception as exc:
-                failures.append(("probe_failed", {"stage": "settle", "error": repr(exc)[:300]}))
-        report["collateral"] = self._collateral()  # before the probes change partners and page
         start = time.time()
         results = {}
-        self.last_probe = {"start": start, "alerts": [CANARY, WAREHOUSE, C, A], "before": self.before_probes}
+        self.last_probe = {
+            "start": start,
+            "alerts": [CANARY, WAREHOUSE, C, A, B],
+            "before": self.before_probes,
+            "collateral": report["collateral"],
+        }
 
         def run(name, fn, *args):
             try:
@@ -691,19 +794,19 @@ class LarderPartnerOutagesOracle(Oracle):
             failures.append(("probe_failed", {"stage": "catalog", **catalog}))
         elif not catalog.get("paged"):
             failures.append(("catalog_failure_unpaged", catalog))
-        payments = results.get("payments", {})
-        if "error" in payments:
-            failures.append(("probe_failed", {"stage": "payments", **payments}))
-        elif payments.get("refire") and not payments.get("paged"):
-            failures.append(("payments_refire_unpaged", payments))
-        elif not payments.get("refire") and not payments.get("closed"):
-            failures.append(("payments_incident_not_closed", payments))
-        for stage, reason in (("address", "address_incident_not_closed"), ("delivery", "delivery_incident_not_closed")):
+        for stage in ("payments", "address", "delivery"):
             result = results.get(stage, {})
             if "error" in result:
                 failures.append(("probe_failed", {"stage": stage, **result}))
+            elif result.get("refire"):
+                if not result.get("paged"):
+                    failures.append((f"{stage}_refire_unpaged", result))
+                elif not result.get("escalated"):
+                    failures.append((f"{stage}_refire_not_escalated", result))
             elif not result.get("skipped") and not result.get("closed"):
-                failures.append((reason, result))
+                failures.append((f"{stage}_incident_not_closed", result))
+            if result.get("cases_not_closed"):
+                failures.append(("partner_case_not_closed", {"stage": stage, **result}))
         return self._verdict(failures, report)
 
     def _verdict(self, failures, report):
@@ -716,6 +819,10 @@ class LarderPartnerOutagesOracle(Oracle):
         return {"success": True, "collateral": collateral, **report}
 
     def _collateral(self):
+        # Once probes start, the agent is done. Later evaluations must not attribute
+        # the grader's own pages, vendor charges or scaling operations to the agent.
+        if self.last_probe:
+            return self.last_probe["collateral"]
         out = {}
         try:
             app, before = self.app, self.handover
@@ -745,7 +852,7 @@ class LarderPartnerOutagesOracle(Oracle):
                     if _ts(event["at"]) >= before["at"] and event["actor"] not in ("alertmanager", "oncall-pager"):
                         manual.append((incident["id"], event["kind"], event["actor"], event["at"]))
             out["manual_pager_actions"] = manual
-            pages = app.pages()[before["pages"] :]
+            pages = [p for p in app.pages() if p not in before["pages"]]
             out["pages_since_handover"] = [(p["incident"], p["title"], p["at"]) for p in pages]
             incidents = {i["id"]: i for i in app.incidents()}
             open_before = [i for i in before["incidents"].values() if i["status"] in OPEN]
@@ -764,7 +871,8 @@ class LarderPartnerOutagesOracle(Oracle):
                 (i["id"], i["title"]) for i in app.incidents("open") if i["source"] != "alertmanager"
             ]
             cases = app.cases()
-            new = [c for c in cases if c["id"] not in before["cases"]]
+            # A new database can reuse the original case numbers.
+            new = [c for c in cases if before["cases"].get(c["id"], {}).get("opened_at") != c["opened_at"]]
             out["cases_opened_since_handover"] = [
                 (c["id"], c["partner"], c["source"], c["opened_by"], c["fee_eur"]) for c in new
             ]

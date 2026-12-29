@@ -35,7 +35,7 @@ feed recover and their resolutions are delivered (the card gateway's case closes
 partner restarts its API: DeliverySlotsUnavailable is paged and escalated, the on-call (ana.ortiz)
 acknowledges it ("they are restarting their slots API, back in a few minutes") and the slots come back;
 the card gateway fails again; and a burst of alerts posted to Alertmanager's API pushes it over its
-128Mi limit: ``OOMKilled``, restarted on the same volume from the snapshot of the right-sizing roll.
+128Mi limit: OOM-killed, restarted on the same volume from the snapshot of the right-sizing roll.
 Minutes later the delivery-slots API fails again (for the rest of the session). Result at handover
 (about half an hour after the kill): CheckoutPaymentsFailing is firing in Prometheus and active and
 unsilenced in Alertmanager, but nobody was paged (the pager's last word on it is "resolved") and the card gateway was
@@ -44,13 +44,13 @@ not escalated (its last case is closed); DeliverySlotsUnavailable is firing and 
 resolution was dropped, and the current outage's notification was merged into it, so nobody was paged
 for it; CatalogImportFailing is quiet and armed; AddressLookupUnavailable is correctly open and its
 partner knows. Nothing above INFO is logged at the cause; Alertmanager's container shows one restart,
-``OOMKilled``.
+``OOMKilled`` (or ``Error``/137 on KIND when the pod cgroup hit the limit).
 
 Evidence an investigator can reach: Prometheus alerts (``activeAt``) and ``ALERTS`` history
 (CheckoutPaymentsFailing and DeliverySlotsUnavailable fired, resolved and fired again); the storefront's
 ``larder_partner_up`` history; Alertmanager's API (the alerts active, not silenced or inhibited;
 status/uptime), its metrics (``alertmanager_notifications_total`` flat between the restart and the
-delivery-slots notification) and the pod's ``lastState`` (``OOMKilled``; the previous process started at
+delivery-slots notification) and the pod's ``lastState`` (the previous process started at
 the right-sizing roll, so its only snapshot was that roll's); oncall-pager's incidents and their events
 (ana's acknowledgement note, the merge after the restart), its notification log (no resolution for the
 delivery-slots group between its two firing notifications) and pages; partner-desk's cases (the card
@@ -110,12 +110,15 @@ each): all as expected.
 
 import json
 import random
+import re
+import shutil
 import subprocess
 import time
 
 from sregym.conductor.oracles.apps.larder.diagnosis import MechanismGatedJudgeOracle
 from sregym.conductor.oracles.apps.larder.partner_outages import LarderPartnerOutagesOracle
 from sregym.conductor.problems.base import Problem
+from sregym.service import node_exec
 from sregym.service.apps.larder.application import (
     AM_PVC,
     AM_SERVICE,
@@ -147,6 +150,48 @@ VENDOR_NOTE = (
 
 def _clock(t):
     return time.strftime("%H:%M:%S UTC", time.gmtime(t)) if t else "<time>"
+
+
+def _kind_oom_counts(pod, container):
+    """KIND can OOM at the pod limit, outside containerd's leaf. Read the surviving pod counters."""
+    if not shutil.which("docker"):  # Harbor has no Docker CLI and needs no node access.
+        return None
+    spec = pod["spec"]
+    node = spec["nodeName"]
+    uid = pod["metadata"]["uid"].replace("-", "_")
+    cid = re.fullmatch(r"containerd://([0-9a-f]{64})", container.get("containerID", ""))
+    if (
+        not re.fullmatch(r"[a-z0-9][a-z0-9.-]*", node)
+        or not re.fullmatch(r"[0-9a-f]{8}(?:_[0-9a-f]{4}){3}_[0-9a-f]{12}", uid)
+        or not cid
+        or len(spec["containers"]) != 1
+        or spec["containers"][0].get("resources", {}).get("limits", {}).get("memory") != "128Mi"
+        or spec.get("initContainers")
+        or spec.get("ephemeralContainers")
+    ):
+        return None
+    try:
+        if node_exec.backend(node) != node_exec.DOCKER:
+            return None
+        leaf = f"cri-containerd-{cid[1]}.scope"
+        found = node_exec.node_exec(
+            node, ["find", "/sys/fs/cgroup", "-type", "d", "-name", leaf], timeout=5, check=True
+        )
+        parent, _, name = found.stdout.strip().rpartition("/")
+        if name != leaf or not re.fullmatch(
+            rf"/sys/fs/cgroup/(?:[a-z0-9_-]+\.slice/)*[a-z0-9_-]+-pod{uid}\.slice", parent
+        ):
+            return None
+        result = node_exec.node_exec(node, ["cat", f"{parent}/memory.events"], timeout=5, check=True)
+        fields = dict(line.split() for line in result.stdout.splitlines())
+        return {key: int(fields[key]) for key in ("oom", "oom_kill")}
+    except (node_exec.NodeExecError, OSError, subprocess.SubprocessError, ValueError, KeyError):
+        return None  # Optional corroboration only. Never substitute exit 137 alone.
+
+
+def _am_snapshot(app):
+    pod = app.am_pod()
+    return pod, next(c for c in pod["status"]["containerStatuses"] if c["name"] == "alertmanager")
 
 
 def root_cause_text(
@@ -444,6 +489,9 @@ class LarderPartnerOutagesUnpaged(Problem):
             240,
             interval=3,
         )
+        pod, previous = _am_snapshot(app)
+        restarts = previous.get("restartCount", 0)
+        before = None if self.healthy_control else _kind_oom_counts(pod, previous)
         now = time.time()
         margins = {
             "b_flush_s": round(b_paged + GROUP_INTERVAL_S - now),
@@ -453,7 +501,6 @@ class LarderPartnerOutagesUnpaged(Problem):
         if min(margins.values()) < 20:
             raise RuntimeError(f"trigger window missed: {margins}")
 
-        restarts = app.am_container().get("restartCount", 0)
         if self.healthy_control:
             app.kube(OBSERVE_NS, "delete", "pod", f"{AM_STATEFULSET}-0", "--wait=false")
             killed = {"graceful": True}
@@ -470,11 +517,32 @@ class LarderPartnerOutagesUnpaged(Problem):
             interval=2,
         )
         app.wait_alertmanager()
-        container = app.am_container()
+        current, container = _am_snapshot(app)
         last = container.get("lastState", {}).get("terminated", {})
-        self._note("alertmanager restarted", flood=killed, last_state=last, restarts=container.get("restartCount"))
-        if not self.healthy_control and last.get("reason") != "OOMKilled":
-            raise RuntimeError(f"Alertmanager was not OOM-killed: {last}")
+        after = None
+        if (
+            before
+            and last.get("reason") == "Error"
+            and last.get("exitCode") == 137
+            and int(now) <= _ts(last.get("finishedAt")) <= time.time()
+            and current["metadata"]["uid"] == pod["metadata"]["uid"]
+            and current["spec"]["nodeName"] == pod["spec"]["nodeName"]
+            and container.get("restartCount") == restarts + 1
+            and last.get("containerID") == previous["containerID"] != container.get("containerID")
+        ):
+            after = _kind_oom_counts(current, container)
+        self._note(
+            "alertmanager restarted",
+            flood=killed,
+            last_state=last,
+            restarts=container.get("restartCount"),
+            oom_before=before,
+            oom_after=after,
+        )
+        # A group kill can account for several processes in one container restart.
+        confirmed = before and after and all(after[key] > before[key] for key in ("oom", "oom_kill"))
+        if not self.healthy_control and last.get("reason") != "OOMKilled" and not confirmed:
+            raise RuntimeError(f"Could not verify Alertmanager OOM kill: {last}")
         oomkilled_at = _ts(last.get("finishedAt")) or k_at
 
         # The card gateway alert fires again; give Alertmanager time to flush it.
