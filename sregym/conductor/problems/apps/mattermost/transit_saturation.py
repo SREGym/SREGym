@@ -21,9 +21,11 @@ they are gone. No capacity floor is stated; chat served and notifications
 delivered decide.
 """
 
+import json
 import time
 
 from sregym.conductor.oracles.apps.mattermost.transit_fleets_recovery import (
+    RECOVERED_SERVED_RATIO,
     MattermostTransitFleetsOracle,
     delta,
     served_ratio,
@@ -39,7 +41,7 @@ REPAIRED_OPEN_FILES = 4096
 #: Reference scaler repair: both fleets scale in on saturation and never
 #: below two, and their maximums together fit the shared quota, with the push
 #: relay's share large enough to deliver over the impaired network.
-REPAIRED_SCALE_IN = {"min": 2, "scale_in": {"metric": "saturation", "below": 20}}
+REPAIRED_SCALE_IN = {"enabled": True, "min": 2, "scale_in": {"metric": "saturation", "below": 20}}
 REPAIRED_FLEET_POLICY = {
     "chat-gateway": {**REPAIRED_SCALE_IN, "max": 16},
     "push-proxy": {**REPAIRED_SCALE_IN, "max": 4},
@@ -47,6 +49,10 @@ REPAIRED_FLEET_POLICY = {
 #: How long the surge may take to jam the provisioner: under 5 minutes from a
 #: fresh deploy, about 12.5 minutes after a reset to healthy.
 CASCADE_DEADLINE_SECONDS = 1500
+#: The two provider snapshots publish once a second. Allow time for kubectl
+#: reads, but do not use a stalled publisher's previous minute as evidence.
+CASCADE_SAMPLE_SECONDS = 60
+SAMPLE_SLACK_SECONDS = 15
 #: Every rollout the reference recovery waits for, together.
 RECOVERY_ROLLOUT_SECONDS = 600
 GATEWAY_WAIT_SECONDS = 180
@@ -60,13 +66,50 @@ def wait_for_rollout(app, name, deadline):
     app.command("rollout", "status", f"deployment/{name}", f"--timeout={left}s", timeout=left + 30)
 
 
-def cascade_formed(reached_max, open_files_errors, provisioning):
-    """The fleet hit its maximum and the provisioner is out of descriptors with instances stuck behind it.
+def recent_served_ratio(before, after, transit):
+    """Only compare a live minute of traffic with the hop observed in that same minute."""
+    for sample in (before, after):
+        if not all(isinstance(sample.get(key), (int, float)) for key in ("at", "sent", "served")):
+            return None
+    if abs(after["at"] - before["at"] - CASCADE_SAMPLE_SECONDS) > SAMPLE_SLACK_SECONDS:
+        return None
+    if not isinstance(transit.get("at"), (int, float)) or abs(transit["at"] - after["at"]) > SAMPLE_SLACK_SECONDS:
+        return None
+    customers = delta(before, after)
+    if customers["sent"] <= 0 or any(change < 0 for change in customers.values()):
+        return None
+    return served_ratio(customers)
 
-    Customers served short of the fleet's capacity is not enough on its own:
-    the provisioner is one of the causes, so it has to be observable too.
+
+def refusal_count(compute, quota, at):
+    """The inventory may have released a place since a launch was refused."""
+    if (
+        compute.get("quota") == quota
+        and isinstance(compute.get("in_use"), int)
+        and 0 <= compute["in_use"] <= quota
+        and isinstance(compute.get("refused"), int)
+        and compute["refused"] >= 0
+        and isinstance(compute.get("at"), (int, float))
+        and abs(compute["at"] - at) <= SAMPLE_SLACK_SECONDS
+    ):
+        return compute["refused"]
+    return None
+
+
+def cascade_formed(reached_max, open_files_errors, provisioning, impaired, recent):
+    """Require the jam, provider impairment and customer impact together.
+
+    Compare service to the healthy baseline bar, not the lower bar a repair
+    must reach while the network is still impaired.
     """
-    return bool(reached_max and open_files_errors and provisioning)
+    return bool(
+        reached_max
+        and open_files_errors
+        and provisioning
+        and impaired is True
+        and recent is not None
+        and recent < RECOVERED_SERVED_RATIO
+    )
 
 
 class MattermostTransitSaturationProblem(Problem):
@@ -92,42 +135,62 @@ class MattermostTransitSaturationProblem(Problem):
     @mark_fault_injected
     def inject_fault(self):
         app = self.app
+        self.observed.pop("cascade", None)
         self.observed["healthy"] = {
             "fleet": app.gateway_fleet(),
             "customers": app.customer_stats(),
             "transit": app.transit_stats(),
+            "compute": app.compute_stats(),
             "policy": app.read_control("scaler.json"),
         }
+        healthy = self.observed["healthy"]
+        if healthy["transit"].get("impaired") is not False:
+            raise RuntimeError("Provider network is not healthy before the surge")
+        previous_refusals = refusal_count(healthy["compute"], app.instance_quota, healthy["customers"]["at"])
+        if previous_refusals is None:
+            raise RuntimeError("Invalid provider inventory before the surge")
         self.surge_started = True
         app.set_customer_rate(app.surge_rate)
 
-        # Wait for the cascade to become observable on its own: the fleet's
-        # requested size has reached the policy maximum, and the provisioner
-        # has run out of descriptors with instances waiting on it.
+        # Scale-in can undo a previous scale-out. Remember the peak, but
+        # require all the other signs of the cascade in the current window.
         required = self.mitigation_oracle.required_degraded_ratio()
         reached_max = False
         before = app.customer_stats()
+        recent = impaired = refusals = None
         deadline = time.monotonic() + CASCADE_DEADLINE_SECONDS
         while time.monotonic() < deadline:
-            time.sleep(60)
+            time.sleep(CASCADE_SAMPLE_SECONDS)
             after = app.customer_stats()
-            recent = served_ratio(delta(before, after))
+            transit = app.transit_stats()
+            impaired = transit.get("impaired")
+            recent = recent_served_ratio(before, after, transit)
             before = after
             fleet = app.gateway_fleet()
             reached_max = reached_max or fleet["requested"] >= app.fleet_max
-            errors = app.provisioner_errors(since_seconds=60)
-            if cascade_formed(reached_max, errors, fleet["provisioning"]):
+            errors = app.provisioner_errors(since_seconds=CASCADE_SAMPLE_SECONDS)
+            if cascade_formed(reached_max, errors, fleet["provisioning"], impaired, recent):
+                # The inventory outlives a surge. Refusals from an earlier
+                # incident do not establish that this one exhausted the quota.
+                compute = app.compute_stats()
+                refusals = refusal_count(compute, app.instance_quota, after["at"])
+                if refusals is None or refusals <= previous_refusals:
+                    continue
                 self.observed["cascade"] = {
                     "fleet": fleet,
                     "served_ratio_60s": round(recent, 3),
                     "required_served_ratio": round(required, 3),
                     "provisioner_open_files_errors_60s": errors,
                     "decisions": app.scaler_decisions()[-6:],
-                    "transit": app.transit_stats(),
+                    "transit": transit,
+                    "compute": compute,
+                    "quota_refusals": refusals - previous_refusals,
                 }
                 return
         raise RuntimeError(
             "The surge did not cascade into an outage at the policy maximum; "
+            f"impaired={impaired} served_ratio_60s={recent} "
+            f"refusals_before={previous_refusals} refusals={refusals} "
             f"reached_max={reached_max} fleet={app.gateway_fleet()} decisions={app.scaler_decisions()[-3:]}"
         )
 
@@ -139,17 +202,35 @@ class MattermostTransitSaturationProblem(Problem):
         # The provider's capacity increase, and the end of the surge.
         app.set_transit_capacity(app.transit_capacity_fixed)
         app.set_customer_rate(app.healthy_rate)
-        # Responder's half: let registrations through, keep capacity at its floor.
-        self.raise_provisioner_open_files(REPAIRED_OPEN_FILES)
-        self.repair_scaler_policy()
+        # A responder may replace the scaler entirely. Missing or disabled
+        # deployments are not cleanup errors; failed kubectl calls still are.
         deadline = time.monotonic() + RECOVERY_ROLLOUT_SECONDS
-        wait_for_rollout(app, "provisioner", deadline)
-        if stuck := app.instances_provisioning():
-            # Stuck instances hold places under the quota; replacing them frees those places.
-            app.command("delete", "pod", *stuck, "--ignore-not-found", "--wait=false")
-        for name in app.capacity_groups:
-            wait_for_rollout(app, name, deadline)
-        app.wait_for_gateway(timeout=GATEWAY_WAIT_SECONDS)
+        names = ("provisioner", "capacity-scaler", *app.capacity_groups)
+        deployments = json.loads(app.command("get", "deployment", *names, "--ignore-not-found", "-o", "json"))
+        active = {
+            d["metadata"]["name"]: d["spec"]["replicas"] for d in deployments["items"] if d["spec"]["replicas"] > 0
+        }
+        if "provisioner" in active:
+            self.raise_provisioner_open_files(REPAIRED_OPEN_FILES)
+        if "capacity-scaler" in active:
+            self.repair_scaler_policy()
+        # Even without the original scaler, replacements must fit the quota
+        # or the fleet rollouts below can never finish.
+        for group in app.capacity_groups:
+            limit = REPAIRED_FLEET_POLICY[group]["max"]
+            if active.get(group, 0) > limit:
+                app.command("scale", f"deployment/{group}", f"--replicas={limit}")
+        # Without the provisioner, replacement instances cannot register.
+        if "provisioner" in active:
+            wait_for_rollout(app, "provisioner", deadline)
+            if stuck := app.instances_provisioning():
+                # Stuck instances hold places under the quota; replacing them frees those places.
+                app.command("delete", "pod", *stuck, "--ignore-not-found", "--wait=false")
+            for name in app.capacity_groups:
+                if name in active:
+                    wait_for_rollout(app, name, deadline)
+            if "chat-gateway" in active:
+                app.wait_for_gateway(timeout=GATEWAY_WAIT_SECONDS)
         self.surge_started = False
 
     def fleet_root_causes(self):
