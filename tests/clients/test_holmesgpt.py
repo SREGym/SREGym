@@ -110,7 +110,11 @@ def test_short_budget_submits_before_deadline(run, monkeypatch):
 
 
 def test_diagnosis_only_gets_full_budget(run, monkeypatch):
-    run.stages.remove("mitigation")
+    def status():
+        assert not run.submitted, "driver should not wait for the final grade"
+        return {"stage": "diagnosis", "agent_remaining_seconds": 1030}
+
+    monkeypatch.setattr(driver, "get_status", status)
     monkeypatch.setattr(driver, "get_app", lambda: dict(APP, stages=["diagnosis"]))
     run.run()
     assert run.limits == {"diagnosis": pytest.approx(1000)}

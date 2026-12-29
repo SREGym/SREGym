@@ -263,13 +263,16 @@ class HolmesRun:
         )
         application = application_text(app)
         if stage == "diagnosis":
+            diagnosis_only = app.get("stages") == ["diagnosis"]
             limit = self.seconds_left()
-            if app.get("stages") != ["diagnosis"]:
+            if not diagnosis_only:
                 limit *= self.diagnosis_share
             prompt = DIAGNOSE.format(application=application, minutes=int(limit // 60))
             answer = self.run_stage(stage, prompt, limit, workspace)
             # An explicit empty diagnosis scores zero without calling the judge.
             self.submit(stage, answer or "")
+            if diagnosis_only:
+                return  # The conductor drains accepted submissions after the driver exits.
             stage = wait_for_stage({"mitigation", "tearing_down", "done"}, 600)
         if stage == "mitigation":
             limit = self.seconds_left()
