@@ -4,9 +4,11 @@ import contextlib
 import copy
 import json
 import logging
+import shlex
 import subprocess
 import time
 import uuid
+from collections.abc import Sequence
 
 logger = logging.getLogger("all.infra.kubectl")
 logger.propagate = True
@@ -1179,27 +1181,29 @@ class KubeCtl:
             logger.error("Command failed (exit %d): %s\n  stderr: %s", e.returncode, command, stderr.strip())
             return stderr
 
-    def exec_command_checked(self, command: str, input_data=None, timeout: float | None = None):
+    def exec_command_checked(self, command: str | Sequence[str], input_data=None, timeout: float | None = None):
         """Execute kubectl and raise when the command exits unsuccessfully."""
         if input_data is not None:
             input_data = input_data.encode("utf-8")
+        use_shell = isinstance(command, str)
+        display = command if use_shell else shlex.join(command)
 
         try:
             out = subprocess.run(
                 command,
-                shell=True,
+                shell=use_shell,
                 check=True,
                 capture_output=True,
                 input=input_data,
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            logger.error("Command timed out after %ss: %s", timeout, command)
-            raise RuntimeError(f"Command timed out after {timeout}s: {command}") from exc
+            logger.error("Command timed out after %ss: %s", timeout, display)
+            raise RuntimeError(f"Command timed out after {timeout}s: {display}") from exc
         except subprocess.CalledProcessError as exc:
             stderr = exc.stderr.decode("utf-8", errors="replace").strip()
-            logger.error("Command failed (exit %d): %s\n  stderr: %s", exc.returncode, command, stderr)
-            raise RuntimeError(f"Command failed (exit {exc.returncode}): {command}: {stderr}") from exc
+            logger.error("Command failed (exit %d): %s\n  stderr: %s", exc.returncode, display, stderr)
+            raise RuntimeError(f"Command failed (exit {exc.returncode}): {display}: {stderr}") from exc
 
         return out.stdout.decode("utf-8")
 
