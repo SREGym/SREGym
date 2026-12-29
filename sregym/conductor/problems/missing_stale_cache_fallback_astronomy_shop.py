@@ -22,6 +22,7 @@ import random
 import re
 import shlex
 import string
+import threading
 import time
 from itertools import batched
 from pathlib import Path
@@ -140,10 +141,7 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
     # Hidden from the agent: k8s_proxy filters the chaos-mesh.org API group in every namespace.
     CHAOS_NAME = "catalog-latency"
     CHAOS_RESOURCES = "schedules.chaos-mesh.org,networkchaos.chaos-mesh.org"
-    # A Schedule re-creates the NetworkChaos so pods restarted during the incident get the delay back
-    # (25 s later). Overlapping runs cause brief latency spikes, which change no outcome.
-    SCHEDULE_EVERY = "@every 30s"
-    SCHEDULE_RUN = "40s"
+    INCIDENT_LABEL = "sregym.io/incident"
 
     POSTGRES_DEPLOY = "postgresql"
     PG_SUPERUSER = "root"
@@ -173,6 +171,7 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
         # Image for the probe client, recorded at injection before the agent can change the Deployment.
         self._client_image: str | None = None
         self._client: str | None = None
+        self._delay_watch: tuple[threading.Event, threading.Thread] | None = None
 
         self._buggy_source = (_ASSETS / "missing_stale_cache_fallback_recommendation.py").read_text()
         self._fixed_source = (_ASSETS / "missing_stale_cache_fallback_recommendation_fixed.py").read_text()
@@ -257,8 +256,8 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
         """
         Delay product-catalog -> recommendation traffic.
 
-        keep_alive=True creates a Schedule that keeps re-applying the delay (the incident).
-        keep_alive=False creates one NetworkChaos with no duration (steady delay while the oracle grades).
+        Both modes use one continuous NetworkChaos. Only the incident tracks replacement pods.
+        The oracle takes exclusive control of the rule while it grades.
         latency overrides the problem's delay (the oracle uses a much longer one to tell whether fresh data
         is reaching recommendation some other way).
         """
@@ -280,29 +279,80 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
             },
             "delay": {"latency": latency or self.delay},
         }
-        metadata = {"name": self.CHAOS_NAME, "namespace": self.namespace}
-
+        manifest = {
+            "apiVersion": "chaos-mesh.org/v1alpha1",
+            "kind": "NetworkChaos",
+            "metadata": {"name": self.CHAOS_NAME, "namespace": self.namespace},
+            "spec": spec,
+        }
         if keep_alive:
-            manifest = {
-                "apiVersion": "chaos-mesh.org/v1alpha1",
-                "kind": "Schedule",
-                "metadata": metadata,
-                "spec": {
-                    "schedule": self.SCHEDULE_EVERY,
-                    "historyLimit": 2,
-                    "concurrencyPolicy": "Allow",
-                    "type": "NetworkChaos",
-                    "networkChaos": {**spec, "duration": self.SCHEDULE_RUN},
-                },
-            }
-        else:
-            manifest = {
-                "apiVersion": "chaos-mesh.org/v1alpha1",
-                "kind": "NetworkChaos",
-                "metadata": metadata,
-                "spec": spec,
-            }
-        self.kubectl.exec_command_checked("kubectl apply -f -", input_data=yaml.safe_dump(manifest, sort_keys=False))
+            # Snapshot before applying so a rollout during the apply cannot go unnoticed.
+            covered = self._delay_targets()
+            manifest["metadata"]["labels"] = {self.INCIDENT_LABEL: self.CHAOS_NAME}
+        body = yaml.safe_dump(manifest, sort_keys=False)
+        self._install_delay(body)
+        if keep_alive:
+            stop = threading.Event()
+            watcher = threading.Thread(target=self._track_delay, args=(stop, body, covered), daemon=True)
+            watcher.start()
+            self._delay_watch = stop, watcher
+
+    def _install_delay(self, body: str) -> None:
+        self.kubectl.exec_command_checked("kubectl apply -f -", input_data=body, timeout=20)
+
+    def _delay_targets(self) -> set[tuple[str, str]]:
+        """Match the two endpoints of the rule. Wait out a rollout with no live pods on either side."""
+        services = {self.PRODUCT_CATALOG, self.RECOMMENDATION}
+        selector = f"{self.SELECTOR_LABEL} in ({','.join(sorted(services))})"
+        command = ["kubectl", "get", "pods", "-n", self.namespace, "-l", selector]
+        data = self.kubectl.exec_command_checked(
+            shlex.join(command + ["--field-selector=status.phase=Running", "-o", "json"]), timeout=10
+        )
+        members = set()
+        found = set()
+        for pod in json.loads(data)["items"]:
+            meta, status = pod["metadata"], pod["status"]
+            if meta.get("deletionTimestamp") or not status.get("podIP"):
+                continue
+            found.add(meta["labels"][self.SELECTOR_LABEL])
+            members.add((meta["uid"], status["podIP"]))
+        return members if found == services else set()
+
+    def _track_delay(self, stop: threading.Event, body: str, covered: set[tuple[str, str]]) -> None:
+        """Renew only when new endpoints need the rule. Timer-based renewal can stack or briefly remove delays."""
+        failures = 0
+        while not stop.wait(3):
+            try:
+                current = self._delay_targets()
+                if current and (current - covered or not self._incident_rule_present()) and not stop.is_set():
+                    # A failed install must be retried even if the new pod has already gone away.
+                    covered = set()
+                    self.kubectl.exec_command_checked(
+                        f"kubectl delete networkchaos.chaos-mesh.org {self.CHAOS_NAME} -n {self.namespace} "
+                        "--ignore-not-found --wait=true --timeout=15s",
+                        timeout=20,
+                    )
+                    if stop.is_set():
+                        return
+                    self._install_delay(body)
+                if current:
+                    covered = current
+                failures = 0
+            except (RuntimeError, ValueError, KeyError) as exc:
+                failures += 1
+                print(f"Could not refresh catalog delay (attempt {failures}): {exc}")
+                if failures >= 3:
+                    return
+
+    def _stop_delay_watch(self) -> None:
+        if self._delay_watch is None:
+            return
+        stop, watcher = self._delay_watch
+        stop.set()
+        watcher.join(timeout=30)
+        if watcher.is_alive():
+            raise RuntimeError("catalog delay refresh did not stop before cleanup")
+        self._delay_watch = None
 
     def remove_delay(self) -> None:
         self._delete_chaos()
@@ -310,13 +360,19 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
             raise UpstreamRecoveryError("product-catalog did not answer quickly after removing the delay")
 
     def incident_running(self) -> bool:
-        if not self._chaos_crds_installed():
-            return False
+        if self._delay_watch is not None:
+            if not self._delay_watch[1].is_alive():
+                raise RuntimeError("catalog delay refresh failed during the incident")
+            return True
+        return self._chaos_crds_installed() and self._incident_rule_present()
+
+    def _incident_rule_present(self) -> bool:
         out = self.kubectl.exec_command_checked(
-            f"kubectl get schedules.chaos-mesh.org {self.CHAOS_NAME} -n {self.namespace} -o name --ignore-not-found",
-            timeout=30,
+            f"kubectl get networkchaos.chaos-mesh.org -n {self.namespace} "
+            f"-l {self.INCIDENT_LABEL}={self.CHAOS_NAME} -o name",
+            timeout=10,
         )
-        return self.CHAOS_NAME in out
+        return any(name.partition("/")[2] == self.CHAOS_NAME for name in out.split())
 
     def measure_upstream(self, pod: str | None = None) -> dict | None:
         """
@@ -354,8 +410,8 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
         """
         The delay's state as every pod of the current rollout sees it, or None while they disagree.
 
-        Chaos Mesh selects the pods that exist when the NetworkChaos is created, and the keep-alive Schedule
-        re-applies it only every 30 s, so a pod that joined the rollout in between is not held yet. One
+        Chaos Mesh selects the pods that exist when the NetworkChaos is created. A pod that joined the
+        rollout since the last refresh may not be held yet. One
         measurement from the newest pod used to stand for all of them: that is how an injection could report a
         live delay and then watch recommendation answer in full, and how it could report no delay at all.
         """
@@ -769,7 +825,8 @@ class MissingStaleCacheFallbackAstronomyShop(Problem):
         return len(out.split()) == 2
 
     def _delete_chaos(self) -> None:
-        """Stop the Schedule and let Chaos Mesh recover every generated delay before deletion completes."""
+        """Stop refreshes before removing the delay. Also clean schedules left by older builds."""
+        self._stop_delay_watch()
         if not self._chaos_crds_installed():
             return
         left = self._chaos_objects()

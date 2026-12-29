@@ -1,4 +1,5 @@
 import json
+import shlex
 import sys
 import types
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ def problem():
     problem.delay_seconds = 3.0
     problem.delay_active_min_s = 2.4
     problem.app = SimpleNamespace(frontend_service="frontend-proxy", frontend_port=8080)
+    problem._delay_watch = None
     problem._client = None
     problem._client_image = None
     problem.kubectl = SimpleNamespace(exec_command=Mock(return_value=""), exec_command_checked=Mock(return_value=""))
@@ -49,16 +51,149 @@ def test_delay_is_parsed(delay, seconds):
     assert MissingStaleCacheFallbackAstronomyShop._parse_delay(delay) == seconds
 
 
-@pytest.mark.parametrize("keep_alive,kind", [(True, "Schedule"), (False, "NetworkChaos")])
-def test_delay_lives_in_the_app_namespace_and_selects_by_deployment_label(problem, keep_alive, kind):
+@pytest.mark.parametrize("keep_alive", [True, False])
+def test_delay_lives_in_the_app_namespace_and_selects_by_deployment_label(problem, keep_alive):
+    problem._delay_targets = Mock(return_value={("p", "10.0.0.2"), ("r", "10.0.0.3")})
     problem.apply_delay(keep_alive=keep_alive)
-    manifest = yaml.safe_load(problem.kubectl.exec_command_checked.call_args.kwargs["input_data"])
-    assert manifest["kind"] == kind
-    assert manifest["metadata"]["namespace"] == "astronomy-shop"
-    spec = manifest["spec"]["networkChaos"] if keep_alive else manifest["spec"]
-    assert spec["selector"]["labelSelectors"] == {"opentelemetry.io/name": "product-catalog"}
-    assert spec["target"]["selector"]["labelSelectors"] == {"opentelemetry.io/name": "recommendation"}
-    assert spec["delay"]["latency"] == "3s"
+    try:
+        manifest = yaml.safe_load(problem.kubectl.exec_command_checked.call_args.kwargs["input_data"])
+        assert manifest["kind"] == "NetworkChaos"
+        assert manifest["metadata"]["namespace"] == "astronomy-shop"
+        assert ("labels" in manifest["metadata"]) == keep_alive
+        spec = manifest["spec"]
+        assert "duration" not in spec and "schedule" not in spec
+        assert spec["selector"]["labelSelectors"] == {"opentelemetry.io/name": "product-catalog"}
+        assert spec["target"]["selector"]["labelSelectors"] == {"opentelemetry.io/name": "recommendation"}
+        assert spec["delay"]["latency"] == "3s"
+        if keep_alive:
+            assert problem.incident_running()
+            assert problem._delay_watch[1].is_alive()
+        else:
+            problem._delay_targets.assert_not_called()
+            assert problem._delay_watch is None
+    finally:
+        problem._stop_delay_watch()
+    assert problem._delay_watch is None
+
+
+def test_endpoint_membership_requires_both_services_and_ignores_terminating_pods(problem):
+    def pod(uid, label, ip, terminating=False):
+        return {
+            "metadata": {"uid": uid, "labels": {problem.SELECTOR_LABEL: label}, "deletionTimestamp": terminating},
+            "status": {"podIP": ip},
+        }
+
+    pods = [
+        pod("c", "product-catalog", "10.0.0.2"),
+        pod("old", "recommendation", "10.0.0.3", True),
+        pod("pending", "recommendation", None),
+    ]
+    checked = problem.kubectl.exec_command_checked
+    checked.return_value = json.dumps({"items": pods})
+    assert problem._delay_targets() == set()
+    pods.append(pod("new", "recommendation", "10.0.0.3"))
+    checked.return_value = json.dumps({"items": pods})
+    assert problem._delay_targets() == {("c", "10.0.0.2"), ("new", "10.0.0.3")}
+    args = shlex.split(checked.call_args.args[0])
+    assert "--field-selector=status.phase=Running" in args
+    assert "opentelemetry.io/name in (product-catalog,recommendation)" in args
+
+
+def run_checks(problem, snapshots, initial, *, stopping=False):
+    stop = Mock()
+    stop.wait.side_effect = [False] * len(snapshots) + [True]
+    stop.is_set.side_effect = [False, True] if stopping else None
+    stop.is_set.return_value = False
+    problem._delay_targets = Mock(side_effect=snapshots)
+    problem._track_delay(stop, "rule", initial)
+
+
+@pytest.mark.parametrize("changed", ["recommendation", "catalog"])
+def test_refresh_is_only_needed_for_new_endpoints(problem, changed):
+    target, other = (("rec", "10.0.0.3"), ("cat", "10.0.0.2"))
+    if changed == "catalog":
+        target, other = other, target
+    initial = {target, other}
+    after = {("replacement", target[1]), other}
+    problem._incident_rule_present = Mock(return_value=True)
+    snapshots = [initial, set(), initial, initial | after, after, after]
+    run_checks(problem, snapshots, initial)
+    delete, apply = problem.kubectl.exec_command_checked.call_args_list
+    assert "delete networkchaos.chaos-mesh.org catalog-latency" in delete.args[0]
+    assert "--wait=true" in delete.args[0]
+    assert apply.kwargs["input_data"] == "rule"
+
+
+def test_missing_rule_is_replaced_even_without_rollout(problem):
+    same = {("a", "10.0.0.1")}
+    problem._incident_rule_present = Mock(side_effect=[True, False, True])
+    problem._install_delay = Mock()
+    run_checks(problem, [same, same, same], same)
+    problem._install_delay.assert_called_once_with("rule")
+
+
+def test_retry_after_apply_error_even_if_pod_change_was_reversed(problem):
+    same = {("a", "10.0.0.1")}
+    problem._install_delay = Mock(side_effect=[RuntimeError("API timeout"), None])
+    problem._incident_rule_present = Mock(return_value=True)
+    run_checks(problem, [{("b", "10.0.0.2")}, same, same], same)
+    assert problem._install_delay.call_count == 2
+
+
+def test_cleanup_during_refresh_cannot_resurrect_rule(problem):
+    problem._install_delay = Mock()
+    run_checks(problem, [{("a", "10.0.0.1")}], set(), stopping=True)
+    assert "delete networkchaos" in problem.kubectl.exec_command_checked.call_args.args[0]
+    problem._install_delay.assert_not_called()
+
+
+def test_refresh_errors_do_not_silently_drop_the_incident(problem):
+    run_checks(problem, [RuntimeError("timeout")] * 4, set())
+    assert problem._delay_targets.call_count == 3
+    watcher = Mock()
+    watcher.is_alive.return_value = False
+    problem._delay_watch = Mock(), watcher
+    with pytest.raises(RuntimeError, match="refresh failed"):
+        problem.incident_running()
+    problem._delete_chaos()
+    assert problem._delay_watch is None
+
+
+def test_cleanup_waits_for_refresh_before_touching_cluster(problem):
+    stop, watcher = Mock(), Mock()
+    watcher.is_alive.return_value = True
+    problem._delay_watch = stop, watcher
+    with pytest.raises(RuntimeError, match="did not stop"):
+        problem._delete_chaos()
+    stop.set.assert_called_once()
+    watcher.join.assert_called_once()
+    problem.kubectl.exec_command_checked.assert_not_called()
+    watcher.is_alive.return_value = False
+    problem._delete_chaos()
+    assert problem._delay_watch is None
+
+
+def test_grading_stops_the_incident_watch_first(problem):
+    problem._delay_targets = Mock(return_value=set())
+    problem.apply_delay(keep_alive=True)
+    stop, watch = problem._delay_watch
+    try:
+        problem.apply_delay(keep_alive=False, latency="60s")
+        assert stop.is_set() and not watch.is_alive()
+        assert problem._delay_watch is None
+        rule = yaml.safe_load(problem.kubectl.exec_command_checked.call_args.kwargs["input_data"])
+        assert rule["spec"]["delay"]["latency"] == "60s"
+        assert "labels" not in rule["metadata"]
+    finally:
+        problem._stop_delay_watch()
+
+
+@pytest.mark.parametrize("name,exists", [("catalog-latency", True), ("catalog-latency-other", False)])
+def test_incident_lookup_is_exact_and_limited_to_the_marked_rule(problem, name, exists):
+    checked = problem.kubectl.exec_command_checked
+    checked.side_effect = [CRDS, f"networkchaos.chaos-mesh.org/{name}"]
+    assert problem.incident_running() is exists
+    assert "-l sregym.io/incident=catalog-latency" in checked.call_args.args[0]
 
 
 def test_delay_length_can_be_overridden(problem):
