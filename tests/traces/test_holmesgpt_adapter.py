@@ -42,6 +42,8 @@ def test_one_step_per_prompt_and_model_call():
     assert "CrashLoopBackOff" in action.output[0].text
     assert root.trajectory.final_metrics.total_input_tokens == 40000
     assert root.trajectory.final_metrics.total_cache_read_tokens == 16000
+    assert root.steps[2].metrics.cost_usd == pytest.approx(0.00069)
+    assert root.trajectory.final_metrics.total_cost_usd == pytest.approx(0.00276)
 
 
 def test_driver_submission_marks_the_stage_boundary(tmp_path):
@@ -60,6 +62,32 @@ def test_run_stopped_during_a_tool_call_keeps_the_call():
     root = root_entry(holmesgpt.convert_records(records))
 
     assert root.steps[-1].actions[0].output == []
+
+
+@pytest.mark.parametrize("missing_first", [False, True])
+def test_repeated_tool_ids_match_their_own_output(missing_first):
+    records = _records()
+    for record in records:
+        message = record.get("message", {})
+        for call in message.get("tool_calls", []):
+            call["id"] = "call_0"
+        if message.get("role") == "tool":
+            message.update(tool_call_id="call_0", content=record["stage"])
+    if missing_first:
+        records.pop(4)
+    root = root_entry(holmesgpt.convert_records(records))
+    first, second = [action for step in root.steps for action in step.actions or []]
+    assert first.action_id != second.action_id
+    assert [part.text for part in first.output] == ([] if missing_first else ["diagnosis"])
+    assert [part.text for part in second.output] == ["mitigation"]
+
+
+def test_tool_id_reuse_after_missing_output_in_same_stage():
+    records = _records()
+    root = root_entry(holmesgpt.convert_records([*records[:4], *records[3:6]]))
+    first, second = [action for step in root.steps for action in step.actions or []]
+    assert first.output == []
+    assert "CrashLoopBackOff" in second.output[0].text
 
 
 def test_transcript_without_model_calls_fails():

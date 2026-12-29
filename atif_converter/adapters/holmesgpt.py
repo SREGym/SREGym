@@ -20,6 +20,7 @@ file of its own, so the client records each model call as HolmesGPT makes it. ND
 from __future__ import annotations
 
 import json
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +44,12 @@ TRANSCRIPT_NAME = "holmesgpt_transcript.jsonl"
 HOLMESGPT_EXTENSION = "org.sregym.holmesgpt"
 
 
-def _metrics(usage: Any) -> StepMetrics | None:
-    """Map a model call's token counts to ATIF, or None if it has none."""
+def _metrics(usage: Any, cost: float | None) -> StepMetrics | None:
+    """Map a model call's token counts and estimated cost to standard ATIF metrics."""
     if not isinstance(usage, dict):
-        return None
+        usage = {}
     values = {
+        "cost_usd": cost,
         "input_tokens": _sum_tokens(usage.get("input_tokens")),
         "output_tokens": _sum_tokens(usage.get("output_tokens")),
         "cache_read_tokens": _sum_tokens(usage.get("cached_input_tokens")),
@@ -78,11 +80,7 @@ def convert_records(
     meta = next((record for record in records if record.get("type") == "meta"), {})
     model = meta.get("model") or None
     effort = meta.get("reasoning_effort") or None
-    outputs = {
-        record["message"]["tool_call_id"]: record["message"]
-        for record in records
-        if record.get("type") == "message" and (record.get("message") or {}).get("tool_call_id")
-    }
+    pending: dict[str, deque[Action]] = defaultdict(deque)
 
     steps: list[Step] = []
     stages: list[dict[str, Any]] = []
@@ -100,19 +98,26 @@ def convert_records(
                     content=[ContentPart(type="text", text=text)] if text else [],
                 )
             )
+        elif kind == "message" and message.get("role") == "tool":
+            if matches := pending.get(message.get("tool_call_id")):
+                action = matches.popleft()
+                action.output.append(ContentPart(type="text", text=_stringify(message.get("content"))))
         elif kind == "model_call":
+            # Results follow the call that issued them. A later turn may
+            # reuse the ID even when the first call never produced output.
+            pending.clear()
             actions = []
             for call in message.get("tool_calls") or []:
                 function = call.get("function") or {}
-                output = outputs.get(call.get("id"))
-                actions.append(
-                    Action(
-                        action_id=unique_id(call.get("id") or f"call-{len(steps) + 1}", used_ids),
-                        name=tool_name(function.get("name")),
-                        arguments=_arguments(function.get("arguments")),
-                        output=[ContentPart(type="text", text=_stringify(output.get("content")))] if output else [],
-                    )
+                action = Action(
+                    action_id=unique_id(call.get("id") or f"call-{len(steps) + 1}", used_ids),
+                    name=tool_name(function.get("name")),
+                    arguments=_arguments(function.get("arguments")),
+                    output=[],
                 )
+                actions.append(action)
+                if call.get("id"):
+                    pending[call["id"]].append(action)
             content = []
             if message.get("reasoning_content"):
                 reasoning = ReasoningContent(text=_stringify(message["reasoning_content"]))
@@ -133,11 +138,12 @@ def convert_records(
                     model=ModelMetadata(name=model, reasoning_effort=effort) if model else None,
                     content=content,
                     actions=actions,
-                    metrics=_metrics(record.get("usage")),
+                    metrics=_metrics(record.get("usage"), record.get("cost_usd")),
                     extensions={HOLMESGPT_EXTENSION: details} if details else None,
                 )
             )
         elif kind == "submit":
+            pending.clear()
             stages.append({"stage": record.get("stage"), "outcome": record.get("outcome"), "last_step": len(steps)})
 
     if not any(step.source == "agent" for step in steps):
