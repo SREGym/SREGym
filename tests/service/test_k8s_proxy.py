@@ -977,6 +977,7 @@ def test_host_network_restriction_is_independent_of_internet_mode(proxy, restric
     [
         "/api/v1/namespaces/default/pods/forged:80/proxy/",
         "/api/v1/namespaces/default/services/forged/proxy/",
+        "/api/v1/namespaces/observe/services/prometheus-alertmanager:9093/proxy/api/v2/alerts",
         "/api/v1/nodes/forged/proxy/stats",
     ],
 )
@@ -996,6 +997,82 @@ def test_open_proxy_allows_status_relay_subresource(proxy):
 
     assert status == 200
     assert FakeHTTPSConnection.requests
+
+
+@pytest.mark.parametrize(
+    "resource,kind,name,proxy_id",
+    [
+        ("services", "Service", "prometheus-alertmanager", "prometheus-alertmanager:9093"),
+        ("services", "Service", "prometheus-alertmanager", "https:prometheus-alertmanager:web"),
+        ("pods", "Pod", "alertmanager-0", "alertmanager-0:9093"),
+        ("pods", "Pod", "alertmanager-0", "http:alertmanager-0:9093"),
+    ],
+)
+@pytest.mark.parametrize("payload", [b"[]", b'[ { "labels": {"alertname": "HighRequestRate"} } ]\n'])
+def test_open_proxy_preserves_application_json_arrays(proxy, resource, kind, name, proxy_id, payload):
+    base = f"/api/v1/namespaces/observe/{resource}"
+    object_path = f"{base}/{name}"
+    path = f"{base}/{proxy_id}/proxy/api/v2/alerts"
+    target = {"apiVersion": "v1", "kind": kind, "metadata": {"namespace": "observe", "name": name}}
+    FakeHTTPSConnection.response = FakeResponse(b"{}", status=404)
+    FakeHTTPSConnection.responses[object_path] = FakeResponse(json.dumps(target).encode())
+    FakeHTTPSConnection.responses[path] = FakeResponse(payload, "application/json; charset=utf-8")
+
+    status, headers, body = request(proxy, path)
+
+    assert status == 200
+    assert headers["Content-Type"] == "application/json; charset=utf-8"
+    assert body == payload
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", object_path), ("GET", path)]
+
+
+@pytest.mark.parametrize("resource,kind", [("services", "Service"), ("pods", "Pod")])
+@pytest.mark.parametrize("proxy_id", ["hidden:9093", "http:hidden:9093"])
+def test_open_proxy_refuses_port_qualified_hidden_targets(proxy, resource, kind, proxy_id):
+    base = f"/api/v1/namespaces/observe/{resource}"
+    object_path = f"{base}/hidden"
+    path = f"{base}/{proxy_id}/proxy/api/v2/alerts"
+    target = {
+        "kind": kind,
+        "metadata": {"name": "hidden", "namespace": "observe", "labels": {"app": "load-generator"}},
+    }
+    FakeHTTPSConnection.response = FakeResponse(b"{}", status=404)
+    FakeHTTPSConnection.responses[object_path] = FakeResponse(json.dumps(target).encode())
+    FakeHTTPSConnection.responses[path] = FakeResponse(b"[]")
+
+    status, _, _ = request(proxy, path)
+
+    assert status == 403
+    assert [(m, p) for m, p, _ in FakeHTTPSConnection.requests] == [("GET", object_path)]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/api/v1/namespaces/observe/services",
+        "/api/v1/namespaces/observe/services/prometheus-alertmanager",
+        "/api/v1/namespaces/observe/services/invalid:example:9093/proxy/api/v2/alerts",
+        "/api/v1/namespaces/observe/configmaps/example/proxy/api/v2/alerts",
+        "/apis/example.test/v1/namespaces/observe/services/example/proxy/api/v2/alerts",
+    ],
+)
+def test_unexpected_kubernetes_json_arrays_fail_closed(proxy, path):
+    if "/proxy/" in path:
+        FakeHTTPSConnection.responses[path.split("/proxy/")[0]] = FakeResponse(b'{"metadata":{"name":"example"}}')
+    FakeHTTPSConnection.responses[path] = FakeResponse(b'["not a Kubernetes object"]')
+
+    status, _, body = request(proxy, path)
+
+    assert status == 502
+    assert b"not a Kubernetes object" not in body
+    assert FakeHTTPSConnection.requests[-1][:2] == ("GET", path)
+
+
+def test_open_proxy_blocks_node_proxy_before_forwarding(proxy):
+    status, _, _ = request(proxy, "/api/v1/nodes/kind-worker/proxy/pods")
+
+    assert status == 403
+    assert not FakeHTTPSConnection.requests
 
 
 def test_filtered_proxy_blocks_exec_into_a_host_network_pod(proxy):

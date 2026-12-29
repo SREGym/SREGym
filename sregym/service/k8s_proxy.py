@@ -361,12 +361,27 @@ def _repair_preview_path(path: str, content_type: str) -> str:
     return KUBE_PROXY_PATH + "?" + urlencode(options)
 
 
+def _workload_proxy_target(parts: list[str]) -> str | None:
+    """Return the object name from a core pod/service proxy's [scheme:]name[:port] identifier."""
+    if len(parts) < 7 or parts[:3] != ["api", "v1", "namespaces"] or parts[4] not in {"pods", "services"}:
+        return None
+    if parts[6] != "proxy":
+        return None
+    match parts[5].split(":"):
+        case [name] | [name, _] | ["" | "http" | "https", name, _]:
+            return name or None
+    return None
+
+
 def _object_path(path: str) -> str:
     """Remove query and subresource parts from a Kubernetes object URL."""
     parts = _decode_path_parts(path)
     index = 2 if parts[0] == "api" else 3
     if parts[index] == "namespaces" and len(parts) >= index + 3:
         index += 2
+    # Only the policy lookup uses the bare name. Forward the original proxy URL.
+    if name := _workload_proxy_target(parts):
+        parts[index + 1] = name
     return "/" + "/".join(parts[: index + 2])
 
 
@@ -1297,7 +1312,14 @@ class KubernetesAPIProxy:
                     if response.status == 200 and response_is_json:
                         try:
                             data = json.loads(response_body)
-                            if filter_type == "namespaces":
+                            if isinstance(data, list):
+                                # An authorized pod/service proxy can return an application array.
+                                # Keep its original bytes; Kubernetes lists must be object envelopes.
+                                if not _workload_proxy_target(_decode_path_parts(path)):
+                                    self.send_error(502, "Bad Gateway: Kubernetes returned an unexpected JSON array")
+                                    conn.close()
+                                    return
+                            elif filter_type == "namespaces":
                                 data = filter_namespace_list(data, hidden_namespaces)
                                 response_body = json.dumps(data).encode()
                             elif filter_type == "discovery":
