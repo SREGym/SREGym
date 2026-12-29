@@ -1,10 +1,10 @@
 """Create the chat workload's people: colleagues on their phones, and people messaging them.
 
 Run once by the harness in the application-client pod, against Mattermost
-directly. Each phone user logs in once from an Android device (a session with a
-device id) and never opens the conversations, so every direct message to them
-is a push notification. Each sender gets a session token and direct-message
-channels with a few phone users. Prints the workload as JSON on stdout.
+directly. Each phone user logs in once from an Android device, leaves a
+message for a colleague, then goes away. Each sender gets a session token
+and direct-message channels with a few phone users. Prints the workload
+as JSON on stdout.
 """
 
 import json
@@ -44,22 +44,33 @@ def login(name, device_id=None):
 
 
 def seed(phones, senders, per_sender, base):
-    phone_ids = []
+    recipients = []
     for index in range(phones):
         name = f"phone-{index + 1:02d}"
         ensure_user(name)
-        user_id, _ = login(name, device_id=f"android_rn-v2:fcm-device-{index + 1:04d}")
-        phone_ids.append(user_id)
-    workload = {"base": base, "senders": []}
+        device = f"fcm-device-{index + 1:04d}"
+        user_id, token = login(name, device_id=f"android_rn-v2:{device}")
+        recipients.append((user_id, token, device))
+    workload = {"base": base, "senders": [], "devices": {}}
     for index in range(senders):
         name = f"desk-{index + 1:02d}"
         ensure_user(name)
         user_id, token = login(name)
         channels = []
         for offset in range(per_sender):
-            peer = phone_ids[(index * per_sender + offset) % len(phone_ids)]
+            peer, phone_token, device = recipients[(index * per_sender + offset) % len(recipients)]
             channel, _ = call("POST", "/api/v4/channels/direct", [user_id, peer], token=token)
+            # Every read should have history. Send towards the desk (no mobile
+            # session), so starting these conversations doesn't enqueue pushes.
+            if not channel["last_post_at"]:
+                call(
+                    "POST",
+                    "/api/v4/posts",
+                    {"channel_id": channel["id"], "message": "Stepping out for a bit. Message me if you need me."},
+                    token=phone_token,
+                )
             channels.append(channel["id"])
+            workload["devices"][channel["id"]] = device
         workload["senders"].append({"user_id": user_id, "token": token, "channels": channels})
     return workload
 

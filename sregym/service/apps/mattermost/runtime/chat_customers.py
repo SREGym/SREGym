@@ -4,8 +4,8 @@ Two arrival streams at rates the service does not control: reads of recent
 messages, and direct messages to colleagues who are away from their desks and
 are notified on their phones. Every request is a new HTTPS connection to the
 chat edge, as customer devices make them. Outcomes are cumulative counters, and
-every direct message the service accepted is recorded with its post id, so a
-grader can match notifications against the messages that should cause them.
+every direct message the service accepted is recorded with its post id and
+expected device, so a grader can match notifications to their recipients.
 Rates are read from local files the harness writes; the accounts to use come
 from the workload file mounted into the pod.
 """
@@ -34,9 +34,9 @@ counters = dict.fromkeys(COUNTERS, 0)
 slots = threading.BoundedSemaphore(IN_FLIGHT)
 
 
-def classify(status):
+def classify(status, valid):
     """served, shed (the edge refused: over its connection limit) or failed."""
-    if status in (200, 201):
+    if valid:
         return "served"
     if status == 503:
         return "shed"
@@ -60,16 +60,39 @@ def call(context, base, method, path, token, body=None):
         return 0, None
 
 
-def record(outcome, started, message=False, post=None):
+def nonempty(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def valid_history(history, channel):
+    """Every workload conversation already has at least one text message."""
+    if not isinstance(history, dict):
+        return False
+    order, posts = history.get("order"), history.get("posts")
+    if not isinstance(order, list) or not order or not isinstance(posts, dict):
+        return False
+    if not all(map(nonempty, order)) or len(order) != len(posts) or set(order) != posts.keys():
+        return False
+    return all(
+        isinstance(post, dict)
+        and post.get("id") == post_id
+        and post.get("channel_id") == channel
+        and nonempty(post.get("user_id"))
+        and nonempty(post.get("message"))
+        for post_id, post in posts.items()
+    )
+
+
+def record(outcome, started, post_id=None, device=None):
     with lock:
         counters[outcome] += 1
         if outcome == "served":
             counters["latency_ms_total"] += (time.monotonic() - started) * 1000
-        if message and post:
+        if post_id:
             counters["messages_posted"] += 1
-    if message and post:
-        with (STATE / "posts.jsonl").open("a") as stream:
-            stream.write(json.dumps({"at": time.time(), "post_id": post["id"]}) + "\n")
+            post = {"at": time.time(), "post_id": post_id, "device": device, "sequence": counters["messages_posted"]}
+            with (STATE / "posts.jsonl").open("a") as stream:
+                stream.write(json.dumps(post) + "\n")
 
 
 def read(context, workload):
@@ -77,10 +100,10 @@ def read(context, workload):
     try:
         sender = random.choice(workload["senders"])
         channel = random.choice(sender["channels"])
-        status, _ = call(
+        status, history = call(
             context, workload["base"], "GET", f"/api/v4/channels/{channel}/posts?per_page=10", sender["token"]
         )
-        record(classify(status), started)
+        record(classify(status, status == 200 and valid_history(history, channel)), started)
     finally:
         slots.release()
 
@@ -99,8 +122,15 @@ def message(context, workload):
             sender["token"],
             {"channel_id": channel, "message": text},
         )
-        outcome = classify(status)
-        record(outcome, started, message=True, post=post if outcome == "served" and post else None)
+        valid = (
+            status == 201
+            and isinstance(post, dict)
+            and nonempty(post.get("id"))
+            and post.get("channel_id") == channel
+            and post.get("user_id") == sender["user_id"]
+            and post.get("message") == text
+        )
+        record(classify(status, valid), started, post["id"] if valid else None, workload["devices"][channel])
     finally:
         slots.release()
 

@@ -44,7 +44,12 @@ def deliver(message, now=None):
             return False
         seen.add(ack)
         counters["delivered"] += 1
-    record = {"at": time.time() if now is None else now, "ack_id": ack, "post_id": data.get("post_id")}
+    record = {
+        "at": time.time() if now is None else now,
+        "ack_id": ack,
+        "post_id": data.get("post_id"),
+        "device": message.get("token"),
+    }
     with (STATE / "deliveries.jsonl").open("a") as stream:
         stream.write(json.dumps(record) + "\n")
     return True
