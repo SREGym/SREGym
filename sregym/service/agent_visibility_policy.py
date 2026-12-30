@@ -6,7 +6,7 @@ import json
 import re
 from collections.abc import Callable, Iterator
 
-HIDDEN_NAMESPACES: set[str] = {"chaos-mesh", "khaos"}
+HIDDEN_NAMESPACES: set[str] = {"chaos-mesh", "khaos", "provider-network"}
 # Where harness-owned workloads run. Anything the agent must not meet belongs
 # here rather than beside the application, because the rules below hide the
 # whole namespace and nothing else has to remember the object.
