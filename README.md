@@ -201,7 +201,7 @@ to run the 16 [Harbor-compatible problems](docs/harbor.md#generate-tasks).
 Both include Airport Meal Clearing, Metering Corrections Handoff and Shuffle
 Scale-Out. The other four require native SREGym. Use `--problem <id>` to run
 one registered problem, including problems outside the default suite.
-The six postmortem recreations previously labeled 2.0 now use `--suite 3.0`.
+The seven postmortem recreations previously labeled 2.0 now use `--suite 3.0`.
 
 <details>
 <summary>Prepare the native 2.0 suite</summary>

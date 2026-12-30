@@ -246,7 +246,7 @@ order services and the helper image on the k3s workers.
 
 The full suite (`main.py --suite 2.0`) adds four native problems.
 Two use Chaos Mesh to delay network responses and two replace kube-proxy.
-The six postmortem recreations now use `--suite 3.0`.
+The seven postmortem recreations now use `--suite 3.0`.
 
 The full suite counts the Astronomy Shop cache fallback once, using the
 3-second catalog delay. Run the 5-second variant separately with

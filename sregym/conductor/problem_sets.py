@@ -179,7 +179,7 @@ SREGYM_2_0_NATIVE_ONLY_PROBLEMS = (
 
 SREGYM_2_0_PROBLEMS = SREGYM_2_0_HARBOR_PROBLEMS + SREGYM_2_0_NATIVE_ONLY_PROBLEMS
 
-# SREGym 3.0 reserves the six postmortem recreations. The GitLab notification
+# SREGym 3.0 reserves the seven postmortem recreations. The GitLab notification
 # problems shipped in Harbor 1.1 and remain eligible for the calibrated release.
 SREGYM_3_0_PROBLEMS = (
     "gitea_mysql_regional_failover_small",
@@ -188,6 +188,7 @@ SREGYM_3_0_PROBLEMS = (
     "workspace_gateway_cascade_replicated",
     "capacity_grace_expiry_hotel_reservation",
     "stripe_feature_config_single",
+    "mattermost_transit_saturation_tier2",
 )
 
 PROBLEM_SETS = {

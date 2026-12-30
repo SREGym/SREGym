@@ -19,6 +19,7 @@ def test_sregym_3_0_is_reserved_and_disjoint_from_lite():
         "workspace_gateway_cascade_replicated",
         "capacity_grace_expiry_hotel_reservation",
         "stripe_feature_config_single",
+        "mattermost_transit_saturation_tier2",
     }
     # Shipped in the Harbor 1.1 dataset, so they remain eligible for 2.0.
     assert not {p for p in SREGYM_3_0_PROBLEMS if p.startswith("gitlab_notification_")}
