@@ -94,11 +94,12 @@ def test_setup_publishes_kubeconfig_and_ready_state(make_backend):
     assert "some_problem" not in status
 
 
-def test_failed_setup_is_reported_and_graded_as_an_error(make_backend):
+def test_failed_setup_is_reported_and_graded_as_an_error(make_backend, without_kubectl):
     backend, _ = make_backend(fail_setup=True)
     assert not backend.setup()
     assert _state(backend) == protocol.STATE_FAILED
     assert "deploy failed" in json.loads((backend.shared_dir / protocol.STATUS_NAME).read_text())["error"]
+    assert not (backend.output_dir / "logs" / CLUSTER_SNAPSHOT_NAME).exists()
     grade = backend.grade()
     assert grade["success"] is False and "mitigation" not in grade
     with pytest.raises(RuntimeError):
@@ -185,7 +186,7 @@ def test_readiness_checker_does_not_replace_or_cache_final_grading(make_backend)
         {"success": False, "reason": "slo_incomplete_measurement"},
     ],
 )
-def test_setup_fails_when_the_oracle_never_sees_the_fault(make_backend, unseen_verdict):
+def test_setup_fails_when_the_oracle_never_sees_the_fault(make_backend, unseen_verdict, without_kubectl):
     backend, _ = make_backend(fault_seen_after=None, unseen_verdict=unseen_verdict, fault_live_timeout_s=0)
     assert not backend.setup()
     assert _state(backend) == protocol.STATE_FAILED
