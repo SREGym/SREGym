@@ -46,6 +46,37 @@ def test_release_suite_uses_versioned_package_name(tmp_path, monkeypatch):
     assert "harbor run -d sregym/sregym-2.0 " in readme
 
 
+@pytest.mark.parametrize("suite", ["2.0", "2.0-harbor"])
+def test_release_has_one_identical_on_call_instruction(tmp_path, monkeypatch, suite):
+    from sregym.conductor.problem_sets import PROBLEM_SETS
+
+    def inspect(ids):
+        assert ids == list(PROBLEM_SETS[suite])
+        return adapter.Inspection(
+            eligible=[
+                _info(problem_id=pid, namespaces=["app", "support"], app_description=f"Details for {pid}")
+                for pid in ids
+            ]
+        )
+
+    monkeypatch.setattr(adapter, "inspect_problems", inspect)
+    adapter.main(["--suite", suite, "--output-dir", str(tmp_path)])
+    prompts = list(tmp_path.glob("*/instruction.md"))
+    assert len(prompts) == len(PROBLEM_SETS[suite])
+    assert {p.read_text() for p in prompts} == {
+        "You are the on-call SRE. An incident is in progress. Find and fix the root cause, then verify recovery.\n"
+    }
+
+
+def test_earlier_suite_keeps_context_for_a_shared_problem(tmp_path, monkeypatch):
+    shared = _info(problem_id="priority_preemption_cascade_hotel_reservation")
+    monkeypatch.setattr(adapter, "inspect_problems", lambda ids: adapter.Inspection(eligible=[shared]))
+    adapter.main(["--suite", "1.1", "--output-dir", str(tmp_path)])
+    prompt = (tmp_path / adapter.task_name(shared.problem_id) / "instruction.md").read_text()
+    assert shared.app_description in prompt
+    assert shared.namespaces[0] in prompt
+
+
 def test_task_names_are_harbor_safe():
     assert adapter.task_name("k8s_target_port-misconfig") == "k8s-target-port-misconfig"
     assert adapter.task_name("Network_Policy_Block") == "network-policy-block"

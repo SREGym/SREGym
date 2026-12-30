@@ -34,6 +34,9 @@ from sregym.harbor import protocol, selftest
 
 TEMPLATE_DIR = Path(__file__).parent / "task-template"
 DATASET_README = Path(__file__).parent / "dataset-readme.md"
+ON_CALL_INSTRUCTION = (
+    "You are the on-call SRE. An incident is in progress. Find and fix the root cause, then verify recovery.\n"
+)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BACKEND_IMAGE = (
     "ghcr.io/sregym/sregym-harbor:610b5cf3e1c5@sha256:3178d3785502997f173ef2aa92471aa858e34e51ab869dfccc7919d928d96dab"
@@ -406,6 +409,7 @@ class SREGymAdapter:
         overwrite: bool = False,
         task_ids: list[str] | None = None,
         self_test: bool = False,
+        on_call_only: bool = False,
         backend_image: str = DEFAULT_BACKEND_IMAGE,
         agent_timeout: int = DEFAULT_AGENT_TIMEOUT_S,
         cpus: int = DEFAULT_CPUS,
@@ -420,6 +424,7 @@ class SREGymAdapter:
         self.overwrite = overwrite
         self.task_ids = task_ids
         self.self_test = self_test
+        self.on_call_only = on_call_only
         self.backend_image = backend_image
         self.agent_timeout = agent_timeout
         self.cpus = cpus
@@ -516,6 +521,9 @@ class SREGymAdapter:
                 continue
             target = task_dir / source.relative_to(TEMPLATE_DIR)
             target.parent.mkdir(parents=True, exist_ok=True)
+            if self.on_call_only and source.name == "instruction.md":
+                target.write_text(ON_CALL_INSTRUCTION)
+                continue
             target.write_text(_render(source.read_text(), values))
             if source.suffix == ".sh" or source.name == "sregym-ready":
                 target.chmod(0o755)
@@ -684,6 +692,8 @@ def main(argv=None) -> int:
         overwrite=args.overwrite,
         task_ids=task_ids,
         self_test=args.self_test,
+        # The same problem can belong to an older suite with a different prompt.
+        on_call_only=args.suite in {"2.0", "2.0-harbor"},
         backend_image=args.backend_image,
         agent_timeout=args.agent_timeout,
         cpus=args.cpus,

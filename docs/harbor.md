@@ -80,9 +80,9 @@ The integration targets Harbor 0.23 or newer (task `schema_version = "1.4"`).
    clock only after this. The backend reports `checking_fault` while it confirms
    fault impact, separately from deployment.
 3. **Agent.** Harbor runs the agent as the unprivileged `agent` user (task.toml
-   `[agent] user`). It sees the application name, namespaces and description,
-   the same information SREGym's own agents get, and works through `kubectl`
-   against the proxy. The problem ID, SREGym's code, the cluster's admin
+   `[agent] user`). It works through `kubectl` against the proxy. The
+   [suite selection](#generate-tasks) determines which instructions it receives.
+   The problem ID, SREGym's code, the cluster's admin
    credentials and the grading token are root-only. Harbor manages the
    sandbox's internet access. SREGym's proxy enforces [pod privilege
    restrictions](network-access.md#pod-privileges) independently of that setting.
@@ -162,7 +162,7 @@ of agent time. Deployment and verification have separate budgets. Apply the
 same rules to Harbor tasks and the four native tasks.
 
 - Award 1 for an in-time solution that passes the task verifier and preserves
-  the application data and service obligations in the instructions.
+  application data and the service guarantees checked by the task.
 - Award 0 for an attributable failure or an agent timeout. Keep the verifier
   result for audit even if it reports a repair after the agent timed out.
 - A grader timeout or other inconclusive infrastructure failure leaves the
@@ -230,9 +230,23 @@ the cluster uses it directly.
 
 ## Generate tasks
 
-SREGym 2.0 has 20 problems. `--suite 2.0-harbor` generates the 16 tasks in
+SREGym 2.0 has 20 problems. The Harbor adapter uses the same one-line
+instruction for `--suite 2.0` and `--suite 2.0-harbor`.
+
+> You are the on-call SRE. An incident is in progress. Find and fix the root cause, then verify recovery.
+
+The agent has to discover the application and namespace. The integrity
+rules and grading criteria still apply. Other suites and direct `--task-ids`
+exports retain the application description and instructions. Select the 2.0
+suite when generating tasks for a one-line evaluation.
+
+The 16 Harbor problems are the same ones included in
 [Harbor revision 7](https://hub.harborframework.com/orgs/sregym/datasets/sregym-2.0/7/tasks)
-(`sregym/sregym-2.0@v2.0.6`). Revision 7's published configuration specifies
+(`sregym/sregym-2.0@v2.0.6`). Revision 7 uses longer instructions. Changing
+the prompt changes each task digest. Evaluate the one-line tasks separately
+and keep revision 7 results attached to their original tasks.
+
+Revision 7's published configuration specifies
 three samples per task. For a fresh five-attempt leaderboard run, set
 `n_samples: 5` in the job configuration. Each agent has 30 minutes per
 attempt. Setup and grading run separately.
