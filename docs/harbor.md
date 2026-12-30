@@ -256,8 +256,8 @@ The full suite counts the Astronomy Shop cache fallback once, using the
 # Every eligible problem
 uv run python -m sregym.harbor.adapter --output-dir datasets/sregym
 
-# SREGym 2.0. Build sregym-harbor:local from this checkout first (see below).
-uv run python -m sregym.harbor.adapter --suite 2.0-harbor --backend-image sregym-harbor:local --output-dir datasets/sregym-2.0
+# SREGym 2.0 with the pinned Harbor runtime
+uv run python -m sregym.harbor.adapter --suite 2.0-harbor --output-dir datasets/sregym-2.0
 
 # SREGym-Lite, or selected problems
 uv run python -m sregym.harbor.adapter --suite sregym-lite --output-dir datasets/sregym-lite
@@ -309,7 +309,7 @@ runs used 8 CPUs / 16 GiB.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--backend-image` | `ghcr.io/sregym/sregym-harbor:latest` | Image each task builds on (`docker/harbor`). |
+| `--backend-image` | [Pinned Harbor runtime](../sregym/harbor/adapter.py) (Linux AMD64) | Image each task builds on (`docker/harbor`). |
 | `--agent-timeout` | `1800` | Agent time limit in seconds. |
 | `--cpus` / `--memory-mb` / `--storage-mb` | `8` / `16384` / `30720` | Resource requests per task. Airport, Metering and Shuffle enforce the [higher minimums](#generate-tasks) above. Check provider limits before scheduling these workloads. |
 | `--dataset-name` | `sregym/<suite>` | Harbor Hub dataset name used in the README. |
@@ -319,8 +319,9 @@ Task names are `sregym/<problem-id>`, lowercased with `_` replaced by `-`.
 
 ## Build the image
 
-The task image has the SREGym checkout baked in, so rebuild it whenever
-problems or oracles change.
+Generated tasks use the published runtime pinned by digest in
+`DEFAULT_BACKEND_IMAGE`. To test changes to problems or oracles in your
+checkout, build a local runtime and override the default.
 
 **Locally**:
 

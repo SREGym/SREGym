@@ -181,6 +181,26 @@ def test_tasks_build_their_image_unless_a_task_image_repo_is_given(task_dir):
     assert "docker_image" not in environment
 
 
+def test_default_backend_is_pinned_and_uses_the_release_tag_for_prebuilt_tasks(tmp_path):
+    repo = "example.test/tasks"
+    assert adapter.main(["--self-test", "--output-dir", str(tmp_path), "--task-image-repo", repo]) == 0
+    task = tmp_path / "harbor-selftest"
+    dockerfile = (task / "environment" / "Dockerfile").read_text()
+    match = re.search(r"^FROM ghcr\.io/sregym/sregym-harbor:([a-f0-9]+)@sha256:[a-f0-9]{64}$", dockerfile, re.M)
+    assert match, dockerfile
+    environment = tomllib.loads((task / "task.toml").read_text())["environment"]
+    assert environment["docker_image"] == f"{repo}:harbor-selftest-{match[1]}"
+
+
+@pytest.mark.parametrize(("tag", "suffix"), [(":release-1", "release-1"), ("", "a" * 64)])
+def test_digest_override_keeps_the_full_pin_and_uses_the_tag_when_available(tmp_path, tag, suffix):
+    image = f"localhost:5000/team/runtime{tag}@sha256:" + "a" * 64
+    generator = SREGymAdapter(tmp_path, backend_image=image, task_image_repo="example.test/tasks")
+    task = generator.generate_task(_info())
+    assert f"FROM {image}" in (task / "environment" / "Dockerfile").read_text().splitlines()
+    assert generator.task_image(_info()) == f"example.test/tasks:wrong-service-selector-hotel-reservation-{suffix}"
+
+
 def test_task_image_repo_names_a_prebuilt_image_per_task(tmp_path):
     generator = SREGymAdapter(
         tmp_path, backend_image="ghcr.io/sregym/sregym-harbor:fabe04c6eb5f", task_image_repo="example.test/tasks"

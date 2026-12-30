@@ -35,7 +35,9 @@ from sregym.harbor import protocol, selftest
 TEMPLATE_DIR = Path(__file__).parent / "task-template"
 DATASET_README = Path(__file__).parent / "dataset-readme.md"
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BACKEND_IMAGE = "ghcr.io/sregym/sregym-harbor:latest"
+DEFAULT_BACKEND_IMAGE = (
+    "ghcr.io/sregym/sregym-harbor:610b5cf3e1c5@sha256:3178d3785502997f173ef2aa92471aa858e34e51ab869dfccc7919d928d96dab"
+)
 # Docker settings shipped in every task (see the file's comment).
 DOCKER_SETTINGS = REPO_ROOT / "docker" / "harbor" / "local-docker.yaml"
 # SREGym's own runner gives agents 1800s per attempt.
@@ -434,9 +436,16 @@ class SREGymAdapter:
         """Prebuilt image for a task, tagged with its name and the backend image it builds on."""
         if not self.task_image_repo:
             return None
-        _, _, backend_tag = self.backend_image.rpartition(":")
-        if not backend_tag or "/" in backend_tag:
-            raise ValueError(f"--backend-image must name a tag to derive task image tags: {self.backend_image}")
+        # Prefer the release tag in name:tag@digest. Digest-only overrides
+        # keep their existing hash suffix. A registry port is not a tag.
+        name, _, digest = self.backend_image.partition("@")
+        _, _, backend_tag = name.rsplit("/", 1)[-1].partition(":")
+        if not backend_tag:
+            _, _, backend_tag = digest.partition(":")
+        if not backend_tag:
+            raise ValueError(
+                f"--backend-image must name a tag or digest to derive task image tags: {self.backend_image}"
+            )
         tag = f"{task_name(info.problem_id)}-{backend_tag}"
         if len(tag) > 128:
             raise ValueError(f"Task image tag is longer than Docker allows (128): {tag}")

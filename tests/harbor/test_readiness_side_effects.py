@@ -162,7 +162,7 @@ def test_setup_hands_the_agent_a_cluster_whose_workload_is_still_running(tmp_pat
     assert not problem.workload_running and problem.ends == 1
 
 
-def test_setup_refuses_to_start_the_agent_when_the_fault_is_not_live(tmp_path):
+def test_setup_refuses_to_start_the_agent_when_the_fault_is_not_live(tmp_path, without_kubectl):
     problem = WorkloadProblem(lambda p: MeasuringOracle(p, {"success": True}))
     backend = backend_over(problem, tmp_path, fault_live_timeout_s=0)
 
