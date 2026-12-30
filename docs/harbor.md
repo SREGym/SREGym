@@ -157,7 +157,7 @@ generator carries the value across instead of the scorer restating it, and
 
 ### SREGym 2.0 leaderboard scoring
 
-Run each task three times per model and agent. Each attempt has 1,800 seconds
+Run each task five times per model and agent. Each attempt has 1,800 seconds
 of agent time. Deployment and verification have separate budgets. Apply the
 same rules to Harbor tasks and the four native tasks.
 
@@ -174,13 +174,15 @@ same rules to Harbor tasks and the four native tasks.
   request alone does not establish access. Record any adjudication separately
   from the original verifier result.
 
-A complete Harbor row has 48 attempts across 16 tasks. The full benchmark
-has 60 attempts across 20 tasks. Rank by **mitigation**, the fraction of
-attempts that earned 1. **Pass^3** is the fraction of tasks repaired on all
-three attempts. **Pass@3** is the fraction repaired at least once. Report
-input and output tokens per scored attempt, counting cached reads in the
-input total once. Keep the model, agent version, effort, task revision and
-sandbox in the evaluation record.
+Each model has 80 scored attempts across 16 Harbor tasks. The full benchmark
+adds 20 attempts across four native tasks for a total of 100.
+
+Rank by **mitigation**, the fraction of scored attempts that earned 1.
+**Pass^5** is the fraction of tasks repaired on all five attempts. A task
+with four repairs adds four to the mitigation count and zero to the Pass^5
+count. Report mean input and output tokens per scored attempt, including
+failures and timeouts. Count cached reads once in the input total. Record
+the model, agent version, effort, task revision and sandbox.
 
 ### The cluster
 
@@ -230,8 +232,10 @@ the cluster uses it directly.
 
 SREGym 2.0 has 20 problems. `--suite 2.0-harbor` generates the 16 tasks in
 [Harbor revision 7](https://hub.harborframework.com/orgs/sregym/datasets/sregym-2.0/7/tasks)
-(`sregym/sregym-2.0@v2.0.6`). The official evaluation runs three attempts per
-task, with 30 minutes of agent time per attempt. Setup and grading run separately.
+(`sregym/sregym-2.0@v2.0.6`). Revision 7's published configuration specifies
+three samples per task. For a fresh five-attempt leaderboard run, set
+`n_samples: 5` in the job configuration. Each agent has 30 minutes per
+attempt. Setup and grading run separately.
 
 Airport Meal Clearing, Metering Corrections Handoff and Shuffle Scale-Out
 each request at least 12 CPUs. Airport needs 28 GiB of memory and 50 GiB
