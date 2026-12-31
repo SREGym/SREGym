@@ -40,7 +40,7 @@ ON_CALL_INSTRUCTION = (
 )
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BACKEND_IMAGE = (
-    "ghcr.io/sregym/sregym-harbor:610b5cf3e1c5@sha256:3178d3785502997f173ef2aa92471aa858e34e51ab869dfccc7919d928d96dab"
+    "ghcr.io/sregym/sregym-harbor:72f5105bb519@sha256:ae829ff017d4065d0f6c557a3b3bf989443610b76f51bb7ceccb7e0e02bc2762"
 )
 # Docker settings shipped in every task (see the file's comment).
 DOCKER_SETTINGS = REPO_ROOT / "docker" / "harbor" / "local-docker.yaml"
