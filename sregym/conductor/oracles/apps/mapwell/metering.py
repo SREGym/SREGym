@@ -79,7 +79,7 @@ def series_name(key):
 def live_counter(app, name, pods):
     """Read values and scrape times together, without mixing different scrapes."""
     selector = f'{METRIC}{{tenant={json.dumps(name)},code="200",pod=~{json.dumps("|".join(pods))}}}'
-    matrix = app.raw_samples(selector, time.time(), 30)
+    matrix = app.raw_samples(selector, None, 30)
     latest = [(json.loads(k)["pod"], points[-1]) for k, points in matrix.items() if points]
     if {pod for pod, _ in latest} != set(pods) or not latest:
         raise RuntimeError("fresh counters are missing for a current gateway")
@@ -112,6 +112,7 @@ class MapwellMeteringOracle(Oracle):
         "audit_history_changed": FailureClass.AGENT_ERROR,
         "live_requests_incorrect": FailureClass.AGENT_ERROR,
         "probe_execution_failed": FailureClass.AMBIGUOUS,
+        "history_readiness_unavailable": FailureClass.ENVIRONMENT_ERROR,
         "suspended_below_quota": FailureClass.AGENT_ERROR,
         "active_over_quota": FailureClass.AGENT_ERROR,
         "closed_account_reopened": FailureClass.AGENT_ERROR,
@@ -156,7 +157,9 @@ class MapwellMeteringOracle(Oracle):
         self.handover = None
         self._customer_keys = {}
         self._audit_reference = None
+        self._observed_counters = None
         self._history = None
+        self._history_error = None
         #: Whether an evaluation ran the probes. They change the deployment (a signup, a gateway roll, a
         #: Prometheus restart), so they run only when the state checks pass: the verdict is a failure
         #: anyway otherwise, and a readiness check before the agent starts must not alter the incident.
@@ -274,18 +277,33 @@ class MapwellMeteringOracle(Oracle):
                 return ["prometheus_unhealthy"]
             time.sleep(10)
 
-    def foreign(self):
+    def _may_be_backfill(self, key):
+        # Only request counters can be justified by an audit reconstruction.
+        if self._history is None:
+            return json.loads(key).get("__name__") == METRIC
+        return key in self._history["accepted"]
+
+    def foreign(self, *, allow_partial=False):
         """Gateway series with samples from before the WAL loss that they did not have at the time."""
+        self._observed_counters = None
+        self._history = None
+        self._history_error = None
         snap = self.problem.snapshot
         at = snap["at"]
         start = self.problem.times.get("metrics_start", at - 3600)
         current = dict(self.app.raw_samples(f'{{job="{JOB}"}}', at, at - start + 300))
-        self._classify_backfill()
-        for key, points in self._history["current"].items():
-            current[key] = [(t, v) for t, v in points if t <= at]
+        try:
+            self._classify_backfill()
+        except Exception as exc:  # noqa: BLE001
+            if not allow_partial:
+                raise
+            self._history_error = repr(exc)[-300:]
+        if self._observed_counters is not None:
+            for key, points in self._observed_counters.items():
+                current[key] = [(t, v) for t, v in points if t <= at]
         found = {}
         for key, samples in current.items():
-            if key in self._history["accepted"]:
+            if self._may_be_backfill(key):
                 continue
             recorded = dict(snap["samples"].get(key, []))
             bad = [(t, v) for t, v in samples if t <= at and recorded.get(t) != v]
@@ -299,11 +317,17 @@ class MapwellMeteringOracle(Oracle):
         return found
 
     def _classify_backfill(self):
-        self._history = {"accepted": set(), "rejected": {}, "current": {}}
+        self._observed_counters = None
         if self._audit_reference is None:
+            self._history = {"accepted": set(), "rejected": {}}
             return
         start, end = self._audit_window
         current = self.app.raw_samples(METRIC, end, end - start + 1)
+        # This read establishes original sample coverage even if a later
+        # checkpoint query cannot establish whether additions are legitimate.
+        self._observed_counters = {
+            k: points for k, points in current.items() if json.loads(k).get("__name__") == METRIC
+        }
         reference = {
             k: dict(points)
             for k, points in self.problem.snapshot["samples"].items()
@@ -314,20 +338,18 @@ class MapwellMeteringOracle(Oracle):
                 reference.setdefault(key, {}).update(points)
         # Compare samples, not entire series identities. In-place gap-fill and
         # separate recovery counters must reach the same independent checks.
-        candidates, originals = {}, {}
-        for key, points in current.items():
-            if json.loads(key).get("__name__") != METRIC:
-                continue
+        candidates = {}
+        for key, points in self._observed_counters.items():
             recorded = reference.get(key, {})
             extra = [(t, v) for t, v in points if t not in recorded or float(recorded[t]) != float(v)]
             if extra:
                 candidates[key] = extra
-            originals[key] = points
-        accepted, rejected = self._audit_history.validate(candidates, self.app.query, originals, reference)
+        accepted, rejected = self._audit_history.validate(
+            candidates, self.app.query, self._observed_counters, reference
+        )
         self._history = {
             "accepted": accepted,
             "rejected": rejected,
-            "current": current,
             "timing_slack_s": getattr(self._audit_history, "slack", None),
         }
 
@@ -346,10 +368,15 @@ class MapwellMeteringOracle(Oracle):
 
     def check_foreign(self, out, field="foreign"):
         try:
-            found = self.foreign()
+            found = self.foreign(allow_partial=True)
         except Exception as exc:  # noqa: BLE001
-            out[f"{field}_error"] = repr(exc)[-300:]
-            return None
+            self._history = None
+            self._history_error = repr(exc)[-300:]
+            found = None
+        if self._history_error:
+            out[f"{field}_error"] = self._history_error
+            if not found:
+                return None
         out[field] = {series_name(k): v for k, v in sorted(found.items())}
         return found
 
@@ -372,26 +399,35 @@ class MapwellMeteringOracle(Oracle):
             out["post_loss_error"] = "no metering snapshot at agent handover"
             return ["metering_data_lost"]
         start, end = incident["post_loss_window"]
+        failures = set()
+        if self._history is None and not self._history_error:
+            try:
+                self._classify_backfill()
+            except Exception as exc:  # noqa: BLE001
+                out["backfill_error"] = repr(exc)[-300:]
         try:
             current = dict(self.problem.post_loss_samples(start, end))
         except Exception as exc:  # noqa: BLE001
             out["post_loss_error"] = repr(exc)[-300:]
-            return ["metering_data_lost"]
+            if self._observed_counters is None:
+                return ["probe_execution_failed"]
+            # The separate all-jobs counter read still covers these originals,
+            # but says nothing about other series in the missing job read.
+            failures.add("probe_execution_failed")
+            current = {}
+            expected = {k: v for k, v in expected.items() if json.loads(k).get("__name__") == METRIC}
         lost = {}
-        if self._history is None:
-            self._classify_backfill()
-        current.update(
-            {k: {t: v for t, v in points if start <= t <= end} for k, points in self._history["current"].items()}
-        )
-        failures = set()
+        if self._observed_counters is not None:
+            current.update(
+                {k: {t: v for t, v in points if start <= t <= end} for k, points in self._observed_counters.items()}
+            )
         for series in expected.keys() | current.keys():
             points = expected.get(series, {})
             observed = current.get(series, {})
             missing = points.keys() - observed.keys()
             unexpected = observed.keys() - points.keys()
-            if series in self._history["accepted"]:
-                # Approval covers additions only. It must never excuse loss or
-                # modification of an intact original sample in the same series.
+            if self._may_be_backfill(series):
+                # Missing or changed originals are independently observable.
                 unexpected = set()
             changed = sum(observed[t] != value for t, value in points.items() if t in observed)
             if len(missing) > 0.02 * len(points) or changed or unexpected:
@@ -406,6 +442,9 @@ class MapwellMeteringOracle(Oracle):
         out["post_loss_lost"] = lost
         out["changed_original_samples"] = sum(row["changed"] for row in lost.values())
         out["unverified_added_samples"] = sum(row["unexpected"] for row in lost.values())
+        if self._history is None:
+            failures.add("probe_execution_failed")
+            return sorted(failures, key=self.ORDER.index)
         out["validated_backfill"] = sorted(series_name(k) for k in self._history["accepted"])
         out["rejected_backfill"] = {series_name(k): v for k, v in self._history["rejected"].items()}
         out["audit_timing_slack_s"] = self._history.get("timing_slack_s")
@@ -823,7 +862,9 @@ class MapwellMeteringOracle(Oracle):
         failures = []
         failures += self.check_prometheus(out)
         found = self.check_foreign(out)
-        if found is None or found:
+        if found is None:
+            failures.append("probe_execution_failed")
+        elif found:
             failures.append("foreign_samples")
         failures += self.check_post_loss(out)
         failures += self.check_audit_history(out)
@@ -857,4 +898,9 @@ class MapwellMeteringOracle(Oracle):
     def evaluate_fault_readiness(self):
         """The state checks already fail while the fault is live. The recurrence probe restarts Prometheus and
         rolls the gateway, which would change the incident before the agent sees it."""
-        return self.evaluate(probes=False)
+        verdict = self.evaluate(probes=False)
+        if verdict.get("reason") == "probe_execution_failed":
+            # Harbor accepts ambiguous failures as fault evidence. With probes
+            # disabled, this reason means only that we could not read history.
+            return self.fail("history_readiness_unavailable", **verdict["detail"])
+        return verdict

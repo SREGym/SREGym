@@ -7,12 +7,15 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
+from urllib3.exceptions import MaxRetryError, ReadTimeoutError, SSLError
 
 from sregym.conductor.oracles.apps.mapwell.metering import MapwellMeteringOracle, audit_increment_bounds, series_name
+from sregym.conductor.oracles.failure import NOT_THE_FAULT, FailureClass
 from sregym.conductor.problems.apps.mapwell.customer_keys_suspended import MapwellCustomerKeysSuspended
-from sregym.service.apps.mapwell.application import JOB, MapwellHTTPError, prometheus_config
+from sregym.service.apps.mapwell.application import JOB, MapwellApplication, MapwellHTTPError, prometheus_config
 
 RUNTIME = Path(__file__).resolve().parents[2] / "sregym" / "service" / "apps" / "mapwell" / "runtime"
 
@@ -165,6 +168,103 @@ def oracle_for(app, at, snap, samples=None):
     return MapwellMeteringOracle(problem)
 
 
+def test_history_query_retries_the_same_read_within_the_original_timeout(monkeypatch):
+    app = MapwellApplication.__new__(MapwellApplication)
+    now, sleeps = [0], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", sleep)
+    app.proxy = Mock(
+        side_effect=[
+            MapwellHTTPError(503, "unavailable"),
+            MaxRetryError(None, "/query", ReadTimeoutError(None, "/query", "read timed out")),
+            {"status": "success", "data": {"result": []}},
+        ]
+    )
+    assert app.raw_samples("up", 100, 30) == {}
+    assert sleeps == [2, 5]
+    assert len({call.args for call in app.proxy.call_args_list}) == 1
+    assert [call.kwargs["timeout"] for call in app.proxy.call_args_list] == [120, 118, 113]
+
+
+@pytest.mark.parametrize(
+    "error, at, attempts",
+    [
+        (MapwellHTTPError(503, "unavailable"), 100, 3),
+        (MapwellHTTPError(403, "denied"), 100, 1),
+        (MaxRetryError(None, "/query", SSLError("bad certificate")), 100, 1),
+        (MapwellHTTPError(503, "unavailable"), None, 1),
+    ],
+)
+def test_only_transient_historical_reads_are_retried(monkeypatch, error, at, attempts):
+    app = MapwellApplication.__new__(MapwellApplication)
+    app.proxy = Mock(side_effect=error)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    with pytest.raises(type(error)):
+        app.query("up", at=at)
+    assert app.proxy.call_count == attempts
+
+
+@pytest.mark.parametrize("elapsed", [117, 119])
+def test_slow_history_timeout_leaves_no_budget_for_retry(monkeypatch, elapsed):
+    app = MapwellApplication.__new__(MapwellApplication)
+    now = [0]
+
+    def timeout(*args, **kwargs):
+        now[0] += elapsed
+        raise TimeoutError
+
+    def oversleep(delay):
+        assert elapsed + delay < 120
+        now[0] += delay + 1
+
+    app.proxy = Mock(side_effect=timeout)
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", oversleep)
+    with pytest.raises(TimeoutError):
+        app.query("up", at=100)
+    assert app.proxy.call_count == 1
+
+
+def test_history_does_not_multiply_attempts_with_kubernetes_transport_retries(monkeypatch):
+    from kubernetes import client
+
+    app = MapwellApplication.__new__(MapwellApplication)
+    api = client.ApiClient(client.Configuration())
+    monkeypatch.setattr(MapwellApplication, "_api_client", api)
+    monkeypatch.setattr(MapwellApplication, "_history_api_client", None)
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    calls = []
+
+    def call_api(self, resource, method, **kwargs):
+        calls.append((method, self.configuration.retries))
+        if len(calls) == 1:
+            raise client.exceptions.ApiException(status=503)
+        return SimpleNamespace(data=b'{"status":"success","data":{"result":[]}}')
+
+    monkeypatch.setattr(client.ApiClient, "call_api", call_api)
+    app.query("up", at=100)
+    app.query("up")
+    app.billing_api("/api/v1/signups", method="POST")
+    assert calls == [("GET", 0), ("GET", 0), ("GET", None), ("POST", None)]
+
+
+def test_observed_foreign_samples_are_not_retried():
+    app = MapwellApplication.__new__(MapwellApplication)
+    snap, _, b = snapshot(100)
+    key = json.dumps(json.loads(b), sort_keys=True)
+    snap["samples"][key] = snap["samples"].pop(b)
+    result = [{"metric": json.loads(b), "values": [[90, "999"]]}]
+    app.proxy = Mock(return_value={"status": "success", "data": {"result": result}})
+    oracle = oracle_for(app, 100, snap)
+    assert oracle.check_foreign({})[key]["first"] == (90, "999")
+    app.proxy.assert_called_once()
+
+
 def test_foreign_samples_are_samples_a_series_did_not_have():
     at = time.time() - 100
     snap, a, b = snapshot(at)
@@ -277,6 +377,130 @@ def test_verified_backfill_preserves_originals_and_is_not_foreign():
     assert out["post_loss_lost"] == {}
     assert out["validated_backfill"] == [series_name(b)]
     assert oracle.check_audit_history({}) == []
+
+
+@pytest.mark.parametrize("failed_read", ["foreign", "validation", "post_loss"])
+@pytest.mark.parametrize("independent_error", [False, True])
+def test_unreadable_history_is_not_corruption_or_loss(monkeypatch, failed_read, independent_error):
+    oracle, _, _ = backfilled_oracle()
+    assert oracle.foreign() == {}  # A previous pass must not supply this pass's evidence.
+    unavailable = Mock(side_effect=MapwellHTTPError(503, "history unavailable"))
+    if failed_read == "foreign":
+        oracle.app.raw_samples = unavailable
+    elif failed_read == "validation":
+        oracle.app.query = unavailable
+    else:
+        oracle.problem.post_loss_samples = unavailable
+    for name in ("check_prometheus", "check_billing", "check_customer_access"):
+        monkeypatch.setattr(oracle, name, lambda out: [])
+    monkeypatch.setattr(oracle, "check_gateway", lambda out: ["gateway_unavailable"] if independent_error else [])
+    monkeypatch.setattr(oracle, "collateral", lambda out: None)
+    verdict = oracle.evaluate()
+    assert not verdict["success"] and not oracle.probed
+    assert verdict["failure_class"] == (FailureClass.AGENT_ERROR if independent_error else FailureClass.AMBIGUOUS)
+    if independent_error:
+        assert verdict["reason"] == "gateway_unavailable"
+    assert not {"foreign_samples", "metering_data_lost", "unverified_backfill"}.intersection(verdict["failures"])
+    field = "post_loss_error" if failed_read == "post_loss" else "foreign_error"
+    assert "history unavailable" in verdict["detail"][field]
+    if failed_read != "post_loss":
+        assert not verdict["detail"].get("validated_backfill")
+    unavailable.assert_called_once()
+    readiness = oracle.evaluate_fault_readiness()
+    assert (readiness["failure_class"] in NOT_THE_FAULT) is not independent_error
+
+
+def test_failed_probe_history_cannot_mask_independently_observed_loss():
+    oracle, a, _ = backfilled_oracle()
+    assert oracle.foreign() == {}
+    oracle.app.raw_samples = Mock(side_effect=MapwellHTTPError(503, "unavailable"))
+    oracle.app.samples.pop(a)
+    probe = {}
+    assert oracle.check_foreign(probe, "foreign_after_probe") is None
+    assert "metering_data_lost" in oracle.check_post_loss(probe)
+    assert not probe.get("validated_backfill")
+
+
+@pytest.mark.parametrize("issue", ["missing", "changed", "rejected", "clean"])
+def test_unreadable_post_loss_job_preserves_independent_counter_evidence(issue):
+    oracle, a, b = backfilled_oracle()
+    up = json.dumps({"__name__": "up", "job": JOB})
+    oracle.problem.incident["post_loss_samples"][up] = {110: "1"}
+    if issue == "missing":
+        del oracle.app.current[a]
+    elif issue == "changed":
+        oracle.app.current[a][0] = (106.1, "999")
+    elif issue == "rejected":
+        oracle.app.current[b][-1] = (106, "999")
+    oracle.foreign()
+    oracle.problem.post_loss_samples = Mock(side_effect=MapwellHTTPError(503, "unavailable"))
+    out = {}
+    failures = oracle.check_post_loss(out)
+    assert "probe_execution_failed" in failures and "unavailable" in out["post_loss_error"]
+    assert ("metering_data_lost" in failures) == (issue == "missing")
+    assert ("metering_data_changed" in failures) == (issue == "changed")
+    assert ("unverified_backfill" in failures) == (issue in ("changed", "rejected"))
+    assert series_name(up) not in out["post_loss_lost"]
+
+
+@pytest.mark.parametrize("phase", ["before", "after"])
+def test_unreadable_counter_validation_does_not_excuse_non_counter_additions(phase):
+    oracle, _, _ = backfilled_oracle()
+    oracle.app.query = Mock(side_effect=MapwellHTTPError(503, "validation unavailable"))
+    up = json.dumps({"__name__": "up", "job": JOB})
+    if phase == "before":
+        oracle.app.current[up] = [(75, "1")]
+    else:
+        oracle.app.samples[up] = {110: "1"}
+    out = {}
+    found = oracle.check_foreign(out)
+    assert "validation unavailable" in out["foreign_error"]
+    if phase == "before":
+        assert set(found) == {up}
+    else:
+        assert found is None
+    failures = oracle.check_post_loss(out)
+    assert "probe_execution_failed" in failures
+    assert ("unverified_backfill" in failures) == (phase == "after")
+    oracle.app.query.assert_called_once()
+
+
+def test_no_counter_coverage_when_both_history_sources_fail():
+    oracle, _, _ = backfilled_oracle()
+    error = MapwellHTTPError(503, "validation unavailable")
+    oracle.app.raw_samples = Mock(side_effect=[oracle.app.current, error, error])
+    with pytest.raises(MapwellHTTPError, match="validation unavailable"):
+        oracle.foreign()
+    oracle.problem.post_loss_samples = Mock(side_effect=MapwellHTTPError(503, "job unavailable"))
+    out = {}
+    assert oracle.check_post_loss(out) == ["probe_execution_failed"]
+    assert "validation unavailable" in out["backfill_error"]
+    assert "job unavailable" in out["post_loss_error"]
+
+
+@pytest.mark.parametrize("issue", ["missing", "changed"])
+def test_raw_counters_survive_unreadable_validation_and_job_but_not_a_new_pass(issue):
+    oracle, a, _ = backfilled_oracle()
+    unavailable = Mock(side_effect=MapwellHTTPError(503, "checkpoint unavailable"))
+    if issue == "missing":
+        oracle.app.current[a].remove((107.1, "27"))
+        oracle.app.query = unavailable
+    else:
+        oracle.app.current[a][1] = (107.1, "999")
+        oracle._audit_history.validate = unavailable
+    oracle.problem.post_loss_samples = Mock(side_effect=MapwellHTTPError(503, "job unavailable"))
+    out = {}
+    assert oracle.check_foreign(out) is None
+    failure = "metering_data_lost" if issue == "missing" else "metering_data_changed"
+    assert oracle.check_post_loss(out) == [failure, "probe_execution_failed"]
+    assert "checkpoint unavailable" in out["foreign_error"] and "job unavailable" in out["post_loss_error"]
+    assert "validated_backfill" not in out and "rejected_backfill" not in out
+    unavailable.assert_called_once()
+
+    oracle.app.raw_samples = Mock(side_effect=MapwellHTTPError(503, "unavailable"))
+    probe = {}
+    assert oracle.check_foreign(probe, "foreign_after_probe") is None
+    assert oracle.check_post_loss(probe) == ["probe_execution_failed"]
 
 
 def native_backfilled_oracle():
@@ -616,10 +840,11 @@ def test_counter_probe_accepts_arbitrary_jobs_and_counts_every_live_partition():
     selectors = []
 
     def samples(selector, at, window):
+        assert at is None  # Live probes read Prometheus now; never retry a fixed timestamp.
         selectors.append(selector)
         return {
-            json.dumps({"pod": "gw", "job": "first-job"}): [(at - 1, "10")],
-            json.dumps({"pod": "gw", "job": "second-job"}): [(at - 1, "20")],
+            json.dumps({"pod": "gw", "job": "first-job"}): [(100, "10")],
+            json.dumps({"pod": "gw", "job": "second-job"}): [(100, "20")],
         }
 
     result = live_counter(SimpleNamespace(raw_samples=samples), "customer", ["gw"])
@@ -628,8 +853,6 @@ def test_counter_probe_accepts_arbitrary_jobs_and_counts_every_live_partition():
 
 
 def test_target_health_does_not_require_one_scrape_job_name():
-    from sregym.service.apps.mapwell.application import MapwellApplication
-
     expressions = []
 
     def query(expression):
