@@ -66,6 +66,34 @@ def test_judge_flags_errors_latency_and_throughput():
     assert not judge(slo, [healthy, stats, healthy, stats, healthy, healthy]).healthy
 
 
+def round_stats(violating=False):
+    return RoundStats(time=0, requests=3000, duration_s=30, p99_ms=10, non2xx=1500 if violating else 0)
+
+
+def test_a_window_that_ends_violating_is_not_healthy():
+    """A fault that recurs inside the final round must not be forgiven as noise."""
+    policy = SLO(target_rps=100)
+    healthy, broken = round_stats(), round_stats(violating=True)
+    assert judge(policy, [healthy] * 8 + [broken]).violating == 1
+    assert not judge(policy, [healthy] * 8 + [broken]).healthy
+    assert not judge(policy, [broken]).healthy
+    # An isolated bad round that the window recovered from stays tolerated.
+    assert judge(policy, [healthy] * 4 + [broken] + [healthy] * 4).healthy
+    assert judge(policy, [broken] + [healthy] * 8).healthy
+
+
+def test_recurrence_in_the_last_round_fails_a_timed_grading_window():
+    """The sustained window exists to catch a repair the fault undoes on a timer."""
+    policy = SLO(target_rps=100)
+    times = [31.0 * i for i in range(9)]
+    rounds = [RoundStats(time=t, requests=3000, duration_s=30, p99_ms=10) for t in times]
+    rounds[-1].non2xx = 1500
+    window = MeasurementWindow(rounds, 0, 279, 31, 279)
+    verdict = judge(policy, window)
+    assert verdict.measurement_complete and verdict.coverage["complete"]
+    assert verdict.violating == 1 and not verdict.healthy
+
+
 def test_incomplete_round_is_ignored():
     assert parse_round(entry("Running 30s test @ http://x")) is None
 
@@ -203,6 +231,35 @@ def test_absolute_error_budget_boundary(errors, expected):
         entry(ROUND.replace("2990 requests", "1000 requests").replace("290", str(errors)).replace("1.20s", "20.00ms"))
     )
     assert any(v.startswith("error_ratio") for v in SLO(target_rps=30).violations(stats)) is expected
+
+
+def prometheus(monkeypatch, returncode, stdout):
+    import subprocess
+
+    from sregym.chaos import telemetry
+
+    monkeypatch.setattr(
+        telemetry.subprocess,
+        "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, returncode, stdout, ""),
+    )
+    signals = telemetry.Signals("app")
+    signals.capture_baseline()
+    return signals.changes()
+
+
+def test_unreachable_telemetry_is_not_reported_as_a_quiet_application(monkeypatch):
+    changes = prometheus(monkeypatch, 1, "")
+    assert changes["telemetry_unavailable"] == ["cpu", "logs"]
+    assert changes["log_surges"] == {} and changes["cpu_surges"] == {}
+
+
+def test_an_answered_query_with_no_results_is_available(monkeypatch):
+    import json
+
+    changes = prometheus(monkeypatch, 0, json.dumps({"status": "success", "data": {"result": []}}))
+    assert changes["telemetry_unavailable"] == []
+    assert changes["log_surges"] == {} and changes["cpu_surges"] == {}
 
 
 def test_log_surges():

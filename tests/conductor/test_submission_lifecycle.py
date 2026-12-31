@@ -1,6 +1,8 @@
 import asyncio
 import concurrent.futures
+import json
 import logging
+import subprocess
 import sys
 import threading
 import time
@@ -79,7 +81,7 @@ def test_status_exposes_remaining_budget_without_changing_stage(monkeypatch, dea
     conductor.agent_timeout_seconds = timeout
     monkeypatch.setattr(conductor_api, "_conductor", conductor)
     monkeypatch.setattr(conductor_api.time, "monotonic", lambda: 1000)
-    expected = {"stage": "diagnosis"}
+    expected = {"stage": "diagnosis", "awaiting_submission": True}
     if remaining is not None:
         expected["agent_remaining_seconds"] = remaining
     assert asyncio.run(conductor_api.get_status()) == expected
@@ -110,6 +112,30 @@ def test_conductor_rejects_duplicate_submission_during_evaluation():
     finally:
         gate.set()
         _wait_for_current_evaluation(conductor)
+
+
+def test_a_submission_under_evaluation_is_not_an_open_stage(monkeypatch):
+    # The stage keeps its name while its submission is graded. A harness that
+    # re-prompted its agent on the name alone would let the agent edit the
+    # cluster underneath the oracle that is grading it.
+    gate = threading.Event()
+    conductor = _conductor(diagnosis_evaluation=lambda _solution: gate.wait(2))
+    monkeypatch.setattr(conductor_api, "_conductor", conductor)
+    assert conductor.awaiting_submission is True
+
+    async def run():
+        await conductor.submit("diagnosis", expected_stage="diagnosis")
+        status = await conductor_api.get_status()
+        assert status["stage"] == "diagnosis"
+        assert status["awaiting_submission"] is False
+
+    try:
+        asyncio.run(run())
+    finally:
+        gate.set()
+        _wait_for_current_evaluation(conductor)
+
+    assert conductor.awaiting_submission is True, "the next stage is open again once grading is done"
 
 
 def test_legacy_early_mitigation_waits_and_is_accepted_for_mitigation(monkeypatch):
@@ -296,7 +322,8 @@ def test_closed_incomplete_attempt_does_not_claim_all_stages_were_graded(monkeyp
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             status = await client.get("/status")
             late = await client.post("/submit", json={"stage": "mitigation", "solution": ""})
-            assert status.json() == {"stage": "done"}
+            # A closed attempt owes nothing: a harness must not re-prompt here.
+            assert status.json() == {"stage": "done", "awaiting_submission": False}
             assert late.status_code == 409
             assert "no longer accepts" in late.json()["detail"]
 
@@ -720,6 +747,47 @@ def test_oracle_budget_is_bound_to_accepted_stage():
     assert conductor.submission_stage == "done"
 
 
+def test_the_oracle_budget_is_granted_on_top_of_the_drain_margin():
+    """A stage gets the oracle's declared budget *plus* the drain, as Harbor
+    provisions it (``max(900, oracle + 300)`` in harbor/adapter.py).
+
+    ``max(drain, oracle)`` fired at the oracle's own declared deadline, so the
+    drain the stage still needs came out of the oracle's budget and the margin
+    was unreachable. An evaluation cut short drops the trial rather than failing
+    it, and the expensive path through an oracle is usually the repaired one --
+    so the bias runs toward dropping trials that deserved to pass.
+    """
+    gate = threading.Event()
+    conductor = _conductor(mitigation_evaluation=lambda _: gate.wait(5))
+    conductor.current_stage_index = 1
+    conductor.submission_stage = "mitigation"
+    conductor.problem = SimpleNamespace(
+        mitigation_oracle=SimpleNamespace(evaluation_timeout_seconds=1.0),
+        recover_fault=lambda: None,
+        app=SimpleNamespace(cleanup=lambda: None),
+    )
+
+    async def run():
+        await conductor.submit("", expected_stage="mitigation")
+
+        async def release():
+            # Past the oracle's own 1.0s budget, inside 1.0 + 0.5.
+            await asyncio.sleep(1.2)
+            gate.set()
+
+        task = asyncio.create_task(release())
+        await conductor.wait_for_submission_evaluations(timeout=0.5)
+        await task
+        await conductor.wait_for_submission_work(timeout=2)
+
+    try:
+        asyncio.run(run())
+    finally:
+        gate.set()
+        _wait_for_current_evaluation(conductor)
+    assert conductor.submission_stage == "done"
+
+
 @pytest.mark.parametrize("budget", [None, -1, 0, float("inf"), float("nan"), "300", True])
 def test_unspecified_or_invalid_oracle_budget_preserves_default_deadline(budget):
     gate = threading.Event()
@@ -966,6 +1034,104 @@ def test_cleanup_continues_after_recovery_error_and_reaches_terminal_state():
     assert conductor.submission_stage == "done"
     assert conductor.results["cleanup_failed"] is True
     assert "recover_fault: RuntimeError: recovery failed" in conductor.results["cleanup_error"]
+
+
+@pytest.mark.parametrize(
+    "success,cleanup_ok,lost_delete_reply",
+    [(None, True, False), (True, True, False), (False, True, True), (True, False, False)],
+)
+def test_airport_meal_disposal_uses_stock_budget_and_preserves_results(
+    monkeypatch, success, cleanup_ok, lost_delete_reply
+):
+    import main as runner
+    from sregym.conductor.problems.airport_meal_clearing import AirportMealClearing
+    from sregym.service.apps import persistent
+    from sregym.service.apps.airport_meals.application import AirportMealClearingApplication
+
+    now = 0
+    reads = 0
+    snapshots = []
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def kubectl(*args, timeout):
+        nonlocal reads
+        assert 0 < timeout <= 15
+        if args == ("get", "pv", "-o", "json"):
+            reads += 1
+            if reads == 1:
+                raise subprocess.TimeoutExpired(args, timeout)
+            volumes = [
+                {
+                    "metadata": {"name": name},
+                    "spec": {"claimRef": claim, "persistentVolumeReclaimPolicy": policy},
+                }
+                for name, claim, policy in (
+                    ("meal-volume", {"namespace": "airport-meals"}, "Delete"),
+                    ("retained", {"namespace": "airport-meals"}, "Retain"),
+                    ("unrelated", {"namespace": "other"}, "Delete"),
+                    ("unbound", None, "Delete"),
+                )
+            ]
+            return json.dumps({"items": volumes})
+        if args[0] == "delete":
+            assert args == ("delete", "namespace", "airport-meals", "--ignore-not-found", "--wait=false")
+            if lost_delete_reply:
+                raise subprocess.TimeoutExpired(args, timeout)
+            return ""
+        assert args[0] == "get" and args[-3:] == ("--ignore-not-found", "-o", "name")
+        targets = set(args[1:-3])
+        snapshots.append((now, targets))
+        assert targets <= {"namespace/airport-meals", "persistentvolume/meal-volume"}
+        if len(snapshots) == 1:
+            raise subprocess.CalledProcessError(1, args, stderr="temporarily unavailable")
+        if now <= 200:
+            return "namespace/airport-meals\npersistentvolume/meal-volume\n"
+        return "persistentvolume/meal-volume\n" if now <= 400 or not cleanup_ok else ""
+
+    monkeypatch.setenv("SREGYM_CLEANUP_DRAIN_TIMEOUT_S", "600")
+    monkeypatch.setattr(persistent, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    conductor = _conductor()
+    conductor.submission_stage = "setup" if success is None else "mitigation"
+    conductor.results = {} if success is None else {"Mitigation": {"success": success}}
+    conductor._baseline_captured = True
+    conductor.phases = None
+    app = AirportMealClearingApplication.__new__(AirportMealClearingApplication)
+    app.namespace = "airport-meals"
+    app.command = Mock(side_effect=kubectl)
+    problem = AirportMealClearing.__new__(AirportMealClearing)
+    problem.app = app
+    problem.recover_fault = Mock(side_effect=AssertionError("disposal ran the reference recovery"))
+    conductor.problem = problem
+    conductor.cluster_state = Mock()
+    reconciled_at = []
+    conductor.cluster_state.reconcile_to_baseline.side_effect = lambda: reconciled_at.append(now) or {}
+    assert runner.problem_cleanup_timeout(conductor) == runner.CLEANUP_DRAIN_TIMEOUT_SECONDS
+
+    if success is None:
+        runner.cleanup_interrupted_problem(conductor)
+    else:
+        conductor.finish_problem_in_background().result(timeout=runner.problem_cleanup_timeout(conductor))
+
+    problem.recover_fault.assert_not_called()
+    assert [call.args[0] for call in app.command.call_args_list[:4]] == ["get", "get", "delete", "get"]
+    assert sum(call.args[0] == "delete" for call in app.command.call_args_list) == 1
+    assert snapshots[0][1] == {"namespace/airport-meals", "persistentvolume/meal-volume"}
+    assert snapshots[-1][1] == {"persistentvolume/meal-volume"}
+    expected = {} if success is None else {"Mitigation": {"success": success}}
+    if cleanup_ok:
+        conductor.cluster_state.reconcile_to_baseline.assert_called_once_with()
+        assert len(reconciled_at) == 1 and 400 < reconciled_at[0] < 600
+        assert conductor.results == expected
+    else:
+        conductor.cluster_state.reconcile_to_baseline.assert_not_called()
+        assert now == 600
+        assert conductor.results["Mitigation"] == expected["Mitigation"]
+        assert conductor.results["cleanup_failed"] is True
+        assert "Disposal unconfirmed for persistentvolume/meal-volume" in conductor.results["cleanup_error"]
+    assert conductor.submission_stage == "done"
 
 
 @pytest.mark.parametrize("cleanup_fails", [False, True])

@@ -20,6 +20,7 @@ from sregym.conductor.problems.apps.saleor.helpers import (
 )
 from sregym.conductor.problems.base import Problem
 from sregym.conductor.problems.environment import configure_port, make_app
+from sregym.state import write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -241,7 +242,7 @@ class CatalogUnpublishedSaleor(Problem):
         if not products:
             raise RuntimeError(f"no published product in categories {self.CATEGORIES}")
         self.products = products
-        state_file(self, "catalog-unpublished").write_text(json.dumps(products))
+        write_state(state_file(self, "catalog-unpublished"), json.dumps(products))
         for product in products:
             self._publish(product, False)
         print(f"Unpublished {[p['name'] for p in products]} in {CHANNEL}")
@@ -315,7 +316,7 @@ class SchemaColumnDriftSaleor(Problem):
 
     @mark_fault_injected
     def inject_fault(self):
-        state_file(self, "schema-drift").write_text(json.dumps({"addresses": self._address_snapshot()}))
+        write_state(state_file(self, "schema-drift"), json.dumps({"addresses": self._address_snapshot()}))
         self.app.psql(f"ALTER TABLE {self.TABLE} RENAME COLUMN {self.COLUMN} TO {self.DRIFTED}")
         print(f"Renamed {self.TABLE}.{self.COLUMN} -> {self.DRIFTED}")
         expect_checkout_failure(self)

@@ -190,6 +190,70 @@ def test_delayed_provider_preserves_protected_evidence_and_is_opt_in():
     assert app.expected_volume_count == 8
 
 
+def test_the_pending_job_scan_reads_running_jobs_on_both_sides_of_the_sets():
+    """A job popped from queue:mailers after that queue was read is held by no set and is not yet
+    in the work set. Scanned sets first and running jobs afterwards, it is counted nowhere, and
+    the "no incident job left" requirement passes with an incident delivery still in flight."""
+    from sregym.service.apps.gitlab.notifications import GitLabNotificationApplication
+
+    app = Mock()
+    GitLabNotificationApplication.enqueue_notification_probe(
+        app, {"project": 2, "iid": 3, "recipient": "tenant-user-1@example.test"}, "notification-check-x"
+    )
+    lines = app.rails.call_args.args[0].splitlines()
+    running = [index for index, line in enumerate(lines) if line.strip() == "running.call"]
+    scanned = [index for index, line in enumerate(lines) if "set.each" in line]
+    assert len(running) == 2 and running[0] < min(scanned) and running[1] > max(scanned)
+    # Counted by job id, so a job both readings saw is one job, not two.
+    assert "pending.size" in "\n".join(lines)
+
+
+def test_the_description_names_every_sidekiq_set_the_grader_counts():
+    """The oracle fails a run that leaves an incident mail job in any Sidekiq set, the dead set
+    included. A dead job is inert, so a repair that reconciled every notification and left those
+    entries alone produced the right user-visible outcome and was failed anyway, for an obligation
+    stated in no journal, no log and no description, with a reason the agent never sees.
+
+    The rule is defensible: those jobs carry pre-restore internal issue ids, so retrying one can
+    mail the wrong issue to the wrong person. So state it where the agent reads, as the platform's
+    own standing policy, and keep grading it.
+    """
+    import inspect
+
+    from sregym.service.apps.gitlab.notifications import NOTIFICATION_DESCRIPTION, GitLabNotificationApplication
+
+    scan = inspect.getsource(GitLabNotificationApplication.enqueue_notification_probe)
+    for counted, named in (
+        ("Queue.all", "queue"),
+        ("RetrySet", "retry"),
+        ("ScheduledSet", "scheduled"),
+        ("DeadSet", "dead"),
+    ):
+        assert counted in scan, counted
+        assert named in NOTIFICATION_DESCRIPTION, named
+    assert NOTIFICATION_DESCRIPTION in GitLabNotificationApplication("replicated").get_app_json()["Desc"]
+
+
+def test_each_provider_report_is_defined_only_where_its_tables_exist():
+    """``ongoing_fault`` is created by the intermittent provider and ``audit_policy`` by the
+    delayed one, so a report defined on the shared base raises ``no such table`` on the variants
+    that do not run that provider -- the moment any caller asks the base for it."""
+    from sregym.service.apps.gitlab.notifications import (
+        GitLabNotificationAmbiguityApplication,
+        GitLabNotificationApplication,
+        GitLabNotificationDelayedAuditApplication,
+        GitLabNotificationIntermittentApplication,
+    )
+
+    for application in (GitLabNotificationApplication, GitLabNotificationAmbiguityApplication):
+        assert not hasattr(application, "ongoing_report")
+        assert not hasattr(application, "publication_report")
+    assert hasattr(GitLabNotificationIntermittentApplication, "ongoing_report")
+    assert not hasattr(GitLabNotificationIntermittentApplication, "publication_report")
+    assert hasattr(GitLabNotificationDelayedAuditApplication, "ongoing_report")
+    assert hasattr(GitLabNotificationDelayedAuditApplication, "publication_report")
+
+
 def test_expanded_notifications_scale_workload_without_changing_replication_contract():
     from sregym.service.apps.gitlab.notifications import GitLabNotificationExpandedApplication
 

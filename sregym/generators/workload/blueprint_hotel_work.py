@@ -11,11 +11,14 @@ from sregym.generators.noise.impl.stress_injector import ChaosInjector
 from sregym.generators.workload.base import WorkloadEntry
 from sregym.generators.workload.stream import StreamWorkloadManager
 from sregym.paths import TARGET_MICROSERVICES
+from sregym.service.agent_visibility_policy import HIDDEN_WORKLOAD_NAMESPACE
 
 # The CPU stress trigger runs in the hidden khaos namespace so the agent sees
 # neither the DaemonSet nor its pod events. Being a DaemonSet, it still lands on
-# every node the application runs on.
-CPU_STRESS_NAMESPACE = "khaos"
+# every node the application runs on. The NetworkChaos experiment joins it
+# there: the Chaos Mesh controller is cluster-scoped, so an experiment picks its
+# targets by namespace selector rather than by living beside them.
+CPU_STRESS_NAMESPACE = HIDDEN_WORKLOAD_NAMESPACE
 CPU_STRESS_DAEMONSET_NAME = "cpu-stress-daemon"
 
 # Mimicked the Wrk2 class
@@ -322,7 +325,7 @@ class BHotelWrkWorkloadManager(StreamWorkloadManager):
                 "kind": "NetworkChaos",
                 "metadata": {
                     "name": network_experiment_name,
-                    "namespace": self.namespace,
+                    "namespace": HIDDEN_WORKLOAD_NAMESPACE,
                 },
                 "spec": {
                     "action": "delay",
@@ -340,6 +343,7 @@ class BHotelWrkWorkloadManager(StreamWorkloadManager):
             }
             # Retain the cleanup target even if a later API request fails.
             self.current_experiment_names = [network_experiment_name]
+            self._create_hidden_namespace()
             self.cpu_containment_injector.create_chaos_experiment(network_chaos, network_experiment_name)
 
             print(
@@ -356,16 +360,22 @@ class BHotelWrkWorkloadManager(StreamWorkloadManager):
         except Exception as e:
             logger.error(f"Error injecting chaos experiments: {e}")
 
-    def _deploy_cpu_stress_daemonset(self):
-        apps_v1 = client.AppsV1Api()
-        core_v1 = client.CoreV1Api()
-        daemonset_name = CPU_STRESS_DAEMONSET_NAME
-
+    @staticmethod
+    def _create_hidden_namespace():
+        """Both trigger resources live here, so it must exist before either is applied."""
         try:
-            core_v1.create_namespace(body=client.V1Namespace(metadata=client.V1ObjectMeta(name=CPU_STRESS_NAMESPACE)))
+            client.CoreV1Api().create_namespace(
+                body=client.V1Namespace(metadata=client.V1ObjectMeta(name=CPU_STRESS_NAMESPACE))
+            )
         except client.exceptions.ApiException as e:
             if e.status != 409:
                 raise
+
+    def _deploy_cpu_stress_daemonset(self):
+        apps_v1 = client.AppsV1Api()
+        daemonset_name = CPU_STRESS_DAEMONSET_NAME
+
+        self._create_hidden_namespace()
 
         try:
             apps_v1.delete_namespaced_daemon_set(

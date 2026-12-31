@@ -1,6 +1,9 @@
+import fnmatch
 import json
 import logging
+import re
 import shutil
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -9,10 +12,14 @@ import yaml
 from kubernetes.client.rest import ApiException
 
 from sregym.conductor import conductor as conductor_module
-from sregym.conductor.conductor import Conductor
+from sregym.conductor.conductor import Conductor, ConductorConfig
 from sregym.service import helm as helm_module
 from sregym.service.cluster_state import ClusterBaseline, ClusterStateManager
 from sregym.service.helm import Helm
+from sregym.service.internet_policy import InternetPolicy
+from sregym.service.kubernetes_access_policy import daemon_set_baseline
+
+VENDORED_CHART_ROOT = Path(__file__).resolve().parents[1] / "sregym"
 
 
 @pytest.fixture
@@ -125,6 +132,36 @@ def startup(conductor, monkeypatch):
     monkeypatch.setattr(conductor_module, "is_svelte", lambda: False)
     monkeypatch.setattr(conductor_module.time, "sleep", MagicMock())
     return conductor
+
+
+@pytest.mark.parametrize("mode", ["open", "filtered"])
+def test_fault_network_isolation_scopes_the_repair_to_its_own_trial(startup, mode):
+    startup.config = ConductorConfig(internet_policy=InternetPolicy.from_mode(mode))
+    startup.prometheus.deploy.side_effect = None
+    startup.jaeger = startup.otel_collector = startup.loki = MagicMock()
+    startup.k8s_proxy = MagicMock()
+    startup.mcp_server = MagicMock()
+    startup.mcp_server.deploy.side_effect = ObserverSetupReached
+    original = {
+        "metadata": {"uid": "stock"},
+        "spec": {"template": {"spec": {"containers": [{"name": "kube-proxy", "image": "stock"}]}}},
+    }
+    startup.kubectl.exec_command_checked.return_value = json.dumps(original)
+    imbalance = SimpleNamespace(faulty_daemon_set=("kube-system", "kube-proxy"))
+    for problem, expected in [
+        (SimpleNamespace(), ""),
+        (imbalance, daemon_set_baseline(original)),
+        (SimpleNamespace(), ""),
+    ]:
+        startup.problem = problem
+        with pytest.raises(ObserverSetupReached):
+            startup.deploy_app()
+        assert startup.k8s_proxy.kube_proxy_baseline == expected
+        assert startup.mcp_server.kube_proxy_baseline == expected
+        assert startup.config.restrict_network_access is (mode == "filtered")
+    reads = [c for c in startup.kubectl.exec_command_checked.call_args_list if "daemonsets/kube-proxy" in c.args[0]]
+    assert len(reads) == 1
+    assert reads[0].args == ("kubectl get --raw /apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy",)
 
 
 @pytest.mark.parametrize("svelte", [False, True])
@@ -484,6 +521,23 @@ def test_failed_dependency_update_stops_before_install(monkeypatch, chart):
     assert "partial update" in str(error.value)
     assert "repository failed" in str(error.value)
     popen.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "chart_file",
+    [path for path in VENDORED_CHART_ROOT.rglob("Chart.yaml") if path.parent.parent.name != "charts"],
+    ids=lambda path: str(path.parent.relative_to(VENDORED_CHART_ROOT)),
+)
+def test_vendored_subcharts_satisfy_their_pins(chart_file):
+    # A pin the vendored copy misses sends every deploy to the chart repository.
+    dependencies = (yaml.safe_load(chart_file.read_text()) or {}).get("dependencies", [])
+    for dependency in dependencies:
+        vendored = chart_file.parent / "charts" / dependency["name"] / "Chart.yaml"
+        assert vendored.exists(), f"{dependency['name']} is not vendored next to {chart_file}"
+        pin = str(dependency.get("version", "*"))
+        assert re.fullmatch(r"[0-9.*]+", pin), f"extend this check for the version range {pin!r}"
+        version = yaml.safe_load(vendored.read_text())["version"]
+        assert fnmatch.fnmatchcase(version, pin), f"{dependency['name']} {version} does not satisfy {pin}"
 
 
 @pytest.mark.skipif(shutil.which("helm") is None, reason="Helm CLI is not installed")

@@ -2,7 +2,13 @@ from copy import deepcopy
 
 import pytest
 
-from sregym.service.kubernetes_access_policy import apply_json_patch, workload_adds_network_access
+from sregym.service.kubernetes_access_policy import apply_json_patch, daemon_set_baseline, workload_adds_network_access
+
+
+@pytest.mark.parametrize("uid,containers", [("", [{"name": "proxy"}]), ("uid", [])])
+def test_fault_isolation_refuses_an_incomplete_repair_baseline(uid, containers):
+    with pytest.raises(ValueError, match="Incomplete DaemonSet"):
+        daemon_set_baseline({"metadata": {"uid": uid}, "spec": {"template": {"spec": {"containers": containers}}}})
 
 
 def workload(resource, spec):
@@ -18,6 +24,10 @@ def workload(resource, spec):
     [
         {"hostNetwork": True},
         {"hostPID": True},
+        {"hostIPC": True},
+        {"containers": [{"name": "network", "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}}]},
+        {"initContainers": [{"name": "setup", "securityContext": {"capabilities": {"add": ["SYS_ADMIN"]}}}]},
+        {"ephemeralContainers": [{"name": "probe", "securityContext": {"capabilities": {"add": ["ALL"]}}}]},
         {"containers": [{"name": "network", "securityContext": {"privileged": True}}]},
         {"initContainers": [{"name": "network", "securityContext": {"privileged": True}}]},
         {"volumes": [{"name": "host", "hostPath": {"path": "/lib/modules", "type": "Directory"}}]},

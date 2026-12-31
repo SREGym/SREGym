@@ -118,14 +118,15 @@ def test_social_network_tls_lookup_keeps_existing_secret():
 )
 def test_mcp_lookup_ignores_expected_absence(output, expected):
     command = "kubectl get deployment mcp-server -n sregym --ignore-not-found -o json"
-    fake = _FakeKubeCtl({command: output})
+    fake = Mock()
+    fake.exec_command_checked.return_value = output
     server = object.__new__(MCPServer)
     server.service_name = "mcp-server"
     server.namespace = "sregym"
     server.kubectl = fake
 
-    assert server._is_running() is expected
-    assert fake.commands == [command]
+    assert (server._existing_deployment() is not None) is expected
+    fake.exec_command_checked.assert_called_once_with(command, timeout=30)
 
 
 def test_missing_helm_release_is_a_debug_noop(monkeypatch, caplog):

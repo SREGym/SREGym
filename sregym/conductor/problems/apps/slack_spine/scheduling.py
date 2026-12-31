@@ -157,11 +157,14 @@ class TaintNoTolerationSlack(TaintNoToleration):
             ),
             oracle_factory=MitigationOracle,
         )
-        self.faulty_nodes = self._pick_all_nodes()
+        # Listed at injection, not construction, so the Harbor task generator can
+        # build this problem without a cluster (as the base problem does).
+        self.faulty_nodes: list[str] = []
         self.injector = VirtualizationFaultInjector(namespace=self.namespace)
 
     @mark_fault_injected
     def inject_fault(self):
+        self.faulty_nodes = self._pick_all_nodes()
         print(f"Injecting Fault to Service {self.faulty_service} on Nodes {self.faulty_nodes}")
         for node in self.faulty_nodes:
             self.kubectl.exec_command_checked(f"kubectl taint node {node} sre-fault=blocked:NoSchedule --overwrite")
@@ -185,7 +188,8 @@ class TaintNoTolerationSlack(TaintNoToleration):
     @mark_fault_injected
     def recover_fault(self):
         print("Fault Recovery")
-        for node in self.faulty_nodes:
+        # A recovery that did not inject in this process has no list of its own.
+        for node in self.faulty_nodes or self._pick_all_nodes():
             self.kubectl.exec_command(f"kubectl taint node {node} sre-fault=blocked:NoSchedule-")
         self.kubectl.exec_command("kubectl delete pods --field-selector=status.phase=Pending --all-namespaces")
         patch = json.dumps([{"op": "remove", "path": "/spec/template/spec/tolerations"}])

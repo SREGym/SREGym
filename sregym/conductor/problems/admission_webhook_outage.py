@@ -38,6 +38,7 @@ from sregym.service.apps.base import Application
 from sregym.service.apps.hotel_reservation import HotelReservation
 from sregym.service.apps.social_network import SocialNetwork
 from sregym.service.kubectl import KubeCtl
+from sregym.state import state_path, write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -107,7 +108,7 @@ class AdmissionWebhookOutage(Problem):
         self.mitigation_oracle = AdmissionWebhookOutageMitigationOracle(problem=self)
 
     def _webhook_state_path(self) -> Path:
-        return Path("/tmp") / f"webhook-state-{self.namespace}-{self.WEBHOOK_NAME}.json"
+        return state_path(f"webhook-state-{self.namespace}-{self.WEBHOOK_NAME}.json")
 
     @staticmethod
     def _strip_runtime_metadata(configuration: dict) -> dict:
@@ -124,9 +125,9 @@ class AdmissionWebhookOutage(Problem):
         return configuration
 
     def _capture_webhook_baseline(self) -> Path:
-        state_path = self._webhook_state_path()
-        if state_path.exists():
-            return state_path
+        saved = self._webhook_state_path()
+        if saved.exists():
+            return saved
 
         try:
             existing = self.admission_api.read_validating_webhook_configuration(name=self.WEBHOOK_NAME)
@@ -140,22 +141,22 @@ class AdmissionWebhookOutage(Problem):
                 "configuration": client.ApiClient().sanitize_for_serialization(existing),
             }
 
-        state_path.write_text(json.dumps(state, sort_keys=True))
-        return state_path
+        write_state(saved, json.dumps(state, sort_keys=True))
+        return saved
 
     def _restore_webhook_baseline(self) -> Path:
-        state_path = self._webhook_state_path()
-        if not state_path.exists():
-            raise RuntimeError(f"Saved webhook configuration is missing: {state_path}")
+        saved = self._webhook_state_path()
+        if not saved.exists():
+            raise RuntimeError(f"Saved webhook configuration is missing: {saved}")
 
-        state = json.loads(state_path.read_text())
+        state = json.loads(saved.read_text())
         if not state["existed"]:
             try:
                 self.admission_api.delete_validating_webhook_configuration(name=self.WEBHOOK_NAME)
             except ApiException as exc:
                 if exc.status != 404:
                     raise
-            return state_path
+            return saved
 
         baseline = self._strip_runtime_metadata(state["configuration"])
         try:
@@ -170,7 +171,7 @@ class AdmissionWebhookOutage(Problem):
                 name=self.WEBHOOK_NAME,
                 body=baseline,
             )
-        return state_path
+        return saved
 
     def _wait_for_target_ready(self) -> None:
         self.kubectl.exec_command(
@@ -265,8 +266,8 @@ class AdmissionWebhookOutage(Problem):
     @mark_fault_injected
     def recover_fault(self):
         print("== Fault Recovery ==")
-        state_path = self._restore_webhook_baseline()
+        saved = self._restore_webhook_baseline()
         self._wait_for_target_ready()
-        state_path.unlink()
+        saved.unlink()
         print(f"Restored the previous ValidatingWebhookConfiguration state for: {self.WEBHOOK_NAME}")
         print(f"Service: {self.faulty_service} | Namespace: {self.namespace}\n")

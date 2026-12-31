@@ -8,6 +8,7 @@ import shlex
 import shutil
 import threading
 import time
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,11 +40,13 @@ from sregym.paths import CLUSTER_BASELINE_STATE_FILE
 from sregym.phases import PhaseLedger
 from sregym.profile import is_svelte
 from sregym.service.apps.app_registry import AppRegistry
+from sregym.service.apps.persistent import PersistentNamespaceCleanupError
 from sregym.service.cluster_egress import ClusterEgressBoundary
 from sregym.service.cluster_state import ClusterStateManager
 from sregym.service.internet_policy import InternetPolicy
 from sregym.service.k8s_proxy import KubernetesAPIProxy
 from sregym.service.kubectl import WAIT_FOR_POD_READY_TIMEOUT, KubeCtl
+from sregym.service.kubernetes_access_policy import KUBE_PROXY_PATH, daemon_set_baseline
 from sregym.service.mcp_server import MCPServer
 from sregym.service.rollout import deployment_rollout_complete
 from sregym.service.telemetry.loki import Loki
@@ -55,6 +58,10 @@ from sregym.service.telemetry.prometheus import Prometheus
 ALL_STAGES = ("diagnosis", "mitigation")
 
 
+class StageSelectionError(ValueError):
+    """An explicit stage request rejected before deployment begins."""
+
+
 @dataclass
 class ConductorConfig:
     """Configuration for Conductor deployment options."""
@@ -64,6 +71,8 @@ class ConductorConfig:
     internet_policy: InternetPolicy = field(default_factory=InternetPolicy)
     k8s_proxy_listen_host: str = "127.0.0.1"
     k8s_proxy_listen_port: int = 16443
+    # Hostname written into the agent kubeconfig, e.g. a Compose service name.
+    k8s_proxy_advertise_host: str | None = None
     block_workload_creation: bool = False
     # Which stages this run should attempt. None means every stage the problem
     # supports, which is what an unset --stages leaves in place.
@@ -113,6 +122,7 @@ class Conductor:
             listen_port=self.config.k8s_proxy_listen_port,
             listen_host=self.config.k8s_proxy_listen_host,
             restrict_network_access=self.config.restrict_network_access,
+            advertise_host=self.config.k8s_proxy_advertise_host,
         )
         self._agent_kubeconfig_path: str | None = None
 
@@ -181,6 +191,11 @@ class Conductor:
         except BaseException:
             self.cluster_egress.stop()
             raise
+        # The proxy no longer announces what it hides, because the MCP server
+        # runs it where the agent can read its log. The Conductor's log is
+        # harness-side, so the detail belongs here instead.
+        self.logger.info(f"Proxy hides namespaces {sorted(self.k8s_proxy.hidden_namespaces)}")
+        self.logger.info(f"Proxy hides labels {self.k8s_proxy.hidden_labels}")
         self.logger.info(f"Agent kubeconfig generated at: {self._agent_kubeconfig_path}")
 
     def stop_k8s_proxy(self):
@@ -223,8 +238,7 @@ class Conductor:
             requested = list(self.config.stages)
             if not is_ordered_subset(requested, list(ALL_STAGES)):
                 msg = f"Requested stages {requested} must be a subset of {list(ALL_STAGES)}, in that order"
-                self.logger.error(msg)
-                raise ValueError(msg)
+                raise StageSelectionError(msg)
             self.logger.info(f"Stages requested for this run: {requested}")
             self.tasklist = requested
             return
@@ -298,6 +312,15 @@ class Conductor:
                 self.logger.warning(f"Unknown stage '{name}' in tasklist; skipping.")
                 continue
 
+            if name == "mitigation" and getattr(self.problem, "mitigation_requires_node_access", False) is True:
+                # Keep the oracle for validation and cleanup. Agent mitigation
+                # cannot rely on privileged node operations in either mode.
+                reason = f"Agent mitigation for {self.problem_id!r} requires node access blocked by the pod policy."
+                if explicitly_requested:
+                    raise StageSelectionError(f"{reason} Use --stages diagnosis to run diagnosis only.")
+                self.logger.warning("%s Skipping mitigation.", reason)
+                continue
+
             if getattr(self.problem, f"{name}_oracle", None):
                 self.stage_sequence.append(
                     {
@@ -311,8 +334,7 @@ class Conductor:
                 # Skipping quietly here would report a successful run that
                 # measured nothing at all.
                 msg = f"Stage {name!r} was requested for {self.problem_id!r}, but it has no {name}_oracle"
-                self.logger.error(msg)
-                raise ValueError(msg)
+                raise StageSelectionError(msg)
 
             self.logger.info(f"⏩ {name.capitalize()} oracle is not attached. Skipping {name}.")
 
@@ -366,6 +388,23 @@ class Conductor:
             problem.diagnosis_oracle.load_diagnosis_checkpoint()
             self.logger.info("Diagnosis checkpoint loaded after fault injection.")
 
+    def _report_oracle_crash(self, stage: str, exc: BaseException, verdict: dict) -> None:
+        """Put a crashed oracle where nobody reading the run can miss it.
+
+        A crash classifies as ``oracle_raised`` -> HARNESS_ERROR, and that is
+        correct: our code broke, so there is no verdict about the agent. It also
+        means the trial is excluded from scoring rather than charged, which is
+        the right policy and exactly the wrong thing to be quiet about -- a
+        dropped trial is invisible in a passes/attempts figure, so an oracle that
+        crashes on a state the agent can reach can run for a whole calibration
+        without anyone noticing. The oracles write their findings to stdout, so
+        this goes next to them rather than only into the logger.
+        """
+        rule = "=" * 72
+        print(f"\n{rule}\nSREGYM BUG: the {stage} oracle raised {type(exc).__name__}: {exc}")
+        print(f"This trial cannot be scored ({verdict.get('reason')}) and is reported as an error, not as a failure.")
+        print(f"{traceback.format_exc().rstrip()}\n{rule}\n")
+
     def _evaluate_diagnosis(self, solution):
         """Evaluation logic for diagnosis stage."""
         problem = self.current_problem
@@ -376,6 +415,7 @@ class Conductor:
         except Exception as e:
             self.logger.exception("Diagnosis oracle raised; recording as failure to avoid a stuck stage.")
             r = {**Oracle.fail_from_exception(e), "error": f"{type(e).__name__}: {e}"}
+            self._report_oracle_crash("diagnosis", e, r)
         r["submission"] = solution
         self.logger.info(
             f"[EVAL] Diagnosis {'Succeed' if r.get('success') else 'Failed'}\n "
@@ -389,11 +429,21 @@ class Conductor:
         # Currently mitigation_oracle.evaluate() does not take the agent solution directly.
         self.logger.info("Start Eval for Mitigation", extra={"sol": solution})
         try:
+            # The attempt is over before it is graded. A problem whose incident
+            # keeps a background thread running stops it here, so the oracle
+            # only measures: Harbor evaluates the same oracle as its pre-agent
+            # readiness gate, where stopping anything hands the agent a cluster
+            # the problem does not describe. Inside the try so a workload that
+            # will not drain is classified exactly as it was when the oracle
+            # stopped it itself. getattr as everywhere else here: tests and
+            # adapters pass stand-in problems that are not Problem subclasses.
+            getattr(problem, "end_attempt", lambda: None)()
             r = problem.mitigation_oracle.evaluate()
         except Exception as e:
             self.logger.exception("Mitigation oracle raised; recording as failure to avoid a stuck stage.")
             # Keep the existing top-level error field for result consumers.
             r = {**Oracle.fail_from_exception(e), "error": f"{type(e).__name__}: {e}"}
+            self._report_oracle_crash("mitigation", e, r)
         self.logger.info(
             f"[EVAL] Mitigation {'Succeed' if r.get('success') else 'Failed'}\n "
             f"TTM: {time.time() - self.execution_start_time}"
@@ -500,6 +550,17 @@ class Conductor:
             # After propagation, so a hook that waits for the fault to show up
             # on the agent's side overlaps the sleep instead of adding to it.
             await self._run_hook("after_fault_injection", fault_injected_at=injected_at)
+            # Snapshot the state the agent is handed, after any hook has run.
+            capture_agent_handover = getattr(self.problem, "capture_agent_handover", None)
+            if capture_agent_handover is not None:
+                with self._phase("capture_agent_handover"):
+                    capture_agent_handover()
+            # The one place the handover mark is taken: everything an oracle grades as the
+            # agent's doing happens after this call. A problem must not take it in inject_fault,
+            # which runs before the propagation window.
+            mitigation_oracle = getattr(self.problem, "mitigation_oracle", None)
+            if mitigation_oracle is not None:
+                mitigation_oracle.capture_handover()
 
         if start_index < len(self.stage_sequence):
             stage = self.stage_sequence[start_index]
@@ -536,6 +597,7 @@ class Conductor:
         problem = self.problem
         cleanup_generation = self._submission_generation if generation is None else generation
         cleanup_errors: list[str] = []
+        persistent_disposal_pending = False
 
         def cleanup_was_abandoned() -> bool:
             with self._submission_lock:
@@ -564,7 +626,7 @@ class Conductor:
             return
 
         # Recover fault using the captured problem reference
-        if problem:
+        if problem and getattr(problem, "recover_before_undeploy", True):
             self.logger.info("[CLEANUP] Recovering fault...")
             try:
                 problem.recover_fault()
@@ -585,12 +647,15 @@ class Conductor:
             except Exception as exc:
                 self.logger.exception("[CLEANUP] App cleanup failed")
                 cleanup_errors.append(f"app_cleanup: {type(exc).__name__}: {exc}")
+                persistent_disposal_pending = isinstance(exc, PersistentNamespaceCleanupError)
 
         if stop_late_cleanup():
             return
 
         # Reconcile cluster state to baseline
-        if self._baseline_captured:
+        if persistent_disposal_pending:
+            self.logger.warning("[CLEANUP] Skipping reconciliation while namespace and volume disposal is unconfirmed")
+        elif self._baseline_captured:
             self.logger.info("[CLEANUP] Reconciling cluster state to baseline...")
             try:
                 changes = self.cluster_state.reconcile_to_baseline()
@@ -750,14 +815,19 @@ class Conductor:
         self.app = self.problem.app
         self.detection_oracle = DetectionOracle(self.problem)
 
-        self.dependency_check(["kubectl", "helm", "docker"])
+        self.dependency_check(["kubectl", "helm"])
         self.logger.debug("Dependency check passed: kubectl, helm")
 
         self.logger.info(f"[Session Start] Problem ID: {self.problem_id}")
         self.logger.info(f"[STAGE] Start testing on problem: {self.problem_id}")
 
-        self.get_problem_stages()
-        self._build_stage_sequence()
+        try:
+            self.get_problem_stages()
+            self._build_stage_sequence()
+        except StageSelectionError:
+            # Interrupt cleanup must not recover a problem we never deployed.
+            self.problem = self.app = None
+            raise
         self._preflight_active_oracles()
 
         with self._phase("fix_kubernetes"):
@@ -1075,6 +1145,19 @@ class Conductor:
         with self._submission_lock:
             return self.submission_stage, self._evaluating, self._submission_generation
 
+    @property
+    def awaiting_submission(self) -> bool:
+        """Whether a submission for the open stage would be accepted right now.
+
+        The stage name alone does not say this: the stage keeps its name while
+        the submission that arrived for it is graded, and after the attempt has
+        been closed. A harness deciding whether to re-prompt its agent needs
+        the difference, or it re-prompts an agent whose work is already under
+        its oracle.
+        """
+        with self._submission_lock:
+            return bool(self._accepting_submissions and self.waiting_for_agent and not self._evaluating)
+
     def unregister_pending_submission(self, stage: str, generation: int) -> None:
         """Stop tracking an API request after it is accepted or rejected."""
         with self._submission_lock:
@@ -1130,7 +1213,16 @@ class Conductor:
                 observed_future = future
                 stage_timeout = timeout
                 if timeout is not None and type(oracle_timeout) in (int, float) and math.isfinite(oracle_timeout):
-                    stage_timeout = max(timeout, oracle_timeout)
+                    # The oracle's declared budget is for the oracle; *timeout*
+                    # is the drain the stage needs around it. Granting the
+                    # larger of the two rather than their sum fires at the
+                    # oracle's own deadline with nothing left for the rest of
+                    # the stage, and an evaluation cut short drops the trial
+                    # instead of failing it -- usually a repaired one, since the
+                    # expensive path through an oracle is the one with something
+                    # to measure. Harbor sizes its grading budget the same way
+                    # (adapter.py: max(900, oracle + 300)).
+                    stage_timeout = timeout + max(oracle_timeout, 0.0)
                 deadline = loop.time() + stage_timeout if stage_timeout is not None else None
 
             if future is not None and future.done():
@@ -1629,6 +1721,16 @@ class Conductor:
             self.logger.info("[DEPLOY] Skipping Loki deployment (external harness mode)")
 
         self.logger.info("[DEPLOY] Deploying MCP server…")
+        # The two imbalance tasks replace the kube-proxy image. Permit restoring
+        # only its original pod template, without granting general node access.
+        # A native campaign shares the proxy across successive problems.
+        baseline = ""
+        if getattr(problem, "faulty_daemon_set", None) == ("kube-system", "kube-proxy"):
+            # Compare the same API representation used by the proxy's dry run.
+            original = self.kubectl.exec_command_checked(f"kubectl get --raw {KUBE_PROXY_PATH}", timeout=30)
+            baseline = daemon_set_baseline(json.loads(original))
+        self.k8s_proxy.kube_proxy_baseline = baseline
+        self.mcp_server.kube_proxy_baseline = baseline
         self.mcp_server.deploy()
 
         self.logger.info("[ENV] Set up necessary components: metrics-server, OpenEBS, Prometheus, Jaeger, Loki")

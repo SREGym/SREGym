@@ -1,0 +1,22 @@
+{
+  "plans": [
+    {"name": "trial", "daily_quota": 2000, "description": "Free trial, 2,000 requests per day"},
+    {"name": "starter", "daily_quota": 8000, "description": "Starter, 8,000 requests per day"},
+    {"name": "growth", "daily_quota": 60000, "description": "Growth, 60,000 requests per day"},
+    {"name": "enterprise", "daily_quota": null, "description": "Enterprise, unmetered (contracted volume)"}
+  ],
+  "customers": [
+    {"name": "alder-logistics", "plan": "enterprise", "contact": "it@alder-logistics.example"},
+    {"name": "brightcart", "plan": "growth", "contact": "dev@brightcart.example"},
+    {"name": "copperline", "plan": "starter", "contact": "ops@copperline.example"},
+    {"name": "eastgate-freight", "plan": "enterprise", "contact": "platform@eastgate-freight.example"},
+    {"name": "ferrous-maps", "plan": "starter", "contact": "data@ferrous-maps.example"},
+    {"name": "glasshouse-retail", "plan": "growth", "contact": "eng@glasshouse-retail.example"},
+    {"name": "harborview", "plan": "growth", "contact": "dev@harborview.example"},
+    {"name": "ironbark-energy", "plan": "starter", "contact": "gis@ironbark-energy.example"},
+    {"name": "juniper-health", "plan": "enterprise", "contact": "it@juniper-health.example"},
+    {"name": "kestrel-io", "plan": "trial", "contact": "founders@kestrel-io.example"},
+    {"name": "larkspur-games", "plan": "trial", "contact": "dev@larkspur-games.example"},
+    {"name": "meridian-bank", "plan": "enterprise", "contact": "api@meridian-bank.example"}
+  ]
+}

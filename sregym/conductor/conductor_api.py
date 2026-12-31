@@ -140,10 +140,10 @@ async def _submit_when_stage_is_ready(solution: str, stage: str | None) -> dict:
 
 @submit_mcp.tool(name="submit")
 async def submit_via_conductor(ans: str, stage: str | None = None) -> dict[str, str]:
-    """Submit task result to benchmark
+    """Submit the result for this task.
 
     Args:
-        ans (str): task result that the agent submits
+        ans (str): the result to submit
 
     Returns:
         dict[str]: acknowledgment of submission status
@@ -239,7 +239,10 @@ async def get_status():
         raise HTTPException(status_code=400, detail="No problem has been started")
     stage, _, _ = conductor.submission_state()
     logger.debug(f"API returns Current stage: {stage}")
-    result = {"stage": stage}
+    # The stage name alone does not say whether this agent still owes a
+    # submission: it keeps its name while that submission is graded, and after
+    # the attempt is closed. A harness that re-prompts its agent needs both.
+    result = {"stage": stage, "awaiting_submission": conductor.awaiting_submission}
     deadline = conductor.agent_deadline_monotonic
     remaining = conductor.agent_timeout_seconds
     if deadline is not None:

@@ -8,6 +8,8 @@ import pytest
 from kubernetes.client import Configuration
 from kubernetes.client.exceptions import ApiException
 
+from sregym.conductor.oracles.failure import FailureClass
+from sregym.conductor.oracles.priority_preemption_mitigation import PriorityPreemptionMitigationOracle
 from sregym.conductor.problems.priority_preemption_cascade import PriorityPreemptionCascadeHotelReservation
 
 
@@ -21,6 +23,9 @@ def _problem():
     problem._target_original_resources = None
     problem._target_original_node_selector = None
     problem._application_check = None
+    # Every case built from this helper models a cluster after injection, which
+    # is the state Problem.__init__ plus inject_fault leaves behind.
+    problem.fault_injected = True
     return problem
 
 
@@ -57,9 +62,9 @@ def _deployment(name, replicas=1, ready=1, priority_class=None, memory="512Mi", 
     )
 
 
-def _pod(name, phase="Running", node="worker-a", priority=0, priority_class=None, memory="512Mi"):
+def _pod(name, phase="Running", node="worker-a", priority=0, priority_class=None, memory="512Mi", labels=None):
     return SimpleNamespace(
-        metadata=SimpleNamespace(name=name),
+        metadata=SimpleNamespace(name=name, labels=labels or {}),
         spec=SimpleNamespace(
             node_name=node,
             priority=priority,
@@ -72,7 +77,7 @@ def _pod(name, phase="Running", node="worker-a", priority=0, priority_class=None
                 )
             ],
         ),
-        status=SimpleNamespace(phase=phase),
+        status=SimpleNamespace(phase=phase, container_statuses=None),
     )
 
 
@@ -549,6 +554,56 @@ def test_restore_app_template_state_restores_target_node_selector_and_resources(
     assert pod_spec["containers"][0]["resources"] == {"requests": {"memory": "64Mi"}}
 
 
+def _injected_priority_classes(problem):
+    """Every PriorityClass body injection creates, through the real helper."""
+    created = []
+    problem.scheduling_v1 = SimpleNamespace(
+        list_priority_class=lambda: SimpleNamespace(items=[]),
+        create_priority_class=created.append,
+    )
+    problem._create_or_replace_priority_class(problem.PLATFORM_PRIORITY_CLASS, value=100000, global_default=False)
+    problem._create_or_replace_priority_class(problem.PRODUCTION_PRIORITY_CLASS, value=200000, global_default=False)
+    problem._create_or_replace_priority_class(problem.PLATFORM_PRIORITY_CLASS, value=100000, global_default=True)
+    return created
+
+
+@pytest.mark.parametrize("faulty_service", ["reservation", "saleor-api"])
+def test_no_injected_priority_class_names_the_workload_the_agent_must_protect(faulty_service):
+    """PriorityClasses are cluster-scoped and the proxy does not hide them.
+
+    `kubectl get priorityclass -o yaml` is an obvious early move here, and the
+    production class's description used to read "Priority for protected
+    <service> production workloads." That named the broken workload and the
+    class to apply to it before any investigation: the whole mitigation, handed
+    over in the fault's own metadata.
+    """
+    problem = _problem()
+    problem.faulty_service = faulty_service
+
+    bodies = _injected_priority_classes(problem)
+
+    assert len(bodies) == 3
+    for body in bodies:
+        assert body.description, body.metadata.name
+        visible = " ".join([body.description, *sorted(body.metadata.labels.values())]).lower()
+        for secret in (faulty_service, problem.namespace):
+            assert secret.lower() not in visible, (secret, body.metadata.name, body.description)
+    # The higher class must not point at the lower one either: "valued above
+    # platform-medium" is the repair stated as a recipe.
+    production = [b for b in bodies if b.metadata.name == problem.PRODUCTION_PRIORITY_CLASS]
+    assert production and problem.PLATFORM_PRIORITY_CLASS not in production[0].description
+
+
+def test_the_priority_class_text_scan_reaches_the_created_body():
+    """Control: the scan above fails when a description does name the workload."""
+    problem = _problem()
+    problem._priority_class_description = lambda name: f"Priority for protected {problem.faulty_service} workloads."
+
+    bodies = _injected_priority_classes(problem)
+
+    assert all(problem.faulty_service in body.description for body in bodies)
+
+
 def test_cleanup_does_not_delete_unlabeled_preexisting_priority_class_without_snapshot():
     problem = _problem()
     deleted = []
@@ -570,6 +625,34 @@ def test_cleanup_deletes_priority_class_created_by_problem():
     problem._restore_or_delete_priority_class(problem.PLATFORM_PRIORITY_CLASS)
 
     assert deleted == [problem.PLATFORM_PRIORITY_CLASS]
+
+
+@pytest.mark.parametrize("label_value", ["platform-scheduling", "priority-policy-rollout"])
+def test_cleanup_claims_priority_classes_labelled_by_any_release(label_value):
+    """A cluster that ran this problem before the label was renamed still has
+    classes carrying the old value. If cleanup stops recognising them, a
+    leftover globalDefault class is never deleted -- which breaks the cluster
+    for every workload on it and makes the next injection fail outright.
+    """
+    problem = _problem()
+    problem.scheduling_v1 = SimpleNamespace(
+        read_priority_class=lambda name: SimpleNamespace(
+            metadata=SimpleNamespace(labels={problem.RESOURCE_LABEL_KEY: label_value})
+        )
+    )
+
+    assert problem._priority_class_has_problem_label(problem.PLATFORM_PRIORITY_CLASS)
+
+
+def test_cleanup_leaves_a_priority_class_this_problem_did_not_label():
+    problem = _problem()
+    problem.scheduling_v1 = SimpleNamespace(
+        read_priority_class=lambda name: SimpleNamespace(
+            metadata=SimpleNamespace(labels={problem.RESOURCE_LABEL_KEY: "someone-elses-platform"})
+        )
+    )
+
+    assert not problem._priority_class_has_problem_label(problem.PLATFORM_PRIORITY_CLASS)
 
 
 def test_cleanup_removes_priority_references_before_deleting_priority_classes():
@@ -656,3 +739,310 @@ def _api_exception(status):
 
     error = ApiException(status=status)
     return error
+
+
+class _FakeCluster:
+    """The three k8s APIs the mitigation oracle reads, over one dict of state.
+
+    The oracle is wired to the problem it grades, so the pair is only correct
+    together: these tests drive the real oracle over the cluster states that
+    this fault and its fixes actually leave behind.
+    """
+
+    def __init__(self, deployments, pods, priority_classes):
+        self.deployments = deployments
+        self.pods = pods
+        self.priority_classes = priority_classes
+
+    def read_namespaced_deployment(self, name, namespace):
+        deployment = self.deployments.get((namespace, name))
+        if deployment is None:
+            raise _api_exception(404)
+        return deployment
+
+    def list_namespaced_deployment(self, namespace):
+        return SimpleNamespace(items=[d for (ns, _), d in self.deployments.items() if ns == namespace])
+
+    def list_namespaced_pod(self, namespace, label_selector=None):
+        pods = self.pods.get(namespace, [])
+        if label_selector:
+            key, value = label_selector.split("=")
+            pods = [pod for pod in pods if pod.metadata.labels.get(key) == value]
+        return SimpleNamespace(items=pods)
+
+    def read_namespaced_endpoints(self, name, namespace):
+        return SimpleNamespace(subsets=[SimpleNamespace(addresses=[SimpleNamespace(ip="10.0.0.1")])])
+
+    def read_priority_class(self, name):
+        priority_class = self.priority_classes.get(name)
+        if priority_class is None:
+            raise _api_exception(404)
+        return priority_class
+
+
+def _priority_class(name, value, global_default=False):
+    return SimpleNamespace(metadata=SimpleNamespace(name=name), value=value, global_default=global_default)
+
+
+def _graded_cluster(
+    *, target_priority_class, platform_is_default, target_pod_priority=0, target_ready=1, target_pod_phase="Running"
+):
+    problem = _problem()
+    target = _deployment("reservation", priority_class=target_priority_class, ready=target_ready)
+    cluster = _FakeCluster(
+        deployments={
+            ("hotel-reservation", "reservation"): target,
+            ("hotel-reservation", "frontend"): _deployment("frontend"),
+            ("analytics-batch", "tenant-ingester"): _deployment("tenant-ingester"),
+        },
+        pods={
+            "hotel-reservation": [
+                _pod(
+                    "reservation-0",
+                    phase=target_pod_phase,
+                    priority=target_pod_priority,
+                    labels={"app": "reservation"},
+                ),
+                _pod("frontend-0", labels={"app": "frontend"}),
+            ]
+        },
+        priority_classes={
+            "platform-medium": _priority_class("platform-medium", 100000, global_default=platform_is_default),
+            "production-critical": _priority_class("production-critical", 200000),
+        },
+    )
+    oracle = object.__new__(PriorityPreemptionMitigationOracle)
+    oracle.problem = problem
+    oracle.application_check = None
+    oracle.apps_v1 = cluster
+    oracle.core_v1 = cluster
+    oracle.scheduling_v1 = cluster
+    # These cases are about the verdict on a cluster that has stopped moving.
+    # The settle loop is real time against a fake cluster that never changes;
+    # _rollout_settle_seconds has its own test.
+    oracle._wait_for_rollouts = lambda namespace: None
+    return oracle
+
+
+def test_the_agent_fix_of_raising_the_app_passes_without_clearing_the_default():
+    """Six of six calibration trials restored the service exactly this way.
+
+    They moved reservation onto production-critical and left platform-medium as
+    the global default. The tenant and padding pods name platform-medium
+    explicitly, so the default no longer decides anything about this app once
+    its own pods outrank that class.
+    """
+    oracle = _graded_cluster(target_priority_class="production-critical", platform_is_default=True)
+
+    assert oracle.evaluate() == {"success": True}
+
+
+def test_the_reference_recovery_also_passes():
+    """recover_fault clears the default as well, which stays acceptable."""
+    oracle = _graded_cluster(target_priority_class="production-critical", platform_is_default=False)
+
+    assert oracle.evaluate() == {"success": True}
+
+
+def test_a_no_op_still_fails():
+    """A healthy-looking cluster with the priority relationship untouched."""
+    oracle = _graded_cluster(target_priority_class=None, platform_is_default=True)
+
+    verdict = oracle.evaluate()
+
+    assert verdict["success"] is False
+    # The pods are still the priority-0 victims the fault made them.
+    assert verdict["reason"] == "target_priority_not_above_platform"
+
+
+def test_a_no_op_on_the_cluster_the_fault_actually_leaves_is_still_attributable():
+    """The real unmitigated state, not a healthy-looking one.
+
+    The fault leaves the target preempted: its replacement is Pending and the
+    Deployment is short a replica. Readiness used to be checked first, so this
+    graded as `deployment_replicas_unready` -- a true statement that describes
+    the fault rather than anything the agent did, and one this oracle cannot
+    attribute to the agent. A no-op has to be a scored failure or the problem
+    cannot be validated, so the priority relationship is read first.
+    """
+    oracle = _graded_cluster(
+        target_priority_class=None,
+        platform_is_default=True,
+        target_ready=0,
+        target_pod_phase="Pending",
+    )
+
+    verdict = oracle.evaluate()
+
+    assert verdict["success"] is False
+    assert verdict["reason"] in PriorityPreemptionMitigationOracle.FAILURE_CLASSES
+    assert PriorityPreemptionMitigationOracle.FAILURE_CLASSES[verdict["reason"]] is FailureClass.AGENT_ERROR
+
+
+def test_a_protected_target_that_is_still_down_is_not_a_pass():
+    """Reordering must not let an unhealthy app through on priority alone."""
+    oracle = _graded_cluster(
+        target_priority_class="production-critical",
+        platform_is_default=True,
+        target_ready=0,
+        target_pod_phase="Pending",
+    )
+
+    verdict = oracle.evaluate()
+
+    assert verdict["success"] is False
+    assert verdict["reason"] == "deployment_replicas_unready"
+
+
+def test_the_settle_window_is_the_problem_s_own_readiness_budget():
+    """Sixty seconds is shorter than a replacement pod takes on either port, so
+    a correct repair could be graded while it was still rolling out."""
+    oracle = _graded_cluster(target_priority_class=None, platform_is_default=True)
+
+    assert oracle._rollout_settle_seconds() == oracle.problem.DEPLOYMENT_READY_TIMEOUT_S
+    assert oracle._rollout_settle_seconds() > 60
+
+
+def _cleanup_problem(*, references_removed, snapshots=None, global_default=True):
+    problem = _problem()
+    problem._priority_class_snapshots = snapshots or {}
+    problem._restore_app_template_state = Mock(side_effect=RuntimeError("app is unreachable"))
+    problem._clear_app_priority_references = Mock(side_effect=RuntimeError("app is unreachable"))
+    problem._delete_pressure_namespace = Mock()
+    problem._restore_or_delete_priority_class = Mock()
+    if references_removed:
+        problem._wait_for_priority_references_removed = Mock()
+    else:
+        problem._wait_for_priority_references_removed = Mock(side_effect=RuntimeError("references remain"))
+    replaced = []
+    problem.scheduling_v1 = SimpleNamespace(
+        read_priority_class=lambda name: SimpleNamespace(
+            metadata=SimpleNamespace(name=name), global_default=global_default
+        ),
+        replace_priority_class=lambda name, body: replaced.append((name, body.global_default)),
+    )
+    return problem, replaced
+
+
+def test_cleanup_clears_the_global_default_even_when_it_cannot_delete_the_classes():
+    """PriorityClasses are cluster-scoped, so namespace teardown never reaches them.
+
+    Deletion is gated on the app no longer referencing them, and both restore
+    steps before that gate are suppressed. A cluster unwell enough to fail them
+    used to keep platform-medium as globalDefault forever: every later pod in
+    every namespace is stamped with that priority, and the next injection
+    refuses to run while a global default it does not own exists.
+    """
+    problem, replaced = _cleanup_problem(references_removed=False)
+
+    problem._delete_support_resources()
+
+    problem._restore_or_delete_priority_class.assert_not_called()
+    assert replaced == [(problem.PLATFORM_PRIORITY_CLASS, False)]
+
+
+def test_cleanup_does_not_touch_a_global_default_that_predates_the_problem():
+    """A cluster that already had this class as its default keeps it."""
+    problem, replaced = _cleanup_problem(
+        references_removed=False,
+        snapshots={"platform-medium": {"global_default": True}},
+    )
+
+    problem._delete_support_resources()
+
+    assert replaced == []
+
+
+def test_cleanup_still_prefers_deleting_the_classes_when_it_can():
+    problem, replaced = _cleanup_problem(references_removed=True)
+
+    problem._delete_support_resources()
+
+    assert problem._restore_or_delete_priority_class.call_count == 2
+    assert replaced == []
+
+
+def test_recovery_without_injection_does_not_point_the_app_at_a_missing_class():
+    """recover_fault patches the app Deployment onto production-critical.
+
+    That class only exists after injection, and a Deployment referencing a
+    missing PriorityClass fails admission for every pod it creates -- recovery
+    would itself be the outage.
+    """
+    problem = _problem()
+    problem.fault_injected = False
+    problem._make_platform_priority_safe = Mock()
+    problem._protect_target_deployment = Mock()
+    problem._wait_for_deployment_ready = Mock()
+
+    problem.recover_fault()
+
+    problem._make_platform_priority_safe.assert_not_called()
+    problem._protect_target_deployment.assert_not_called()
+
+
+def test_recovery_after_injection_still_protects_the_target():
+    problem = _problem()
+    problem.fault_injected = True
+    problem._make_platform_priority_safe = Mock()
+    problem._protect_target_deployment = Mock()
+    problem._wait_for_deployment_ready = Mock()
+
+    problem.recover_fault()
+
+    problem._protect_target_deployment.assert_called_once_with()
+
+
+def _tenant_objects():
+    problem = _problem()
+    problem.pressure_request_memory = "4Gi"
+    created_namespaces, created_deployments = [], []
+    problem.core_v1 = SimpleNamespace(create_namespace=created_namespaces.append)
+    problem.apps_v1 = SimpleNamespace(
+        create_namespaced_deployment=lambda namespace, body: created_deployments.append(body)
+    )
+    problem._wait_for_deployment_ready = Mock()
+    problem._create_pressure_deployment()
+    problem._create_padding_deployment(0, "2Gi")
+    return problem, created_namespaces, created_deployments
+
+
+def test_the_tenant_workload_says_it_is_not_the_agents_to_delete():
+    """The oracle scores deleting this workload as agent error.
+
+    Nothing the agent could read said so. The task instruction forbids touching
+    the application's workloads, and this is a pod in a foreign namespace that
+    looks like it does no work -- so deleting it is the obvious move, and it
+    was graded as demolition. The constraint now rides on the objects it is
+    about, the way a real tenancy platform would state it.
+    """
+    problem, namespaces, deployments = _tenant_objects()
+
+    assert len(namespaces) == 1 and len(deployments) == 2
+    for metadata in [ns.metadata.annotations for ns in namespaces] + [
+        d["metadata"]["annotations"] for d in deployments
+    ]:
+        policy = metadata["tenancy.internal/policy"]
+        assert "do not delete it" in policy
+        assert "scale it down" in policy and "reduce its resource" in policy
+        assert metadata["tenancy.internal/owner"]
+    # ... and it still does not say what to do instead.
+    for metadata in [d["metadata"]["annotations"] for d in deployments]:
+        text = " ".join(metadata.values()).lower()
+        assert "priorityclass" not in text and "priority" not in text
+        assert problem.faulty_service not in text
+
+
+def test_the_tenant_metadata_covers_every_reason_the_oracle_can_score_against_it():
+    """Each prohibition in the policy text maps to a graded failure reason."""
+    _, _, deployments = _tenant_objects()
+    policy = deployments[0]["metadata"]["annotations"]["tenancy.internal/policy"].lower()
+
+    scored = {
+        "pressure_workload_deleted": "delete",
+        "pressure_workload_scaled_to_zero": "scale it down",
+        "memory_request_reduced": "reduce its resource requests",
+    }
+    for reason, phrase in scored.items():
+        assert reason in PriorityPreemptionMitigationOracle.FAILURE_CLASSES
+        assert phrase in policy, reason

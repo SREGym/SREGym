@@ -30,6 +30,7 @@ class AstronomyShop(Application):
     _VARIANT_OFF = "off"
     # Problems that need product images fetched (see image_client) turn this on before the workload starts.
     image_client_enabled = False
+    postgres_memory_limit: str | None = None
 
     def __init__(self):
         super().__init__(ASTRONOMY_SHOP_METADATA)
@@ -81,6 +82,12 @@ class AstronomyShop(Application):
         if is_svelte():
             extra_args += ["-f", str(self._VALUES_DIR / "astronomy-shop-svelte.yaml")]
             self.logger.info("[svelte] Dropping bundled OpenSearch, Grafana and Jaeger from astronomy-shop")
+
+        if self.postgres_memory_limit:
+            extra_args += [
+                "--set-string",
+                f"components.postgresql.resources.limits.memory={self.postgres_memory_limit}",
+            ]
 
         self.helm_configs["extra_args"] = extra_args
 

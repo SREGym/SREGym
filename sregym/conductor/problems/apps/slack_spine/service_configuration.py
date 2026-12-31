@@ -31,6 +31,7 @@ from sregym.conductor.problems.missing_env_variable import MissingEnvVariable
 from sregym.conductor.problems.scale_pod import ScalePodSocialNet
 from sregym.conductor.problems.service_port_conflict import ServicePortConflict
 from sregym.conductor.problems.wrong_service_selector import WrongServiceSelector
+from sregym.state import state_path, write_state
 from sregym.utils.decorators import mark_fault_injected
 
 
@@ -266,12 +267,12 @@ class MissingServiceSlack(Problem):
 
     @property
     def _backup_path(self) -> Path:
-        return Path(f"/tmp/sregym-{self.namespace}-{self.faulty_service}-service.json")
+        return state_path(f"sregym-{self.namespace}-{self.faulty_service}-service.json")
 
     @mark_fault_injected
     def inject_fault(self):
         print("== Fault Injection ==")
-        self._backup_path.write_text(json.dumps(_clean_manifest(_get(self, "service", self.faulty_service))))
+        write_state(self._backup_path, json.dumps(_clean_manifest(_get(self, "service", self.faulty_service))))
         self.kubectl.exec_command_checked(f"kubectl delete service {self.faulty_service} -n {self.namespace}")
         print(f"Deleted service {self.faulty_service}")
         # Established keep-alive connections survive the deletion: make the caller re-resolve.
@@ -308,12 +309,12 @@ class MissingConfigMapSlack(Problem):
 
     @property
     def _backup_path(self) -> Path:
-        return Path(f"/tmp/sregym-{self.namespace}-{self.configmap}-configmap.json")
+        return state_path(f"sregym-{self.namespace}-{self.configmap}-configmap.json")
 
     @mark_fault_injected
     def inject_fault(self):
         print("== Fault Injection ==")
-        self._backup_path.write_text(json.dumps(_clean_manifest(_get(self, "configmap", self.configmap))))
+        write_state(self._backup_path, json.dumps(_clean_manifest(_get(self, "configmap", self.configmap))))
         self.kubectl.exec_command_checked(f"kubectl delete configmap {self.configmap} -n {self.namespace}")
         print(f"Deleted ConfigMap {self.configmap}")
         _replace_pods(self, self.faulty_service)

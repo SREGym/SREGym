@@ -39,7 +39,6 @@ class PostgresApplication(KubernetesCommands, Application):
         self.database = self.slug.replace("-", "_")
         self.cluster_name = f"{self.slug}-db"
         self.helm_deploy = False
-        self.mount_failure_scripts = False
 
     def get_app_json(self):
         result = super().get_app_json()

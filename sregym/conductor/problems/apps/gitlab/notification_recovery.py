@@ -82,10 +82,13 @@ puts 'RESULT:' + result.to_json
     def reconcile_notifications(self):
         app = self.app
         app.control("stop", "sidekiq")
-        messages = app.messages()
-        missing = [r for r in self.notifications if notification_report([r], messages)["missing"]]
-        app.rebind_notifications(missing)
-        app.control("start", "sidekiq")
+        try:
+            messages = app.messages()
+            missing = [r for r in self.notifications if notification_report([r], messages)["missing"]]
+            app.rebind_notifications(missing)
+        finally:
+            # An unreadable ledger or a rejected rebind must not leave the worker stopped.
+            app.control("start", "sidekiq")
         deadline = time.monotonic() + 300
         while True:
             report = notification_report(self.notifications, app.messages())

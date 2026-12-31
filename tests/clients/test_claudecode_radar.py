@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from clients.claudecode import claudecode_agent as base_agent
 from clients.claudecode.claudecode_agent import ClaudeCodeAgent
 from clients.claudecode_radar import claudecode_agent as agent
 from clients.claudecode_radar.claudecode_agent import ROUTING_PATH, RadarClaudeCodeAgent
@@ -92,7 +93,8 @@ def test_cli_command(monkeypatch, tmp_path):
         captured["command"] = command
         return FakeProcess()
 
-    monkeypatch.setattr(agent.subprocess, "Popen", fake_popen)
+    # The CLI is started by the base agent's shared streaming helper.
+    monkeypatch.setattr(base_agent.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(agent, "remove_cluster_access_from_container", lambda: None)
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "test-token")
     monkeypatch.setenv("AGENT_REASONING_EFFORT", "medium")

@@ -254,10 +254,26 @@ class Wrk2WorkloadManager(StreamWorkloadManager):
             ok=ok,
         )
 
-    def retrievelog(self, start_time: float | None = None) -> list[WorkloadEntry]:
+    def _generator_pod(self):
+        """The pod currently producing rounds for this Job.
+
+        The Job runs ``restartPolicy: Never``, so a generator that crashed
+        leaves a Failed pod beside its replacement. Reading whichever pod the
+        API lists first can therefore follow the dead one, after which no new
+        round arrives and the measurement ends without saying so. Prefer the
+        newest running pod; fall back to the newest pod of any phase so a
+        finished run can still be read.
+        """
         pods = self.core_v1_api.list_namespaced_pod(self.namespace, label_selector=f"job-name={self.job_name}")
         if len(pods.items) == 0:
             raise Exception(f"No pods found for job {self.job_name} in namespace {self.namespace}")
+        running = [pod for pod in pods.items if getattr(pod.status, "phase", None) == "Running"]
+        candidates = running or list(pods.items)
+        started = [pod for pod in candidates if getattr(pod.metadata, "creation_timestamp", None) is not None]
+        return max(started, key=lambda pod: pod.metadata.creation_timestamp) if started else candidates[-1]
+
+    def retrievelog(self, start_time: float | None = None) -> list[WorkloadEntry]:
+        pod = self._generator_pod()
 
         kwargs = {
             "timestamps": True,
@@ -266,7 +282,7 @@ class Wrk2WorkloadManager(StreamWorkloadManager):
             # Get the current time inside the pod by executing 'date +%s' in the pod
             resp = stream.stream(
                 self.core_v1_api.connect_get_namespaced_pod_exec,
-                name=pods.items[0].metadata.name,
+                name=pod.metadata.name,
                 namespace=self.namespace,
                 command=["date", "+%s"],
                 stderr=True,
@@ -280,7 +296,7 @@ class Wrk2WorkloadManager(StreamWorkloadManager):
             kwargs["since_seconds"] = max(1, math.ceil(pod_current_time - start_time) + STREAM_WORKLOAD_EPS)
 
         try:
-            logs = self.core_v1_api.read_namespaced_pod_log(pods.items[0].metadata.name, self.namespace, **kwargs)
+            logs = self.core_v1_api.read_namespaced_pod_log(pod.metadata.name, self.namespace, **kwargs)
             logs = logs.split("\n")
         except Exception as e:
             logger.error(f"Error retrieving logs from {self.job_name} : {e}")

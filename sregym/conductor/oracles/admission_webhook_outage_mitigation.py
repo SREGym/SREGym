@@ -1,4 +1,5 @@
 import time
+from datetime import datetime, timezone
 
 from kubernetes import client
 
@@ -13,7 +14,10 @@ class AdmissionWebhookOutageMitigationOracle(Oracle):
     rollout_timeout_seconds = 120
     replacement_timeout_seconds = 120
     poll_interval_seconds = 2
-    ROLLOUT_PROBE_ANNOTATION = "sregym.io/recreation-probe"
+    # The surge rollout below is a `kubectl rollout restart` and is left in the
+    # Deployment the agent can read. Under its own key it would be a signed note
+    # from the harness; under kubectl's key it is the restart it actually is.
+    ROLLOUT_PROBE_ANNOTATION = "kubectl.kubernetes.io/restartedAt"
 
     @staticmethod
     def _desired_replicas(deployment) -> int:
@@ -143,7 +147,13 @@ class AdmissionWebhookOutageMitigationOracle(Oracle):
                     body={
                         "spec": {
                             "template": {
-                                "metadata": {"annotations": {self.ROLLOUT_PROBE_ANNOTATION: str(time.time_ns())}}
+                                "metadata": {
+                                    "annotations": {
+                                        # Microseconds, so two probes a second apart
+                                        # still differ and still roll the Deployment.
+                                        self.ROLLOUT_PROBE_ANNOTATION: datetime.now(timezone.utc).isoformat()
+                                    }
+                                }
                             }
                         }
                     },

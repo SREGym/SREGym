@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 import sys
 from unittest.mock import Mock
 
@@ -102,6 +103,42 @@ def test_leaks_ignore_comments(tmp_path):
     inject = "# inject the fault\nkubectl -n $NAMESPACE label deploy/rate chaos=on\n"
     findings = FaultArtifact.load(make(tmp_path, inject=inject)).leak_findings()
     assert len(findings) == 1 and "inject.sh:2" in findings[0]
+
+
+def mode(path):
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_workspace_is_unreadable_to_everyone_but_its_owner(tmp_path):
+    """The agent shares this filesystem, and the copy holds the reference repair."""
+    path = make(tmp_path)
+    (path / "mitigate.sh").chmod(0o755)
+    (path / "fault.json").chmod(0o644)
+    (path / "state").mkdir()
+    (path / "state" / "original.json").write_text("{}")
+    (path / "state" / "original.json").chmod(0o644)
+    path.chmod(0o755)
+
+    workspace = FaultArtifact.load(path).workspace()
+
+    assert mode(workspace.path) == 0o700, "copytree's copystat restores the source directory's mode"
+    for copied in workspace.path.rglob("*"):
+        assert mode(copied) == (0o700 if copied.is_dir() else 0o600), copied
+
+
+def test_workspace_root_is_private_even_when_an_earlier_run_left_it_open(tmp_path):
+    root = tmp_path / "work"
+    root.mkdir()
+    root.chmod(0o755)
+    FaultArtifact.load(make(tmp_path)).workspace()
+    assert mode(root) == 0o700
+
+
+def test_workspace_directory_name_does_not_name_the_bundle(tmp_path):
+    """A listing of the root must not hand over the mechanism the bundle is named for."""
+    path = make(tmp_path, "timeline_redis_acl_key_restriction")
+    workspace = FaultArtifact.load(path).workspace()
+    assert path.name not in str(workspace.path)
 
 
 def test_run_passes_namespace(tmp_path):

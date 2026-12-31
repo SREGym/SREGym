@@ -145,9 +145,17 @@ end
 records = JSON.parse({json.dumps(json.dumps(receipts))})
 checks, sends, delivery_errors, delayed_acceptances, batches = [], 0, [], 0, []
 audit = settled_audit(provider_audit, checks)
-{app.reconciliation_batches}.times do
+deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + {app.reconciliation_deadline_seconds}
+loop do
   missing = records.reject {{ |r| accepted(audit, r) }}
   break if missing.empty?
+  # Bounded by the clock, not by a batch count. The impairment's attempt counter is
+  # global over all issue-update traffic, so one unrelated send shifts its phase and a
+  # fixed count can run out with an intent still unsent -- which raises here, inside a
+  # strict recovery, and leaves the episode's mail unreconciled.
+  if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+    raise 'No accepted delivery after bounded reconciliation: ' + missing.length.to_s + ' intents left'
+  end
   batches << missing.length
   # Each intent is attempted at most once in this batch. Reconcile the whole
   # batch against complete evidence before choosing the next retry set.
@@ -166,9 +174,10 @@ audit = settled_audit(provider_audit, checks)
   audit = settled_audit(first, checks)
   delayed_acceptances += missing.count {{ |r| !accepted(first.fetch('rows'), r) && accepted(audit, r) }}
 end
-raise 'No accepted delivery after bounded reconciliation' unless records.all? {{ |r| accepted(audit, r) }}
 puts 'RESULT:' + {{removed: removed, sends: sends, delivery_errors: delivery_errors,
   delayed_acceptances: delayed_acceptances, watermark_checks: checks, batches: batches,
+  budget_seconds: {app.reconciliation_deadline_seconds},
   audit_wait_seconds: checks.sum {{ |c| c.fetch(:wait_seconds) }} }}.to_json
 """
-    return app.rails(ruby, timeout=600)
+    # The command must outlive the budget it carries, or the deadline above never reports.
+    return app.rails(ruby, timeout=app.reconciliation_deadline_seconds + 180)

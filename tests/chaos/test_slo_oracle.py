@@ -132,6 +132,30 @@ def test_missing_tail_is_not_an_agent_failure(oracle, monkeypatch, broken):
     assert result["detail"]["window"]["coverage"]["trailing_gap_s"] == 180
 
 
+def test_an_interior_gap_does_not_erase_a_violation_that_ran_to_the_end(oracle, monkeypatch):
+    """A gap removes observations; it cannot invent failing ones.
+
+    On Modal a no-op control left two thirds of every request failing for five
+    straight minutes, and was graded ``slo_incomplete_measurement`` -- ambiguous,
+    so unscored -- because one interior gap ran 6s against an allowance of 4.
+    The control could not fail. A trailing gap is different and still ambiguous:
+    a repair landing inside it would look exactly the same (see
+    ``test_missing_tail_is_not_an_agent_failure``).
+    """
+    oracle.sustained_seconds = 303
+    oracle.slo = slo.SLO(target_rps=100)
+    window = measured_window(303, non2xx=3000)
+    del window.rounds[2]  # one round never arrived, in the middle of the window
+    monkeypatch.setattr(slo, "collect_rounds", lambda *args, **kwargs: window)
+    result = oracle.evaluate()
+    assert result["success"] is False
+    assert result["reason"] == "slo_violated"
+    assert result["failure_class"] == "agent_error"
+    coverage = result["detail"]["window"]["coverage"]
+    assert coverage["complete"] is False and coverage["trailing_gap_s"] == 0
+    assert coverage["largest_gap_s"] > coverage["gap_allowance_s"]
+
+
 def test_missing_baseline_coverage_is_not_calibrated(oracle, monkeypatch):
     window = measured_window(180)
     window.rounds = window.rounds[:3]

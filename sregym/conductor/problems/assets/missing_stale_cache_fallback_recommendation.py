@@ -31,7 +31,8 @@ from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
 from opentelemetry.sdk.resources import Resource
 
 # Last product list fetched from product-catalog. The catalog changes rarely, so recommendations
-# built from product data up to 2 minutes old are acceptable.
+# built from product data up to 2 minutes old are acceptable. Older than that is not: prices and
+# availability drift, and support would rather see the call fail than answer from a stale catalog.
 catalog_ids = []
 CATALOG_TIMEOUT_SECONDS = 1.0
 

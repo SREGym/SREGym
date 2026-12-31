@@ -18,6 +18,13 @@ class ArtifactFinalizationError(RuntimeError):
     """An opaque artifact tree could not be safely published."""
 
 
+# Name of the staging root inside a campaign's results directory. An attempt
+# whose finalization fails keeps its artifacts under this directory instead of
+# publishing them to ``run_<n>``, so anything that recovers those artifacts has
+# to agree with the driver on the name.
+STAGING_DIRNAME = ".runtime"
+
+
 @dataclass(frozen=True)
 class RunArtifacts:
     artifact_id: str

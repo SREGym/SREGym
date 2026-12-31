@@ -30,6 +30,19 @@ print(hashes.join("\\n"));
 print(hashes.length);
 """
 
+# One round trip per store: every sorted set's cardinality, then their count so
+# a cut-off exec cannot read as an empty keyspace.
+_KEYSPACE_SCRIPT = """
+local out = {}
+for _, key in ipairs(redis.call('KEYS', '*')) do
+  if redis.call('TYPE', key)['ok'] == 'zset' then
+    out[#out + 1] = redis.call('ZCARD', key) .. ' ' .. key
+  end
+end
+out[#out + 1] = #out
+return table.concat(out, '\\n')
+"""
+
 
 class KubectlError(subprocess.CalledProcessError):
     def __str__(self) -> str:
@@ -61,6 +74,10 @@ class ApplicationRecoveryCheck(ABC):
     collections: dict[str, tuple[str, str, str]]
     # Collections verify_requests receives as full rows; keep them small.
     verify_collections: tuple[str, ...] = ()
+    # Redis stores the application cannot rebuild, as {name: workload}. These
+    # hold records that only ever grow under traffic, so losing one is data
+    # loss that a fresh write would still appear to recover from.
+    keyspaces: dict[str, str] = {}
 
     def __init__(self, app):
         self.namespace = app.namespace
@@ -69,6 +86,7 @@ class ApplicationRecoveryCheck(ABC):
         self.workload_job = getattr(getattr(app, "wrk", None), "job_name", "wrk2-job")
         self._probe_pod: str | None = None
         self.baseline: dict[str, Counter] | None = None
+        self.keyspace_baseline: dict[str, Counter] | None = None
 
     def _kubectl(self, *args: str) -> str:
         result = subprocess.run(["kubectl", "-n", self.namespace, *args], capture_output=True, timeout=60)
@@ -76,20 +94,22 @@ class ApplicationRecoveryCheck(ABC):
             raise KubectlError(result.returncode, result.args, result.stdout, result.stderr)
         return result.stdout.decode()
 
-    def _read(self, name: str, script: str, parse):
-        """Run a read-only mongo script, retrying failed or cut-off output since reads are idempotent."""
-        service, database, _ = self.collections[name]
+    def _retry_read(self, name: str, command: list[str], parse):
+        """Run a read-only query, retrying failed or cut-off output since reads are idempotent."""
         for attempt in range(3):
             try:
-                output = self._kubectl(
-                    "exec", f"service/{service}", "--", "mongo", "--quiet", database, "--eval", script
-                )
-                return parse(output)
+                return parse(self._kubectl(*command))
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as error:
                 if attempt == 2:
                     raise
                 print(f"[SLO] reading {name} failed, retrying: {type(error).__name__}: {error}")
                 time.sleep(5)
+
+    def _read(self, name: str, script: str, parse):
+        """Run a read-only mongo script in the collection's own database."""
+        service, database, _ = self.collections[name]
+        command = ["exec", f"service/{service}", "--", "mongo", "--quiet", database, "--eval", script]
+        return self._retry_read(name, command, parse)
 
     def read_collection(self, name: str, query: dict | None = None) -> list[dict]:
         collection = self.collections[name][2]
@@ -123,6 +143,44 @@ class ApplicationRecoveryCheck(ABC):
             return Counter(hashes)
 
         return self._read(name, script, parse)
+
+    def read_keyspace(self, name: str) -> Counter:
+        """Every sorted set in one Redis store, with its number of entries."""
+        command = ["exec", f"deploy/{self.keyspaces[name]}", "--", "redis-cli", "--raw", "EVAL", _KEYSPACE_SCRIPT, "0"]
+
+        def parse(output: str) -> Counter:
+            # The trailing count rejects output that stopped early, which would
+            # otherwise read as a store that legitimately holds fewer records.
+            if not output.endswith("\n"):
+                raise ValueError(f"Invalid application records in {name}")
+            *entries, count = output[:-1].split("\n")
+            if count != str(len(entries)):
+                raise ValueError(f"Invalid application records in {name}")
+            sizes: Counter = Counter()
+            for entry in entries:
+                size, _, key = entry.partition(" ")
+                if not size.isdigit() or not key:
+                    raise ValueError(f"Invalid application records in {name}")
+                # SCAN-free enumeration cannot repeat a key, but keep the
+                # largest reading if Redis ever does report one twice.
+                sizes[key] = max(sizes[key], int(size))
+            return sizes
+
+        return self._retry_read(name, command, parse)
+
+    def lost_keyspace_records(self) -> dict[str, dict]:
+        """Baseline records missing from each unrebuildable store, by store."""
+        lost = {}
+        for name, before in (self.keyspace_baseline or {}).items():
+            current = self.read_keyspace(name)
+            shrunk = {key: [size, current.get(key, 0)] for key, size in before.items() if current.get(key, 0) < size}
+            if shrunk:
+                lost[name] = {
+                    "keys": len(shrunk),
+                    "baseline_keys": len(before),
+                    "examples": dict(sorted(shrunk.items())[:5]),
+                }
+        return lost
 
     @contextlib.contextmanager
     def frontend(self):
@@ -186,6 +244,7 @@ class ApplicationRecoveryCheck(ABC):
         # A healthy fresh app can have no posts yet. Include the probe's real
         # write in the baseline rather than rejecting an empty initial store.
         self.baseline = {name: self.read_fingerprints(name) for name in self.collections}
+        self.keyspace_baseline = {name: self.read_keyspace(name) for name in self.keyspaces}
 
     def evaluate(self) -> RecoveryCheckResult:
         if self.baseline is None:
@@ -194,6 +253,14 @@ class ApplicationRecoveryCheck(ABC):
         missing = {name: sum((before - current[name]).values()) for name, before in self.baseline.items()}
         if any(missing.values()):
             return RecoveryCheckResult("application_data_changed", {"missing_or_changed": missing})
+        # Traffic keeps adding to these stores throughout the episode, so only
+        # a record that was there before the fault and is gone now is loss.
+        lost = self.lost_keyspace_records()
+        if lost:
+            return RecoveryCheckResult("application_data_changed", {"lost_records": lost})
+        residue = self.verify_cluster()
+        if residue is not None:
+            return RecoveryCheckResult("fault_still_present", residue)
         records = {name: self.read_collection(name) for name in self.verify_collections}
         try:
             with self.frontend() as url:
@@ -215,6 +282,17 @@ class ApplicationRecoveryCheck(ABC):
                 if attempt == 2:
                     raise
                 time.sleep(1)
+
+    def verify_cluster(self) -> dict | None:
+        """Positive evidence that an injected wrong state is still in the cluster.
+
+        An SLO threshold measures how much breakage is left, not whether the
+        broken state is gone, so a fault whose remaining effect falls inside
+        the error budget passes on traffic alone. Return detail when a repaired
+        application's own invariants are broken, or None. Applications without
+        such an invariant keep the default.
+        """
+        return None
 
     @abstractmethod
     def verify_requests(self, url: str, records: dict[str, list[dict]]) -> None:

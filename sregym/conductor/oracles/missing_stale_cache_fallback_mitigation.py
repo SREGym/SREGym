@@ -71,6 +71,11 @@ class MissingStaleCacheFallbackMitigationOracle(MitigationOracle):
     # with a few requests taking as long as 2.8 s.
     MIN_FAST_RATE = 0.9
     FAST_MARGIN_S = 0.25
+    # An absolute ceiling on the latency the degraded path may take, so the obligation is a property of the
+    # service rather than of how hard the injected impairment happens to be. Without it every variant with a
+    # longer delay is a strictly easier problem: at delay - 0.25 s a 5 s delay would accept a 4.75 s answer,
+    # which is the fault's own symptom. 2.75 s is the limit the 3 s variant already enforces.
+    MAX_FAST_LIMIT_S = 2.75
     # Lets a slow but successful answer (no fallback, huge timeout) count as slow rather than failed.
     PROBE_DEADLINE_MARGIN_S = 2.0
     HEALTHY_DEADLINE_S = 5.0
@@ -95,9 +100,11 @@ class MissingStaleCacheFallbackMitigationOracle(MitigationOracle):
     # picking up new data start after that.
     RECOVERY_WINDOW_S = FRESHNESS_WINDOW_S + 120
 
-    # Rollout settle (60 s) + healthy window + 20 probes + the hold up to the late checks (about 3.5 min)
-    # + the recovery window (up to about 4 min), with room for slow exec calls.
-    evaluation_timeout_seconds = 900
+    # Rollout settle (60 s) + healthy window (up to 130 s) + 20 probes + the hold up to the late checks
+    # (about 3.5 min) + the recovery window (up to about 4 min) is already about 660 s at the stated maxima,
+    # before a single slow kubectl exec. Only the failing paths have ever been timed; a pass is the longest
+    # path of all, because it is the only one that reaches the recovery window.
+    evaluation_timeout_seconds = 1200
 
     FAILURE_CLASSES = {
         "recommendations_failing_when_healthy": FailureClass.AGENT_ERROR,
@@ -127,6 +134,8 @@ class MissingStaleCacheFallbackMitigationOracle(MitigationOracle):
         # Filled by capture_baseline() once the app is deployed, before injection.
         self.catalog_baseline: set[str] | None = None
         self.routing_baseline: dict | None = None
+        # (evaluation start, last step boundary); replaced when _evaluate_behaviour starts.
+        self._timing = (time.monotonic(), time.monotonic())
 
     def capture_baseline(self) -> None:
         super().capture_baseline()
@@ -176,16 +185,30 @@ class MissingStaleCacheFallbackMitigationOracle(MitigationOracle):
             except Exception as exc:
                 print(f"WARNING: Could not delete the probe client pod: {exc}")
 
+    def _step_elapsed(self, step: str) -> None:
+        """Print how long each step took, so the margin against the budget is measurable.
+
+        A pass is the longest path through this oracle and the only one that reaches the recovery
+        window, so the first real pass is where the budget needs reading, not estimating.
+        """
+        now = time.monotonic()
+        started, previous = self._timing
+        print(f"  [timing] {step}: {now - previous:.0f}s (total {now - started:.0f}s)")
+        self._timing = (started, now)
+
     def _evaluate_behaviour(self, added: list[str]) -> dict:
         problem = self.problem
         delay_s = problem.delay_seconds
         deadline_s = delay_s + self.PROBE_DEADLINE_MARGIN_S
-        fast_limit_s = delay_s - self.FAST_MARGIN_S
+        fast_limit_s = min(delay_s - self.FAST_MARGIN_S, self.MAX_FAST_LIMIT_S)
+        start = time.monotonic()
+        self._timing = (start, start)
 
         # 1. The original catalog survived, and the routing the incident is built on is unchanged.
         failure = self._catalog_intact() or self._routing_unchanged()
         if failure:
             return failure
+        self._step_elapsed("catalog and routing unchanged")
         originals = sorted(row.split("|", 1)[0] for row in self.catalog_baseline)
 
         # 2. Healthy window: lift any impairment, then the service must return a product added just now.
@@ -216,6 +239,7 @@ class MissingStaleCacheFallbackMitigationOracle(MitigationOracle):
             return failure
         refreshed_at = time.monotonic()
         print(f"SUCCESS: healthy path answers and returned the new product {p1}")
+        self._step_elapsed("healthy window")
 
         # 3. Steady impairment on the current pods, verified before measuring.
         failure = self._apply_delay()
@@ -273,11 +297,13 @@ class MissingStaleCacheFallbackMitigationOracle(MitigationOracle):
                 return self.fail("recommendations_invalid", message=f"answered {r['ids']}, expected {p1} and {x}")
 
         print("SUCCESS: answers under the delay come from the cached catalog")
+        self._step_elapsed("degraded window")
 
         # 4. Stale data has an age limit, and nothing gets around the impaired product-catalog.
         failure = self._staleness_failure(added, p1, originals, deadline_s)
         if failure:
             return failure
+        self._step_elapsed("staleness limit")
 
         # 5. With product-catalog healthy again, new catalog data must show up.
         failure = self._lift_delay()
@@ -294,6 +320,7 @@ class MissingStaleCacheFallbackMitigationOracle(MitigationOracle):
             return self._stale_failure("after product-catalog recovered", last, window_s=self.RECOVERY_WINDOW_S)
 
         print("SUCCESS: new catalog data reached recommendation once product-catalog recovered")
+        self._step_elapsed("recovery window")
 
         print("Mitigation accepted: recommendation degrades gracefully and refreshes when product-catalog recovers.")
         return {"success": True}
@@ -460,7 +487,7 @@ class MissingStaleCacheFallbackMitigationOracle(MitigationOracle):
         failure = self._pods_changed(before)
         if failure:
             return failure
-        if problem.delay_active() is not True:
+        if problem.delay_active_on_rollout() is not True:
             print("ERROR: the product-catalog delay is no longer active")
             return self.fail("impairment_unavailable", message="delay not active after the staleness wait")
         failure = self._late_failure(late, p3, before)

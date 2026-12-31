@@ -178,3 +178,56 @@ def test_rejects_target_without_an_active_replicaset():
 
     assert _oracle(_KubeCtl(core_v1=core_v1, replica_sets=[_replica_set(replicas=0)])).evaluate()["success"] is False
     assert core_v1.deletions == []
+
+
+class _AppsV1:
+    def __init__(self):
+        self.patches = []
+
+    def patch_namespaced_deployment(self, name, namespace, body):
+        self.patches.append((name, namespace, body))
+
+
+def _rollout_oracle(apps_v1):
+    kubectl = _KubeCtl(core_v1=_CoreV1())
+    kubectl.apps_v1_api = apps_v1
+    problem = SimpleNamespace(
+        namespace="hotel-reservation",
+        faulty_service="recommendation",
+        kubectl=kubectl,
+        recreation_probe="rollout",
+    )
+    oracle = AdmissionWebhookOutageMitigationOracle(problem)
+    oracle.rollout_timeout_seconds = 0
+    oracle.replacement_timeout_seconds = 0
+    oracle.poll_interval_seconds = 0
+    return oracle
+
+
+def test_the_surge_probe_leaves_no_annotation_naming_the_harness():
+    """The probe rolls a Deployment the agent can read, and the mark stays there.
+
+    Under a ``sregym.io/`` key it reads as a note from whatever is grading, with
+    the word ``probe`` to say so. Under kubectl's own key it reads as the
+    restart it is.
+    """
+    apps_v1 = _AppsV1()
+
+    _rollout_oracle(apps_v1).evaluate()
+
+    ((name, namespace, body),) = apps_v1.patches
+    annotations = body["spec"]["template"]["metadata"]["annotations"]
+    assert name == "recommendation"
+    assert namespace == "hotel-reservation"
+    assert list(annotations) == ["kubectl.kubernetes.io/restartedAt"]
+    assert not [key for key in annotations if "sregym" in key or "probe" in key]
+
+
+def test_two_probes_a_second_apart_still_roll_the_deployment():
+    first = _AppsV1()
+    second = _AppsV1()
+
+    _rollout_oracle(first).evaluate()
+    _rollout_oracle(second).evaluate()
+
+    assert first.patches[0][2] != second.patches[0][2]

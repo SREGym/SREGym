@@ -40,12 +40,17 @@ def _wget_from_prometheus(url: str) -> dict | None:
         return None
 
 
-def error_log_counts(namespace: str, window_s: int = 120) -> dict[str, float]:
-    """Error-like log lines per container over the last ``window_s`` seconds."""
+def error_log_counts(namespace: str, window_s: int = 120) -> dict[str, float] | None:
+    """Error-like log lines per container over the last ``window_s`` seconds.
+
+    ``None`` means the query itself did not answer. An unreachable Loki is not
+    the same observation as a quiet application, and the gate must not read one
+    as the other.
+    """
     query = f'sum by (container) (count_over_time({{namespace="{namespace}"}} |~ "{ERROR_PATTERN}" [{int(window_s)}s]))'
     data = _wget_from_prometheus(f"{LOKI}/loki/api/v1/query?query={urllib.parse.quote(query)}")
     if not data or data.get("status") != "success":
-        return {}
+        return None
     return {r["metric"].get("container", "?"): float(r["value"][1]) for r in data.get("data", {}).get("result", [])}
 
 
@@ -60,15 +65,15 @@ def log_surges(
     }
 
 
-def cpu_by_container(namespace: str, window_s: int = 120) -> dict[str, float]:
-    """CPU cores used per container (cAdvisor), averaged over the last ``window_s`` seconds."""
+def cpu_by_container(namespace: str, window_s: int = 120) -> dict[str, float] | None:
+    """CPU cores per container (cAdvisor) over ``window_s``; ``None`` if Prometheus did not answer."""
     query = (
         f'sum by (container) (rate(container_cpu_usage_seconds_total{{namespace="{namespace}",container!=""}}'
         f"[{int(window_s)}s]))"
     )
     data = _wget_from_prometheus(f"http://localhost:9090/api/v1/query?query={urllib.parse.quote(query)}")
     if not data or data.get("status") != "success":
-        return {}
+        return None
     return {r["metric"].get("container", "?"): float(r["value"][1]) for r in data["data"]["result"]}
 
 
@@ -89,15 +94,22 @@ class Signals:
     def __init__(self, namespace: str, window_s: int = 120):
         self.namespace = namespace
         self.window_s = window_s
-        self.logs: dict[str, float] = {}
-        self.cpu: dict[str, float] = {}
+        self.logs: dict[str, float] | None = None
+        self.cpu: dict[str, float] | None = None
 
     def capture_baseline(self) -> None:
         self.logs = error_log_counts(self.namespace, self.window_s)
         self.cpu = cpu_by_container(self.namespace, self.window_s)
 
     def changes(self) -> dict:
+        """Surges since the baseline, plus which signals could not be read at all."""
+        logs, cpu = error_log_counts(self.namespace, self.window_s), cpu_by_container(self.namespace, self.window_s)
         return {
-            "log_surges": log_surges(self.logs, error_log_counts(self.namespace, self.window_s)),
-            "cpu_surges": cpu_surges(self.cpu, cpu_by_container(self.namespace, self.window_s)),
+            "log_surges": log_surges(self.logs or {}, logs or {}),
+            "cpu_surges": cpu_surges(self.cpu or {}, cpu or {}),
+            "telemetry_unavailable": sorted(
+                source
+                for source, readings in (("logs", (self.logs, logs)), ("cpu", (self.cpu, cpu)))
+                if any(reading is None for reading in readings)
+            ),
         }

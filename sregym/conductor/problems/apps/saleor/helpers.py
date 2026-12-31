@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from sregym.generators.fault.inject_virtual import VirtualizationFaultInjector
+from sregym.state import state_path, write_state
 
 APP = "saleor"
 
@@ -41,7 +42,7 @@ DUMMY_GATEWAY = "mirumee.payments.dummy"
 
 
 def state_file(problem, name: str) -> Path:
-    return Path(f"/tmp/sregym-{problem.namespace}-{name}.json")
+    return state_path(f"sregym-{problem.namespace}-{name}.json")
 
 
 _CHECKOUT_PROBE = r"""
@@ -189,8 +190,8 @@ def expect_checkout_failure(problem, step: str | None = None, variants: list[str
 
 
 def apply_manifest(problem, manifest: dict, namespace: str) -> None:
-    path = Path(f"/tmp/sregym-{namespace}-{manifest['kind'].lower()}-{manifest['metadata']['name']}.json")
-    path.write_text(json.dumps(manifest))
+    path = state_path(f"sregym-{namespace}-{manifest['kind'].lower()}-{manifest['metadata']['name']}.json")
+    write_state(path, json.dumps(manifest))
     problem.kubectl.exec_command_checked(f"kubectl apply -f {path} -n {namespace}")
 
 

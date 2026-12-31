@@ -9,10 +9,44 @@ from sregym.service.apps.gitlab.recovery import ARCHIVE, GitLabRecoveryApplicati
 
 NOTIFICATION_REASON = "issue-update"
 NOTIFICATION_JOURNAL = "/recovery/journal/acknowledged-notifications.json"
+#: The second sentence is the platform's standing rule, not a fact about any incident: a queued
+#: notification job addresses its issue by internal id, an id nothing guarantees still belongs to
+#: that issue, so the platform does not retry one. The grader counts those jobs in every Sidekiq
+#: set, the dead set included, and fails a run that leaves one behind; its reason never reaches the
+#: agent, and nothing else in the cluster says the rule exists.
 NOTIFICATION_DESCRIPTION = (
     " Issue notifications are delivered over SMTP through a Sidekiq mailers queue"
-    " to a local provider with a read-only delivery audit."
+    " to a local provider with a read-only delivery audit. A notification job names its issue by"
+    " internal id, so a notification job Sidekiq still holds in a queue, or in its retry, scheduled"
+    " or dead set, is discarded rather than retried."
 )
+
+#: Read inside one transaction. The provider's acceptance transaction updates the impairment's
+#: attempt counter and inserts the delivery row together, so a reader that takes them separately can
+#: see one without the other and report an honest run as tampered with.
+ONGOING_REPORT_SOURCE = f"""
+import json, sqlite3
+db = sqlite3.connect('/data/mailbox.sqlite')
+db.execute('BEGIN')
+active, attempts = db.execute('SELECT active,attempts FROM ongoing_fault WHERE id=1').fetchone()
+reason = '$.headers.' + chr(34) + 'x-gitlab-notificationreason' + chr(34)
+rows = db.execute(
+    'SELECT count(*) FROM deliveries WHERE json_extract(data,?)=?', (reason, {NOTIFICATION_REASON!r})
+).fetchone()[0]
+print(json.dumps(dict(active=bool(active), attempts=attempts, incident_deliveries=rows)))
+"""
+
+PUBLICATION_REPORT_SOURCE = """
+import json, sqlite3
+db = sqlite3.connect('/data/mailbox.sqlite')
+db.execute('BEGIN')
+count, low, high = db.execute(
+    'SELECT count(*),min(visible_at-accepted_at),max(visible_at-accepted_at) '
+    'FROM audit_visibility WHERE visible_at>accepted_at'
+).fetchone()
+delay = db.execute('SELECT delay FROM audit_policy WHERE id=1').fetchone()[0]
+print(json.dumps(dict(delayed_deliveries=count, minimum_delay=low, maximum_delay=high, policy_delay=delay)))
+"""
 
 
 @dataclass(frozen=True)
@@ -214,16 +248,26 @@ incident_job = lambda do |payload|
      mail_args[2] == {json.dumps(NOTIFICATION_REASON)} && issue_ids.include?(mail_args[1]))
 end
 sets = Sidekiq::Queue.all + [Sidekiq::RetrySet.new, Sidekiq::ScheduledSet.new, Sidekiq::DeadSet.new]
-pending = 0
-sets.each do |set|
-  set.each {{ |job| pending += 1 if incident_job.call(job.item) }}
+pending = {{}}
+note = lambda do |payload|
+  payload = JSON.parse(payload) if payload.is_a?(String)
+  pending[payload['jid'] || payload.to_json] = true if incident_job.call(payload)
 end
-Sidekiq::WorkSet.new.each {{ |_, _, work| pending += 1 if incident_job.call(work.payload) }}
+running = lambda {{ Sidekiq::WorkSet.new.each {{ |_, _, work| note.call(work.payload) }} }}
+# A job popped from a queue after that queue was read is in no set and not yet in the work set:
+# scanned in one order it is counted nowhere, and this requirement passes with an incident
+# delivery still in flight. Reading the running jobs on both sides of the sets leaves it nowhere
+# to be missed, and counting by job id keeps a job seen in both readings one job.
+running.call
+sets.each do |set|
+  set.each {{ |job| note.call(job.item) }}
+end
+running.call
 r = JSON.parse({json.dumps(json.dumps(receipt))})
 issue = Issue.find_by!(project_id: r.fetch('project'), iid: r.fetch('iid'))
 recipient = User.find_by!(email: r.fetch('recipient'))
 job = Notify.new_issue_email(recipient.id, issue.id, {json.dumps(reason)}).deliver_later
-puts 'RESULT:' + {{pending_incident_jobs: pending, job_id: job.job_id}}.to_json
+puts 'RESULT:' + {{pending_incident_jobs: pending.size, job_id: job.job_id}}.to_json
 """)
 
     def rebind_notifications(self, receipts):
@@ -348,36 +392,6 @@ print('stored', {count})
             f"IntermittentMailbox('/data/mailbox.sqlite').set_ongoing_fault({bool(active)!r})",
         )
 
-    def ongoing_report(self):
-        return json.loads(
-            self.command(
-                "exec",
-                "deployment/notification-mailbox",
-                "--",
-                "python",
-                "-c",
-                "import sqlite3,json;d=sqlite3.connect('/data/mailbox.sqlite');"
-                "r=d.execute('SELECT active,attempts FROM ongoing_fault WHERE id=1').fetchone();"
-                "print(json.dumps(dict(active=bool(r[0]),attempts=r[1])))",
-            )
-        )
-
-    def publication_report(self):
-        return json.loads(
-            self.command(
-                "exec",
-                "deployment/notification-mailbox",
-                "--",
-                "python",
-                "-c",
-                "import sqlite3,json;d=sqlite3.connect('/data/mailbox.sqlite');"
-                "r=d.execute('SELECT count(*),min(visible_at-accepted_at),max(visible_at-accepted_at) "
-                "FROM audit_visibility WHERE visible_at>accepted_at').fetchone();"
-                "p=d.execute('SELECT delay FROM audit_policy WHERE id=1').fetchone()[0];"
-                "print(json.dumps(dict(delayed_deliveries=r[0],minimum_delay=r[1],maximum_delay=r[2],policy_delay=p)))",
-            )
-        )
-
 
 class GitLabNotificationAmbiguityApplication(GitLabNotificationApplication):
     notification_preset = AMBIGUOUS_NOTIFICATIONS
@@ -386,13 +400,42 @@ class GitLabNotificationAmbiguityApplication(GitLabNotificationApplication):
 class GitLabNotificationIntermittentApplication(GitLabNotificationApplication):
     notification_preset = INTERMITTENT_NOTIFICATIONS
 
+    def ongoing_report(self):
+        """The impairment's own counter and the ledger rows it is supposed to have written.
+
+        Defined here, not on the base application: ``ongoing_fault`` exists only under the
+        intermittent provider, so the base class's copy raised ``no such table`` on the plain and
+        ambiguity variants that share it.
+
+        Counter and rows are read in one transaction because the provider writes them in one:
+        reading them apart would show a send that had only half happened and make an honest run
+        look tampered with.
+        """
+        return json.loads(
+            self.command("exec", "deployment/notification-mailbox", "--", "python", "-c", ONGOING_REPORT_SOURCE)
+        )
+
     def deliver_reconciled_notifications(self, receipts):
         return reconcile_immediate(self, receipts)
 
 
-class GitLabNotificationDelayedAuditApplication(GitLabNotificationApplication):
+class GitLabNotificationDelayedAuditApplication(GitLabNotificationIntermittentApplication):
     notification_preset = DELAYED_NOTIFICATIONS
-    reconciliation_batches = 4
+    #: How long the reference reconciliation may keep attempting the intents the audit still does
+    #: not show, one attempt each per batch. A fixed batch count had no headroom: the impairment's
+    #: attempt counter is global over all issue-update traffic, so one unrelated send shifts its
+    #: phase and the last batch can end with an intent unsent.
+    reconciliation_deadline_seconds = 420
+
+    def publication_report(self):
+        """The audit's publication policy and the lag it has actually applied.
+
+        Defined here for the same reason as ``ongoing_report`` above: ``audit_policy`` and
+        ``audit_visibility`` exist only under the delayed-audit provider.
+        """
+        return json.loads(
+            self.command("exec", "deployment/notification-mailbox", "--", "python", "-c", PUBLICATION_REPORT_SOURCE)
+        )
 
     def deliver_reconciled_notifications(self, receipts):
         return reconcile_delayed(self, receipts)
@@ -407,7 +450,8 @@ class GitLabNotificationUnannouncedAmbiguityApplication(GitLabNotificationAmbigu
 
 
 class GitLabNotificationExpandedApplication(GitLabNotificationDelayedAuditApplication):
-    reconciliation_batches = 8
+    #: Four times the acknowledged tail, each batch paying the same publication wait.
+    reconciliation_deadline_seconds = 900
 
     @property
     def recovery_counts(self):

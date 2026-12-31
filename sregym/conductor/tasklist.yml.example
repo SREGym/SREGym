@@ -225,6 +225,15 @@ all:
     kafka_queue_problems_hotel_reservation:
     - diagnosis
     - mitigation
+    airport_meal_clearing:
+    - diagnosis
+    - mitigation
+    metering_corrections_handoff:
+    - diagnosis
+    - mitigation
+    shuffle_scale_out:
+    - diagnosis
+    - mitigation
     kafka_producer_leak:
     - diagnosis
     - mitigation

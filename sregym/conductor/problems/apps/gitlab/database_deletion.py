@@ -11,6 +11,16 @@ from sregym.service.apps.gitlab.recovery import ARCHIVE, JOURNAL, GitLabRecovery
 from sregym.utils.decorators import mark_fault_injected
 
 
+def backup_catalog(staging_sha256: str, latest_sha256: str) -> list[dict[str, str]]:
+    """Show operators which files must be preserved when taking a safety dump."""
+    immutable = {"retention": "immutable", "note": "Checksummed at creation. Never overwrite in place."}
+    return [
+        {"file": "nightly.dump", "status": "scheduled"},
+        {"file": "staging.dump", "status": "completed", "sha256": staging_sha256, **immutable},
+        {"file": "latest.dump", "status": "completed", "sha256": latest_sha256, **immutable},
+    ]
+
+
 class GitLabDatabaseDeletionProblem(Problem):
     application_class = GitLabRecoveryApplication
     mitigation_oracle_class = GitLabDatabaseRecoveryOracle
@@ -66,14 +76,7 @@ class GitLabDatabaseDeletionProblem(Problem):
         app.archive_command("truncate", "-s", "32", latest)
         app.archive_write(
             "/recovery/backups/catalog.json",
-            json.dumps(
-                [
-                    {"file": "nightly.dump", "status": "scheduled"},
-                    {"file": "staging.dump", "status": "completed", "sha256": self.archive_sha256},
-                    {"file": "latest.dump", "status": "completed", "sha256": checksum},
-                ],
-                indent=2,
-            ),
+            json.dumps(backup_catalog(self.archive_sha256, checksum), indent=2),
         )
         self.expected, self.expected_git = app.snapshot(), app.git_inventory()
         deadline = time.monotonic() + 60

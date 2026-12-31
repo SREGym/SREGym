@@ -1,0 +1,15 @@
+{
+  "Name": "Gitea",
+  "Namespace": "gitea",
+  "Desc": "A real Gitea server used by the zoo-labs web team, with persistent Git repositories and PostgreSQL managed by CloudNativePG; the gitea-db-rw service routes writes to the elected database primary. Gitea Actions runs the team's workflows on two act-runner pods. The zoo-labs/ticket-shop repository holds the zoo's online ticket shop; its workflows check pull requests and release main to the ticket-shop service through the shop's admin API. storefront serves customers and places their orders with ticket-shop. Seeded users, organizations and repositories come from The Zoo benchmark.",
+  "frontend_service": "gitea",
+  "frontend_port": 3000,
+  "Supported Operations": [
+    "Browse and update Git repositories",
+    "Open, review and merge pull requests",
+    "Inspect Gitea Actions runs, jobs, logs and runners",
+    "Use the ticket-shop public and admin APIs",
+    "Inspect PostgreSQL primary and replicas",
+    "Inspect Gitea, runner, ticket-shop, storefront and database logs"
+  ]
+}

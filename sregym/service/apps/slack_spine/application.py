@@ -1,4 +1,4 @@
-"""Slack-like polyglot system from Incident Arena (slack-spine substrate)."""
+"""Slack-like polyglot system (slack-spine substrate)."""
 
 from __future__ import annotations
 
@@ -6,13 +6,17 @@ import json
 import shlex
 from pathlib import Path
 
-from sregym.service.apps.components.incident_arena import IncidentArenaApplication
+from sregym.service.apps.components.chart_app import ChartApplication
 from sregym.service.apps.helpers import image_reference
 
 APP_ROLES = ("auth", "workspace", "channel", "message", "thread", "file", "search", "notification", "platform")
+#: The chart's privileged operator role (``postgres.adminRole``). The toolbox's
+#: ``DB_ADMIN_DSN`` and this repo's own ``psql`` helper both connect as it; the
+#: services connect as the separate application role.
+ADMIN_ROLE = "svc_admin"
 
 
-class SlackSpine(IncidentArenaApplication):
+class SlackSpine(ChartApplication):
     app_id = "slack-spine"
     metadata_file = Path(__file__).with_name("metadata.json")
     values_file = Path(__file__).with_name("values.yaml")
@@ -22,7 +26,7 @@ class SlackSpine(IncidentArenaApplication):
     WORKLOAD_COMPLETION_TIMEOUT_S = 220.0
 
     DB_STATEFULSET = "db"
-    ADMIN_DSN = "postgresql://svc_admin:svc_admin@127.0.0.1:5432/app"
+    ADMIN_DSN = f"postgresql://{ADMIN_ROLE}:{ADMIN_ROLE}@127.0.0.1:5432/app"
     APP_CONFIG_MAP = "app-config"
     MAINTENANCE_URL = "http://db-maintenance:8081/v1/maintenance"
 

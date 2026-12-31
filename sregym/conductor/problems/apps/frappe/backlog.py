@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from sregym.conductor.oracles.incident_arena import CheckResult
+from sregym.conductor.oracles.scenario import CheckResult
 from sregym.conductor.problems.apps.frappe.faults import FrappeLeg
 from sregym.service.apps.frappe.application import Frappe
 from sregym.service.apps.frappe.operations import site_database
@@ -61,7 +61,7 @@ print(json.dumps({"reports": reports, "mails": mails, "subjects": subjects, "str
 class StrandedBacklogSeed(FrappeLeg):
     """Background work accepted before the outage: two Prepared Reports and four emails.
 
-    Mirrors Incident Arena's ``stranded_prepared_report_with_emails`` seed. It
+    Mirrors the task's ``stranded_prepared_report_with_emails`` seed. It
     runs while the queue user cannot dequeue, so every job waits in Redis; one
     report's job id is then dropped from the ``long`` queue list (its job hash
     stays ``queued``), so repairing the broker alone never completes it. Each

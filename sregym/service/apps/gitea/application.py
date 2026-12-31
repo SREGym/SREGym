@@ -36,7 +36,6 @@ class GiteaApplication(KubernetesCommands, Application):
         self.frontend_service = "gitea"
         self.frontend_port = 3000
         self.helm_deploy = False
-        self.mount_failure_scripts = False
 
     def load_app_json(self):
         super().load_app_json()

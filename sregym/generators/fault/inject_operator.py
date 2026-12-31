@@ -9,8 +9,8 @@ import yaml
 
 from sregym.generators.fault.base import FaultInjector
 from sregym.service.kubectl import KubeCtl
+from sregym.state import state_path, write_state
 
-RECOVERY_STATE_DIR = Path(tempfile.gettempdir()) / "sregym-operator-faults"
 PD_LOG_CLAIM = "pd-logs-basic-pd-0"
 BAD_STORAGE_CLASS = "nonexistent-storage-class"
 
@@ -28,7 +28,7 @@ class K8SOperatorFaultInjector(FaultInjector):
         uid = str(self.kubectl.core_v1_api.read_namespace(self.namespace).metadata.uid or "")
         if not uid:
             raise RuntimeError("Cannot identify the namespace for TiDB recovery state")
-        return RECOVERY_STATE_DIR / f"{uid}__{fault}.json"
+        return state_path(f"sregym-operator-faults-{uid}__{fault}.json")
 
     def _read_cluster(self) -> dict:
         output = self.kubectl.exec_command_checked(
@@ -53,7 +53,6 @@ class K8SOperatorFaultInjector(FaultInjector):
             "metadata": metadata,
             "spec": copy.deepcopy(cluster["spec"]),
         }
-        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
             json.dump({"uid": uid, "cluster": original}, stream)
             temporary_path = Path(stream.name)
@@ -225,9 +224,8 @@ class K8SOperatorFaultInjector(FaultInjector):
         }
 
         # 3. Apply the fault
-        yaml_path = f"/tmp/{cr_name}.yaml"
-        with open(yaml_path, "w") as file:
-            yaml.dump(pod_yaml, file)
+        yaml_path = state_path(f"{cr_name}.yaml")
+        write_state(yaml_path, yaml.dump(pod_yaml))
 
         command = f"kubectl apply -f {yaml_path} -n tidb-operator"
         print(f"Namespace: {self.namespace}")
@@ -254,9 +252,8 @@ class K8SOperatorFaultInjector(FaultInjector):
         }
 
         # 3. Recover the fault
-        yaml_path = f"/tmp/{cr_name}.yaml"
-        with open(yaml_path, "w") as file:
-            yaml.dump(pod_yaml, file)
+        yaml_path = state_path(f"{cr_name}.yaml")
+        write_state(yaml_path, yaml.dump(pod_yaml))
 
         command = f"kubectl apply -f {yaml_path} -n tidb-operator"
         print(f"Namespace: {self.namespace}")

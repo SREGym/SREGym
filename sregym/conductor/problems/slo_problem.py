@@ -53,11 +53,16 @@ class FiringAlerts:
         self._oracle = AlertOracle(problem)
         self.namespace = problem.namespace
         self.baseline: set = set()
+        # An unreachable Prometheus answers nothing; it does not report that no
+        # alert is firing. Record which it was instead of recording a quiet
+        # cluster the gate could then believe.
+        self.unavailable = False
 
     def _instances(self) -> list[dict]:
         try:
             return self._oracle._query_firing_alerts(self.namespace)
         except Exception:
+            self.unavailable = True
             return []
 
     @staticmethod
@@ -112,7 +117,10 @@ class SLOProblem(Problem):
             "social_network": SocialNetworkRecoveryCheck,
         }[artifact.app](self.app)
         self.mitigation_oracle = SLOMitigationOracle(
-            problem=self, recurrence_bound_s=artifact.recurrence_bound_s, recovery_check=recovery_check
+            problem=self,
+            recurrence_bound_s=artifact.recurrence_bound_s,
+            recovery_check=recovery_check,
+            restore_to_pristine=artifact.restore_to_pristine,
         )
         self.alerts = FiringAlerts(self)
         self.gates: dict = {}
@@ -172,16 +180,25 @@ class SLOProblem(Problem):
             later = oracle.measure(120)
             self.gates.update(persistence=later.to_dict(), persistence_pass=later.violated)
             self.gates["new_alerts"] = sorted(set(self.gates["new_alerts"]) | set(self.alerts.new()))
-        # Request failures and latency are observable without a Prometheus alert.
+        # Request failures and latency are observable without a Prometheus
+        # alert: they are what any client of the application sees, so the agent
+        # can reproduce them with one request even though the generator that
+        # measured them is hidden from it. Harbor deploys no Loki
+        # (``harbor/backend.py`` ConductorConfig(deploy_loki=False)), so the log
+        # and CPU signals are frequently absent there by configuration, which is
+        # why they are recorded rather than required.
         self.gates["request_symptoms"] = sorted(
             {reason for detail in impact.details for reason in detail["violations"]}
         )
-        self.gates["observability_pass"] = bool(
-            self.gates["new_alerts"]
-            or self.gates["log_surges"]
-            or self.gates["cpu_surges"]
-            or self.gates["request_symptoms"]
+        self.gates["telemetry_unavailable"] = sorted(
+            {*self.gates.get("telemetry_unavailable", []), *(["alerts"] if self.alerts.unavailable else [])}
         )
+        self.gates["observability_sources"] = [
+            source
+            for source in ("new_alerts", "log_surges", "cpu_surges", "request_symptoms")
+            if self.gates.get(source)
+        ]
+        self.gates["observability_pass"] = bool(self.gates["observability_sources"])
         self.gates["integrity_pass"] = self.gates["integrity"]["intact"] and self.gates["workload_running"]
         self.gates["no_leak_pass"] = not self.gates["leaks"]
         self._write_report("inject", self.gates)

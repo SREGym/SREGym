@@ -102,3 +102,80 @@ def test_deployment_env_overrides_reject_unknown_targets(tmp_path):
         assert "deployment/missing:container" in str(exc)
     else:
         raise AssertionError("missing override target was accepted")
+
+
+def test_deploy_puts_no_fault_script_configmap_or_mount_in_the_cluster(offline_kubectl, monkeypatch):
+    """The deployed namespace must not tell the agent that faults are planted scripts.
+
+    ``failure-admin-{geo,rate}`` used to be created on every deploy and mounted
+    at ``/scripts`` in the two MongoDB pods, holding ``remove-admin-mongo.sh``
+    and the matching revoke/mitigate scripts. Agents read them and learned the
+    shape of the benchmark rather than anything about the incident.
+    """
+    app = HotelReservation()
+    configmaps: dict[str, dict] = {}
+    commands: list[str] = []
+    rendered: dict[str, str] = {}
+
+    monkeypatch.setattr(app, "create_namespace", lambda: None)
+    monkeypatch.setattr(
+        app.kubectl,
+        "create_or_update_configmap",
+        lambda name, namespace, data: configmaps.__setitem__(name, data),
+    )
+    monkeypatch.setattr(
+        app.kubectl,
+        "apply_configs",
+        lambda namespace, config_path: rendered.update(
+            {str(path.relative_to(config_path)): path.read_text() for path in Path(config_path).rglob("*.yaml")}
+        ),
+    )
+    monkeypatch.setattr(app.kubectl, "exec_command", lambda command, **kwargs: commands.append(command) or "")
+    monkeypatch.setattr(app.kubectl, "wait_for_ready", lambda *args, **kwargs: None)
+
+    app.deploy()
+
+    assert set(configmaps) == {"mongo-rate-script", "mongo-geo-script"}
+    assert rendered, "deploy applied no manifests"
+
+    fault_scripts = {path.name for path in Path(app.script_dir).glob("*admin*mongo.sh")}
+    assert fault_scripts, "the fault scripts the ConfigMaps used to carry are missing from the repository"
+    written = "\n".join([*(key for data in configmaps.values() for key in data), *rendered.values()])
+    assert not [script for script in fault_scripts if script in written]
+    assert "failure-admin" not in written
+    assert "/scripts" not in written
+
+    assert not [command for command in commands if "failure" in command or "/scripts" in command]
+
+
+def test_mongo_fault_injection_does_not_need_an_in_cluster_script_configmap(monkeypatch):
+    """The injector pipes the script over stdin, so the cluster need not hold it."""
+    from sregym.generators.fault.inject_app import ApplicationFaultInjector
+
+    injector = ApplicationFaultInjector.__new__(ApplicationFaultInjector)
+    injector.namespace = "hotel-reservation"
+    injector.mongo_service_pod_map = {"mongodb-rate": "rate", "mongodb-geo": "geo"}
+
+    calls: list[tuple[str, str | None]] = []
+
+    class RecordingKubeCtl:
+        def list_pods(self, namespace):
+            class Meta:
+                name = "mongodb-geo-0"
+
+            class Pod:
+                metadata = Meta()
+
+            return type("PodList", (), {"items": [Pod()]})()
+
+        def exec_command(self, command, input_data=None, **kwargs):
+            calls.append((command, input_data))
+            return ""
+
+    injector.kubectl = RecordingKubeCtl()
+    injector.inject_storage_user_unregistered(["mongodb-geo"])
+
+    piped = [input_data for _, input_data in calls if input_data]
+    assert piped, "the injector sent no script"
+    assert all("/scripts/" not in command for command, _ in calls)
+    assert any("db.dropUser" in script or "admin" in script for script in piped)

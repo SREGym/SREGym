@@ -47,7 +47,9 @@ def test_kube_proxy_release_name_does_not_disclose_the_fault():
 def test_workload_imbalance_uses_the_multiarch_proxy_release():
     module = importlib.import_module("sregym.conductor.problems.workload_imbalance")
     with (
-        patch.object(module, "AstronomyShop", return_value=Mock(namespace="astronomy-shop")),
+        patch.object(
+            module, "AstronomyShop", return_value=Mock(namespace="astronomy-shop", description="Astronomy Shop")
+        ),
         patch.object(module, "KubeCtl"),
         patch.object(module, "LLMAsAJudgeOracle"),
         patch.object(module, "VirtualizationFaultInjector") as injector,
@@ -295,6 +297,21 @@ def test_tidb_uses_matching_vendored_chart_without_a_repository_lookup():
         deployer.install_operator_with_values()
     add_repo.assert_not_called()
     assert deployer.operator_chart in run.call_args.args[0]
+
+
+def test_tidb_cluster_uses_a_multiarch_helper_image():
+    deployer = TiDBClusterDeployer(ROOT / "sregym/service/metadata/tidb_metadata.json")
+    applied = {}
+
+    def run_cmd(cmd):
+        if cmd.startswith("kubectl apply -f ") and " -n " in cmd:
+            applied.update(yaml.safe_load(Path(cmd.split()[3]).read_text()))
+
+    with patch.object(deployer, "run_cmd", side_effect=run_cmd):
+        deployer.deploy_tidb_cluster()
+    assert applied["kind"] == "TidbCluster"
+    assert applied["spec"]["helper"]["image"] == "busybox:1.36"
+    assert applied["spec"]["tikv"] == yaml.safe_load(Path(deployer.cluster_config_path).read_text())["spec"]["tikv"]
 
 
 def test_tidb_does_not_substitute_a_different_operator_version():

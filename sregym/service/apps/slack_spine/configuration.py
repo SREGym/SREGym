@@ -60,7 +60,7 @@ def flatten(payload, prefix: str = "") -> dict[str, object]:
 
 
 def in_safe_maintenance_window(offset_s: float) -> bool:
-    """Incident Arena's safe offsets for the 60s cycle (30s warmup, 20s write peak).
+    """Safe offsets for the 60s cycle (30s warmup, 20s write peak).
 
     A complete run must finish before the peak starts (offset <= 22) or start
     after it ends (50 <= offset < 60).

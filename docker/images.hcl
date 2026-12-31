@@ -16,7 +16,7 @@ group "default" {
     "mattermost-server",
     "mattermost-fleets",
     "stripe-backend",
-    "incident-arena",
+    "chart-apps",
     "hotel-reservation",
     "locust-exporter",
     "wrk2",
@@ -52,7 +52,7 @@ group "publish" {
     "mattermost-server",
     "mattermost-fleets",
     "stripe-backend",
-    "incident-arena",
+    "chart-apps",
     "hotel-reservation",
     "locust-exporter",
     "wrk2",
@@ -159,7 +159,7 @@ group "postmortem-apps" {
   targets = ["mattermost-server", "mattermost-fleets", "stripe-backend"]
 }
 
-group "incident-arena" {
+group "chart-apps" {
   targets = [
     "frappe-toolbox", "frappe-loadgen", "frappe-admin",
     "frappe-toolbox-legacy", "frappe-loadgen-legacy", "frappe-admin-legacy",

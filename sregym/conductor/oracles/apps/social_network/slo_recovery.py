@@ -12,6 +12,14 @@ class SocialNetworkRecoveryCheck(ApplicationRecoveryCheck):
         "users": ("user-mongodb", "user", "user"),
         "posts": ("post-storage-mongodb", "post", "post"),
     }
+    # Home timelines are the authoritative fan-out store. ComposePost ZADDs a
+    # post into each follower's sorted set and ReadHomeTimeline only reads it
+    # back, so nothing rebuilds a timeline from post storage. The chart gives
+    # home-timeline-redis no volume and its config no persistence, so flushing
+    # it or replacing its pod destroys every timeline permanently while making
+    # the symptom disappear. user-timeline-redis is deliberately absent: the
+    # user timeline service refills it from user-timeline-mongodb.
+    keyspaces = {"home-timelines": "home-timeline-redis"}
 
     def verify_requests(self, url, records):
         nonce = uuid.uuid4().hex
