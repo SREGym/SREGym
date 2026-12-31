@@ -7,6 +7,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -16,6 +17,7 @@ from sregym.conductor.oracles.apps.n8n.diagnosis import MechanismGatedJudgeOracl
 from sregym.conductor.oracles.apps.n8n.invoice_payment import N8nInvoicePaymentOracle
 from sregym.conductor.oracles.llm_as_a_judge.llm_as_a_judge_oracle import LLMAsAJudgeOracle
 from sregym.conductor.problems.apps.n8n.invoice_payment_incident import N8nInvoicePaymentIncident
+from sregym.harbor.backend import ConductorSession
 from sregym.service.apps.n8n.invoice_payment_traffic import InvoicePaymentTraffic
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / "sregym" / "service" / "apps" / "n8n" / "workflows"
@@ -344,6 +346,62 @@ def test_an_uninjected_incident_is_not_judged_as_a_pass():
     verdict = oracle._records(app, traffic)[0]
     assert verdict["reason"] == "incident_not_injected"
     assert verdict["failure_class"] == "ambiguous"
+
+
+@pytest.fixture
+def invoice_session():
+    traffic, _, app, oracle, _ = invoice_setup()
+    app.traffic = traffic
+    traffic.start = Mock()
+    oracle._health = Mock(return_value=None)
+    oracle._probe = Mock(return_value=(None, {"invoice": "INV-probe"}))
+    oracle.problem.mitigation_oracle = oracle
+    session = ConductorSession("n8n_invoice_payment_incident", advertise_host="localhost", proxy_port=0)
+    session.conductor = SimpleNamespace(problem=oracle.problem)
+    return session, oracle, app, traffic
+
+
+def test_readiness_observes_crashed_runs_without_stopping_approvals_or_probing(invoice_session):
+    session, oracle, app, traffic = invoice_session
+    for _ in range(2):
+        verdict = session.check_fault()
+        assert verdict["success"] is False
+        assert verdict["failure_class"] == "agent_error"
+        assert verdict["reason"] == "completed_runs_still_recorded_unfinished"
+        assert verdict["detail"]["executions"]["5"]["status"] == "crashed"
+        assert traffic.background
+        traffic.start.assert_not_called()
+        oracle._health.assert_not_called()
+        oracle._probe.assert_not_called()
+
+    # Only the verifier should run the full grade, including its new payment.
+    assert session.terminal_evaluation_only
+    for row in app.executions.values():
+        row.update(status="success", finished=True)
+    assert oracle.evaluate()["success"] is True
+    assert not traffic.background
+    oracle._probe.assert_called_once_with(app, traffic)
+
+
+@pytest.mark.parametrize("state", ["not_injected", "missing_traffic", "deleted", "repaired", "unrelated_error"])
+def test_readiness_requires_live_evidence_of_the_injected_crash(invoice_session, state):
+    session, oracle, app, traffic = invoice_session
+    if state == "not_injected":
+        oracle.problem.affected = {}
+    elif state == "missing_traffic":
+        app.traffic = None
+    elif state == "deleted":
+        del app.executions["5"]
+    elif state == "repaired":
+        for row in app.executions.values():
+            row.update(status="success", finished=True)
+    else:
+        for row in app.executions.values():
+            row.update(status="error")
+    with pytest.raises(RuntimeError):
+        session.check_fault()
+    assert traffic.background
+    oracle._probe.assert_not_called()
 
 
 def test_workflow_pays_before_its_short_wait_and_marks_paid_last():

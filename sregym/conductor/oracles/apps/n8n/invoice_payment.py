@@ -47,6 +47,7 @@ logger = logging.getLogger(__name__)
 
 class N8nInvoicePaymentOracle(Oracle):
     evaluation_timeout_seconds = 1200
+    terminal_evaluation_only = True
     #: Invoices approved this shortly before the evaluation may still be in flight.
     GRACE_S = 120
     PROBE_TIMEOUT_S = 180
@@ -103,6 +104,19 @@ class N8nInvoicePaymentOracle(Oracle):
             restarts = sum(c.get("restartCount", 0) for c in pod.get("status", {}).get("containerStatuses", []))
             result[name] = f"{pod['metadata']['uid']}:{restarts}"
         return result
+
+    def evaluate_fault_readiness(self) -> dict:
+        """Observe the injected runs without stopping approvals or posting a probe invoice."""
+        app = self.problem.app
+        if app.traffic is None:
+            raise RuntimeError("Invoice traffic is missing at handoff")
+        verdict, _ = self._records(app, app.traffic)
+        # Harbor also accepts ambiguous failures, so missing evidence must not be a verdict.
+        if verdict and verdict["reason"] == "completed_runs_still_recorded_unfinished":
+            runs = verdict["detail"]["executions"].values()
+            if any(run["status"] == "crashed" and not run["finished"] for run in runs):
+                return verdict
+        raise RuntimeError("Cannot confirm the injected invoice execution crashes at handoff")
 
     def evaluate(self) -> dict:
         app = self.problem.app
