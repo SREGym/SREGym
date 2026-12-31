@@ -16,9 +16,11 @@ import json
 import subprocess
 import time
 import urllib.parse
+from copy import copy
 from pathlib import Path
 
 import yaml
+from urllib3 import exceptions as http_errors
 
 from sregym.service.apps.base import Application
 from sregym.service.apps.components.kubernetes import KubernetesCommands
@@ -68,6 +70,14 @@ class MapwellHTTPError(RuntimeError):
     def __init__(self, status, description):
         super().__init__(description)
         self.status = status
+
+
+def _transient_history_error(exc):
+    if isinstance(exc, MapwellHTTPError):
+        return exc.status in (408, 429, 500, 502, 503, 504)
+    if isinstance(exc, http_errors.MaxRetryError):
+        exc = exc.reason
+    return isinstance(exc, (ConnectionError, TimeoutError, http_errors.TimeoutError, http_errors.ProtocolError))
 
 
 class MapwellApplication(KubernetesCommands, Application):
@@ -314,8 +324,11 @@ class MapwellApplication(KubernetesCommands, Application):
         return result.stdout
 
     _api_client = None
+    _history_api_client = None
 
-    def proxy(self, service, port, path, method="GET", body=None, timeout=60, raw=False, headers=None):
+    def proxy(
+        self, service, port, path, method="GET", body=None, timeout=60, raw=False, headers=None, single_attempt=False
+    ):
         """An HTTP request to a Service in the namespace through the API server's service proxy."""
         from kubernetes import client, config
 
@@ -323,6 +336,14 @@ class MapwellApplication(KubernetesCommands, Application):
             config.load_kube_config()
             MapwellApplication._api_client = client.ApiClient()
         api = MapwellApplication._api_client
+        if single_attempt:
+            # History queries own their retry budget. Do not multiply it by
+            # urllib3's default retries or change the pool for other services.
+            if MapwellApplication._history_api_client is None:
+                settings = copy(api.configuration)
+                settings.retries = 0
+                MapwellApplication._history_api_client = client.ApiClient(settings)
+            api = MapwellApplication._history_api_client
         resource = f"/api/v1/namespaces/{NAMESPACE}/services/{service}:{port}/proxy{path}"
         headers = {"Accept": "application/json, text/plain, */*", **(headers or {})}
         if method in ("POST", "PUT"):
@@ -360,7 +381,23 @@ class MapwellApplication(KubernetesCommands, Application):
 
     def prometheus(self, path, **params):
         query = ("?" + urllib.parse.urlencode(params)) if params else ""
-        data = self.proxy(METRICS, 9090, path + query, timeout=120)
+        historical = path == "/api/v1/query" and "time" in params
+        timeout = 120
+        deadline = time.monotonic() + timeout
+        for delay in (2, 5, None):
+            try:
+                data = self.proxy(METRICS, 9090, path + query, timeout=timeout, single_attempt=historical)
+                break
+            except Exception as exc:
+                if not historical or delay is None or not _transient_history_error(exc):
+                    raise
+                if deadline - time.monotonic() < delay + 1:
+                    raise
+                time.sleep(delay)
+                # The Kubernetes client accepts whole seconds for the total request timeout.
+                timeout = int(deadline - time.monotonic())
+                if timeout < 1:
+                    raise
         if not isinstance(data, dict) or data.get("status") != "success":
             raise RuntimeError(f"prometheus {path}: {str(data)[:300]}")
         return data["data"]

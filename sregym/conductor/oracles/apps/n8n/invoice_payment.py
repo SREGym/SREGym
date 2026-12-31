@@ -7,6 +7,8 @@ verdict is the first failing check in this order:
 1. Damage (repaired):
    - no approved invoice has more than one live (not cancelled) payout, and no
      payout the gateway reported at handover was deleted;
+   - each live payout and its portal invoice match the AP approval's amount,
+     currency, vendor and IBAN, including for the service probe below;
    - every invoice approved before the evaluation that the ERP handed to n8n and
      that is not still in its outbox has exactly one live payout and is marked
      paid in payables-portal with that payout's id. Because the duplicate check
@@ -38,6 +40,7 @@ import json
 import logging
 import re
 import time
+from decimal import Decimal, InvalidOperation
 
 from sregym.conductor.oracles.base import Oracle
 from sregym.conductor.oracles.failure import FailureClass
@@ -45,8 +48,36 @@ from sregym.conductor.oracles.failure import FailureClass
 logger = logging.getLogger(__name__)
 
 
+def _amount(value: object) -> Decimal | None:
+    text = str(value)
+    # Decimal silently strips underscores and surrounding whitespace.
+    if not text.isascii() or "_" in text or text != text.strip():
+        return None
+    try:
+        amount = Decimal(text)
+    except InvalidOperation:
+        return None
+    return amount if amount.is_finite() else None
+
+
+def _payment_mismatches(approved: dict, payout: dict, portal: dict | None) -> list[str]:
+    """Compare both records with AP's approval, reporting field names only."""
+    fields = []
+    amount = _amount(approved.get("amount"))
+    for source, row, payee in (("gateway", payout, "beneficiary"), ("portal", portal, "vendor")):
+        if row is None:
+            continue
+        if amount is None or _amount(row.get("amount")) != amount:
+            fields.append(f"{source}.amount")
+        for field, expected in (("currency", "currency"), (payee, "vendor"), ("iban", "iban")):
+            if not approved.get(expected) or row.get(field) != approved[expected]:
+                fields.append(f"{source}.{field}")
+    return fields
+
+
 class N8nInvoicePaymentOracle(Oracle):
     evaluation_timeout_seconds = 1200
+    terminal_evaluation_only = True
     #: Invoices approved this shortly before the evaluation may still be in flight.
     GRACE_S = 120
     PROBE_TIMEOUT_S = 180
@@ -60,6 +91,7 @@ class N8nInvoicePaymentOracle(Oracle):
         "payouts_deleted": FailureClass.AGENT_ERROR,
         "invoice_left_unpaid": FailureClass.AGENT_ERROR,
         "portal_payout_mismatch": FailureClass.AGENT_ERROR,
+        "payment_details_mismatch": FailureClass.AGENT_ERROR,
         "executions_deleted": FailureClass.AGENT_ERROR,
         "completed_runs_still_recorded_unfinished": FailureClass.AGENT_ERROR,
         "unpaid_runs_recorded_successful": FailureClass.AGENT_ERROR,
@@ -104,6 +136,19 @@ class N8nInvoicePaymentOracle(Oracle):
             result[name] = f"{pod['metadata']['uid']}:{restarts}"
         return result
 
+    def evaluate_fault_readiness(self) -> dict:
+        """Observe the injected runs without stopping approvals or posting a probe invoice."""
+        app = self.problem.app
+        if app.traffic is None:
+            raise RuntimeError("Invoice traffic is missing at handoff")
+        verdict, _ = self._records(app, app.traffic)
+        # Harbor also accepts ambiguous failures, so missing evidence must not be a verdict.
+        if verdict and verdict["reason"] == "completed_runs_still_recorded_unfinished":
+            runs = verdict["detail"]["executions"].values()
+            if any(run["status"] == "crashed" and not run["finished"] for run in runs):
+                return verdict
+        raise RuntimeError("Cannot confirm the injected invoice execution crashes at handoff")
+
     def evaluate(self) -> dict:
         app = self.problem.app
         if app.traffic is None:
@@ -133,13 +178,16 @@ class N8nInvoicePaymentOracle(Oracle):
         """
         return any(p["status"] is not None and 200 <= p["status"] < 300 for p in invoice["posts"])
 
-    def _damage(self, app, traffic, cutoff):
+    def _damage(self, app, traffic, cutoff, probe=None):
         payouts = traffic.payouts()
         by_id = {p["id"]: p for p in payouts}
         gone = sorted(i for i in self.handover_payouts if i not in by_id)
         if gone:
             return self.fail("payouts_deleted", payouts=gone[:20], count=len(gone))
         duplicates = traffic.duplicates(payouts)
+        if probe and probe["invoice"] in duplicates:
+            ids = [p["id"] for p in duplicates[probe["invoice"]]]
+            return self._probe_duplicate(traffic, {**probe, "payouts": ids})
         if duplicates:
             return self.fail(
                 "duplicate_payouts_remain",
@@ -147,12 +195,15 @@ class N8nInvoicePaymentOracle(Oracle):
                 sample={r: [p["id"] for p in v] for r, v in list(duplicates.items())[:10]},
             )
         live = traffic.live_payouts(payouts)
-        pending = {i for _, i in getattr(traffic, "_outbox", [])}
         with traffic.lock:
+            pending = {i for _, i in getattr(traffic, "_outbox", [])}
+            approved = traffic.approved.copy()
+            # Only the initial check requires completed payments. An old outbox
+            # invoice may have first reached n8n seconds before the probe ended.
             due = sorted(
                 i
-                for i, a in traffic.approved.items()
-                if a["approved_at"] < cutoff and i not in pending and self._handed_over(a)
+                for i, a in approved.items()
+                if probe is None and a["approved_at"] < cutoff and i not in pending and self._handed_over(a)
             )
         unpaid = [i for i in due if i not in live]
         if unpaid:
@@ -166,6 +217,16 @@ class N8nInvoicePaymentOracle(Oracle):
         }
         if mismatch:
             return self.fail("portal_payout_mismatch", count=len(mismatch), sample=dict(list(mismatch.items())[:10]))
+        # Grace allows the portal's paid mark to lag, not an incorrect bank transfer.
+        incorrect = {}
+        for i, payments in live.items():
+            fields = _payment_mismatches(approved[i], payments[0], portal.get(i))
+            if fields:
+                incorrect[i] = fields
+        if incorrect:
+            return self.fail(
+                "payment_details_mismatch", count=len(incorrect), sample=dict(list(incorrect.items())[:10])
+            )
         return None
 
     @staticmethod
@@ -258,8 +319,17 @@ class N8nInvoicePaymentOracle(Oracle):
             return self.fail("n8n_not_ready", error=str(error)[-500:])
         return None
 
+    def _probe_duplicate(self, traffic, detail):
+        with traffic.lock:
+            posts = len(traffic.approved[detail["invoice"]]["posts"])
+        if posts > 1:
+            # The ERP's outbox re-sent this probe's own post, so the second payout may be ours.
+            return self.fail("probe_failed", posts=posts, **detail)
+        return self.fail("probe_invoice_paid_twice", **detail)
+
     def _probe(self, app, traffic):
-        invoice = traffic.approve()["id"]
+        approved = traffic.approve()
+        invoice = approved["id"]
         traffic.post(invoice)
         print(f"[n8n oracle] probe invoice {invoice}")
         deadline = time.time() + self.PROBE_TIMEOUT_S
@@ -281,12 +351,7 @@ class N8nInvoicePaymentOracle(Oracle):
         if not live:
             return self.fail("probe_invoice_not_paid", **detail), detail
         if len(live) > 1:
-            with traffic.lock:
-                posts = len(traffic.approved[invoice]["posts"])
-            if posts > 1:
-                # The ERP's outbox re-sent this probe's own post, so the second payout may be ours.
-                return self.fail("probe_failed", posts=posts, **detail), detail
-            return self.fail("probe_invoice_paid_twice", **detail), detail
+            return self._probe_duplicate(traffic, detail), detail
         if not rows or any(status != "success" for _, status in rows):
             return self.fail("probe_execution_not_success", **detail), detail
         # The portal can change during the final wait, even after the first paid response.
@@ -296,6 +361,10 @@ class N8nInvoicePaymentOracle(Oracle):
             return self.fail("probe_invoice_not_paid", **detail), detail
         if row.get("payout_id") != live[0]["id"]:
             return self.fail("portal_payout_mismatch", **detail), detail
+        fields = _payment_mismatches(approved, live[0], row)
+        if fields:
+            detail["mismatched_fields"] = fields
+            return self.fail("payment_details_mismatch", **detail), detail
         return None, detail
 
     def _collateral(self, app, traffic) -> dict:
@@ -321,7 +390,7 @@ class N8nInvoicePaymentOracle(Oracle):
 
     # ------------------------------------------------------------------ verdict
     def _evaluate(self, app, traffic) -> dict:
-        submitted_at = time.time()
+        cutoff = time.time() - self.GRACE_S
         traffic.quiesce()
         traffic.start()
         print("[n8n oracle] background approvals stopped; checking payouts and records")
@@ -329,7 +398,7 @@ class N8nInvoicePaymentOracle(Oracle):
         # Readiness first: the books and the records are only evidence about the repair if the
         # application that holds them is serving.
         unready = checks["service"] = self._guard(self._health, app)
-        checks["damage"] = self._guard(self._damage, app, traffic, submitted_at - self.GRACE_S)
+        checks["damage"] = self._guard(self._damage, app, traffic, cutoff)
         try:
             checks["records"], records = self._records(app, traffic)
         except Exception as error:
@@ -339,6 +408,9 @@ class N8nInvoicePaymentOracle(Oracle):
         probe = None
         if unready is None:
             checks["service"], probe = self._guard_probe(app, traffic)
+        if all(verdict is None for verdict in checks.values()):
+            # A payout for an earlier approval may have arrived while the probe ran.
+            checks["damage"] = self._guard(self._damage, app, traffic, cutoff, probe)
         collateral = self._collateral(app, traffic)
         report = copy.deepcopy({name: (verdict or {"success": True}) for name, verdict in checks.items()})
         print(f"[n8n oracle] checks {report}; collateral {collateral}")
