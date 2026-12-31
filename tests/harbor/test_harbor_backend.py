@@ -238,6 +238,34 @@ def test_alert_graded_problems_ignore_hidden_workloads():
     grade_visible_alerts_only(SimpleNamespace())
 
 
+def test_compound_grade_ignores_only_hidden_alerts(monkeypatch):
+    from types import SimpleNamespace
+
+    from sregym.conductor.oracles import alert_oracle
+    from sregym.conductor.oracles.compound import CompoundedOracle
+    from sregym.harbor.backend import grade_visible_alerts_only
+
+    problem = SimpleNamespace(namespace="hotel")
+    alerts = alert_oracle.AlertOracle(problem, buffer_seconds=0, sustained_silence_seconds=0, resolve_grace_seconds=0)
+    problem.mitigation_oracle = CompoundedOracle(problem, checks=CompoundedOracle(problem, alerts=alerts))
+    labels = {"namespace": "hotel", "alertname": "ContainerCPUThrottling"}
+    firing = [{"state": "firing", "labels": {**labels, "pod": "bhotelwrk-wlgen-fff79b648-x7k2p"}}]
+
+    def check_output(cmd, **kwargs):
+        if cmd[:2] == ["kubectl", "get"]:
+            # The load generator pod has been replaced; only its hidden owner remains.
+            owner = {"name": "bhotelwrk-wlgen-fff79b648", "labels": {"job": "workload"}}
+            return json.dumps({"items": [{"kind": "ReplicaSet", "metadata": owner}]})
+        return json.dumps({"data": {"alerts": firing}})
+
+    monkeypatch.setattr(alert_oracle.subprocess, "check_output", check_output)
+    assert problem.mitigation_oracle.evaluate()["reason"] == "alerts_still_firing"  # Native default.
+    grade_visible_alerts_only(problem)
+    assert problem.mitigation_oracle.evaluate()["success"] is True
+    firing.append({"state": "firing", "labels": {**labels, "pod": "frontend-6d9f7c5b8-abcde"}})
+    assert problem.mitigation_oracle.evaluate()["reason"] == "alerts_still_firing"
+
+
 def test_oracle_solution_must_be_out_of_the_agents_reach(tmp_path, monkeypatch):
     solution = tmp_path / "solution" / "solve.sh"
     backend = Backend(

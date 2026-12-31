@@ -48,6 +48,7 @@ from typing import Protocol
 
 from sregym.conductor.oracles import failure
 from sregym.harbor import protocol, selftest
+from sregym.harbor.oracles import iter_oracles
 
 logger = logging.getLogger("all.sregym.harbor")
 
@@ -196,9 +197,9 @@ def grade_visible_alerts_only(problem) -> None:
     """
     from sregym.conductor.oracles.alert_oracle import AlertOracle
 
-    oracle = getattr(problem, "mitigation_oracle", None)
-    if isinstance(oracle, AlertOracle):
-        oracle.ignore_hidden_workloads = True
+    for oracle in iter_oracles(getattr(problem, "mitigation_oracle", None)):
+        if isinstance(oracle, AlertOracle):
+            oracle.ignore_hidden_workloads = True
 
 
 class ConductorSession:
