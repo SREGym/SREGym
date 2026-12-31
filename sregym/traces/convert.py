@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -92,24 +93,27 @@ def _find_claudecode_session_files(run_dir: Path) -> list[Path]:
 
 
 def _claudecode_total_cost_usd(run_dir: Path) -> float | None:
-    """Read Claude's authoritative cost from its separate stream output."""
+    """Claude appends a cumulative result on resume. Use the last usable total, not their sum."""
     try:
         lines = (run_dir / "claude-code.txt").read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
-    for line in lines:
+    for line in reversed(lines):
         if not line.strip().startswith("{"):
             continue
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if event.get("type") != "result" or event.get("total_cost_usd") is None:
+        value = event.get("total_cost_usd")
+        if event.get("type") != "result" or isinstance(value, bool):
             continue
         try:
-            return float(event["total_cost_usd"])
-        except (TypeError, ValueError):
-            return None
+            cost = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(cost) and cost >= 0:
+            return cost
     return None
 
 
