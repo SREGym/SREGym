@@ -21,10 +21,20 @@ from sregym.harbor.backend import ConductorSession
 from sregym.service.apps.n8n.invoice_payment_traffic import InvoicePaymentTraffic
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / "sregym" / "service" / "apps" / "n8n" / "workflows"
+APPROVAL = {"vendor": "Example Supply", "iban": "XX1234", "amount": "375.50", "currency": "EUR"}
 
 
 def payout(pid, reference, status="scheduled"):
-    return {"id": pid, "reference": reference, "status": status, "created_at": "2026-11-09T01:00:00.000Z"}
+    return {
+        "id": pid,
+        "reference": reference,
+        "status": status,
+        "created_at": "2026-11-09T01:00:00.000Z",
+        "beneficiary": APPROVAL["vendor"],
+        "iban": APPROVAL["iban"],
+        "amount": "375.5",
+        "currency": APPROVAL["currency"],
+    }
 
 
 def workflow(name):
@@ -86,15 +96,15 @@ class FakeProblem:
 
 def delivered(now):
     """An invoice the ERP handed to n8n: its webhook post was answered 200."""
-    return {"approved_at": now - 3600, "posts": [{"at": now - 3600, "status": 200}]}
+    return {**APPROVAL, "approved_at": now - 3600, "posts": [{"at": now - 3600, "status": 200}]}
 
 
 def invoice_setup():
     traffic = InvoicePaymentTraffic(endpoints=lambda refresh=False: {})
     now = time.time()
-    traffic.approved = {i: delivered(now) for i in ("INV-1", "INV-2", "INV-3")}
+    traffic.approved = {i: {"id": i, **delivered(now)} for i in ("INV-1", "INV-2", "INV-3")}
     fake = FakePayouts(traffic, [payout("PO-1", "INV-1"), payout("PO-2", "INV-2"), payout("PO-3", "INV-3")])
-    portal = {i: {"id": i, "status": "paid", "payout_id": f"PO-{i[-1]}"} for i in traffic.approved}
+    portal = {i: {"id": i, **APPROVAL, "status": "paid", "payout_id": f"PO-{i[-1]}"} for i in traffic.approved}
     executions = {"5": {"status": "crashed"}, "6": {"status": "crashed"}}
     app = FakeInvoiceApp(portal, executions)
     oracle = N8nInvoicePaymentOracle(problem=FakeProblem(app, {"5": {"invoice": "INV-1"}, "6": {"invoice": "INV-2"}}))
@@ -122,6 +132,31 @@ def test_damage_fails_when_a_handover_payout_was_deleted():
     assert oracle._damage(app, traffic, now)["reason"] == "payouts_deleted"
 
 
+@pytest.mark.parametrize("portal_visible", [False, True])
+def test_damage_checks_a_live_payout_during_grace_without_requiring_the_paid_mark(portal_visible):
+    traffic, fake, app, oracle, now = invoice_setup()
+    traffic.approved["INV-1"]["approved_at"] = now - 1
+    if portal_visible:
+        app.portal_rows["INV-1"].update(status="approved", payout_id=None)
+    else:
+        del app.portal_rows["INV-1"]
+    assert oracle._damage(app, traffic, now - oracle.GRACE_S) is None
+    fake.items[0]["iban"] = "XX9876"
+    verdict = oracle._damage(app, traffic, now - oracle.GRACE_S)
+    assert verdict["reason"] == "payment_details_mismatch"
+    assert verdict["detail"]["sample"] == {"INV-1": ["gateway.iban"]}
+
+
+def test_damage_checks_both_records_against_the_original_approval():
+    traffic, fake, app, oracle, now = invoice_setup()
+    fake.items[1]["beneficiary"] = app.portal_rows["INV-2"]["vendor"] = "Wrong Supplier"
+    verdict = oracle._damage(app, traffic, now)
+    assert verdict["reason"] == "payment_details_mismatch"
+    assert set(verdict["detail"]["sample"]["INV-2"]) == {"gateway.beneficiary", "portal.vendor"}
+    assert "Wrong Supplier" not in str(verdict)
+    assert APPROVAL["vendor"] not in str(verdict)
+
+
 def test_an_invoice_the_erp_never_handed_to_n8n_is_not_charged_to_the_agent():
     # The ERP re-sends a post that failed up to ten times and then abandons it. Nothing in the cluster
     # tells the agent which of the two happened, so neither may decide the trial.
@@ -146,14 +181,52 @@ class ProbeClock:
 def probe(monkeypatch):
     clock = ProbeClock()
     monkeypatch.setattr(invoice_payment, "time", clock)
-    traffic, fake, _, oracle, _ = invoice_setup()
-    traffic.approve = lambda: {"id": "INV-1"}
+    traffic, fake, invoices, oracle, _ = invoice_setup()
+    traffic.approve = lambda: traffic.approved["INV-1"]
     traffic.post = lambda invoice: 200
     app = Mock(WORKFLOW_NAME="supplier")
     app.find_workflow_id.return_value = "supplier"
     app.psql.return_value = [["10", "success"]]
-    app.invoice.return_value = {"status": "paid", "payout_id": "PO-1"}
+    app.invoice.return_value = invoices.portal_rows["INV-1"]
+    app.portal = invoices.portal
     return oracle, app, traffic, fake, clock
+
+
+@pytest.mark.parametrize("check", ["damage", "probe"])
+@pytest.mark.parametrize(
+    ("source", "field", "value"),
+    [
+        ("gateway", "amount", "375.50000000000000001"),
+        ("gateway", "amount", "37__5.50"),
+        ("portal", "amount", " 375.50 "),
+        ("gateway", "currency", "USD"),
+        ("gateway", "beneficiary", "Wrong Supplier"),
+        ("gateway", "iban", "XX9876"),
+        ("portal", "amount", "375.49"),
+        ("portal", "currency", "USD"),
+        ("portal", "vendor", "Wrong Supplier"),
+        ("portal", "iban", "XX9876"),
+        ("gateway", "amount", "sNaN"),
+        ("gateway", "amount", "Infinity"),
+        ("portal", "amount", "invalid"),
+        ("portal", "amount", None),
+    ],
+)
+def test_payment_details_must_match_the_approval(probe, check, source, field, value):
+    oracle, app, traffic, fake, _ = probe
+    record = fake.items[0] if source == "gateway" else app.invoice.return_value
+    record[field] = value
+    if check == "damage":
+        verdict = oracle._damage(app, traffic, time.time())
+        fields = verdict["detail"]["sample"]["INV-1"]
+    else:
+        verdict, detail = oracle._probe(app, traffic)
+        fields = detail["mismatched_fields"]
+    assert verdict["reason"] == "payment_details_mismatch"
+    assert verdict["failure_class"] == "agent_error"
+    assert fields == [f"{source}.{field}"]
+    assert APPROVAL["iban"] not in str(verdict)
+    assert "XX9876" not in str(verdict)
 
 
 @pytest.mark.parametrize(
@@ -195,10 +268,72 @@ def test_probe_does_not_reuse_an_earlier_paid_response_when_the_final_read_fails
 def test_probe_accepts_a_payment_completed_during_the_final_wait(probe):
     oracle, app, traffic, _, clock = probe
     app.invoice.side_effect = lambda invoice: (
-        {"status": "paid", "payout_id": "PO-1"} if clock.elapsed > oracle.PROBE_TIMEOUT_S else {"status": "approved"}
+        app.invoice.return_value if clock.elapsed > oracle.PROBE_TIMEOUT_S else {"status": "approved"}
     )
     assert oracle._probe(app, traffic)[0] is None
     assert clock.elapsed == oracle.PROBE_TIMEOUT_S + 15
+
+
+@pytest.fixture
+def healthy_grade(probe):
+    oracle, app, traffic, _, _ = probe
+    traffic.start = Mock()
+    oracle._health = Mock(return_value=None)
+    oracle._records = Mock(return_value=(None, {}))
+    oracle._collateral = Mock(return_value={})
+    return probe
+
+
+@pytest.mark.parametrize("amount", ["375.500", "375.51"])
+def test_grade_rechecks_a_late_payment_with_the_original_grace_cutoff(healthy_grade, amount):
+    oracle, app, traffic, fake, clock = healthy_grade
+    late = fake.items.pop()
+    traffic.approved["INV-3"]["approved_at"] = clock.time() - oracle.GRACE_S + 1
+    app.portal("")[2].update(status="approved", payout_id=None)
+    late["amount"] = amount
+    traffic.post = lambda invoice: fake.items.append(late)
+    result = oracle._evaluate(app, traffic)
+    if amount == "375.500":
+        assert result["success"] is True
+    else:
+        assert result["reason"] == "payment_details_mismatch"
+        assert result["detail"]["sample"] == {"INV-3": ["gateway.amount"]}
+
+
+def test_recheck_allows_an_old_outbox_invoice_first_delivered_at_the_end_of_the_probe(healthy_grade):
+    oracle, app, traffic, fake, clock = healthy_grade
+    late = fake.items.pop()
+    invoice = traffic.approved["INV-3"]
+    invoice.update(approved_at=-180, posts=[{"at": -180, "status": 503}])
+    traffic._outbox = [(25, "INV-3")]
+    oracle.problem.app.portal_rows["INV-3"].update(status="approved", payout_id=None)
+
+    def first_delivery(sql):
+        traffic._outbox.clear()
+        invoice["posts"].append({"at": clock.time(), "status": 200})
+        fake.items.append(late)
+        return [["10", "success"]]
+
+    app.psql.side_effect = first_delivery
+    assert oracle._evaluate(app, traffic)["success"] is True
+    assert not traffic._outbox
+
+
+@pytest.mark.parametrize("when", ["probe", "recheck"])
+@pytest.mark.parametrize("posts", [1, 2])
+def test_grade_keeps_probe_duplicate_attribution(healthy_grade, when, posts):
+    oracle, app, traffic, fake, _ = healthy_grade
+    traffic.approved["INV-1"]["posts"] *= posts
+    duplicate = payout("PO-4", "INV-1")
+    if when == "probe":
+        traffic.post = lambda invoice: fake.items.append(duplicate)
+    else:
+        # The execution query runs after the probe's own last gateway read.
+        app.psql.side_effect = lambda sql: fake.items.append(duplicate) or [["10", "success"]]
+    result = oracle._evaluate(app, traffic)
+    assert result["reason"] == ("probe_failed" if posts == 2 else "probe_invoice_paid_twice")
+    assert result["failure_class"] == ("ambiguous" if posts == 2 else "agent_error")
+    assert result["detail"]["payouts"] == ["PO-1", "PO-4"]
 
 
 @pytest.mark.parametrize(
