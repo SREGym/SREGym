@@ -152,6 +152,39 @@ def test_no_submission_still_has_complete_sregym_meta(tmp_path):
     assert "diagnosis_submitted_step" not in sregym
 
 
+@pytest.mark.parametrize("tool", ["claudecode", "claudecode_radar"])
+def test_resumed_session_publishes_last_valid_cumulative_cost(tmp_path, tool):
+    run_dir = tmp_path / "results" / "b" / tool / "problem" / "run_1"
+    _write_session(run_dir, [_assistant("m1", [{"type": "text", "text": "Done."}], ts="2026-06-29T05:00:00Z")])
+    (run_dir / "claude-code.txt").write_text(
+        '{"type":"result","session_id":"sess","total_cost_usd":2.20}\n'
+        '{"type":"result","session_id":"sess","total_cost_usd":2.25}\n'
+        '{"type":"result","session_id":"sess","total_cost_usd":2.30}\n'
+        '{"type":"assistant","total_cost_usd":42}\n'
+        '{"type":"result","total_cost_usd":-1}\n'
+        '{"type":"result","total_cost_usd":"NaN"}\n'
+        '{"type":"result","total_cost_usd":false}\n'
+        '{"type":"result","session_id":"sess","total_cost_usd":"unavailable"}\n'
+        '{"type":"result","session_id":"sess","total_cost_usd":null}\n'
+        "Resuming session...\n"
+        '{"type":"result","session_id":"sess","total_cost_usd":',
+        encoding="utf-8",
+    )
+
+    doc = atif.load(postprocess.write_trajectory(run_dir))
+    assert root_entry(doc).trajectory.final_metrics.total_cost_usd == 2.30
+    assert doc.sessions[0].session.final_metrics.total_cost_usd == 2.30
+    assert doc.meta.manifest.sessions[0].session.final_metrics.total_cost_usd == 2.30
+
+
+@pytest.mark.parametrize("cost", [None, 0.0])
+def test_session_distinguishes_missing_cost_from_zero(tmp_path, cost):
+    run_dir = tmp_path / "results" / "b" / "claudecode" / "problem" / "run_1"
+    _write_session(run_dir, [_assistant("m1", [{"type": "text", "text": "Done."}], ts="2026-06-29T05:00:00Z")])
+    (run_dir / "claude-code.txt").write_text(json.dumps({"type": "result", "total_cost_usd": cost}), encoding="utf-8")
+    assert root_entry(convert.convert_run(run_dir)).trajectory.final_metrics.total_cost_usd == cost
+
+
 def test_published_cost_survives_a_session_without_usage(tmp_path):
     run_dir = tmp_path / "results" / "b" / "claudecode" / "problem" / "run_1"
     event = _assistant("m1", [{"type": "text", "text": "Done."}], ts="2026-06-29T05:00:00Z")
